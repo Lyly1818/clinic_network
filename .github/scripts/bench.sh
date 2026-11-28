@@ -3,6 +3,7 @@
 # install the apps in order on a fresh site, then run this app's tests.
 #
 # Usage: bench.sh <app under test> <app checkout>...   (checkouts in install order)
+# RUN_TESTS overrides the test command (default: run-tests).
 # Needs MariaDB on 127.0.0.1:3306 (root/root) and Redis on 13000 and 11000, as in ci.yml.
 set -euo pipefail
 
@@ -32,6 +33,8 @@ done
 bench setup requirements --dev
 
 bench new-site --db-root-password root --admin-password admin test_site
+# Throwaway master key for per-clinic encryption tests (never a real key).
+bench --site test_site set-config clinic_master_key "$(python -c 'import base64, os; print(base64.b64encode(os.urandom(32)).decode())')"
 # One app at a time, so a failure names the app that broke the install order.
 for app in "${apps[@]}"; do
 	bench --site test_site install-app "$app"
@@ -39,4 +42,5 @@ done
 bench --site test_site list-apps
 
 bench --site test_site set-config allow_tests true
-bench --site test_site run-tests --app "$app_under_test"
+# shellcheck disable=SC2086  # RUN_TESTS is a command plus its options
+bench --site test_site ${RUN_TESTS:-run-tests} --app "$app_under_test"

@@ -2,6 +2,19 @@
 
 Multi-clinic platform layer on Frappe, ERPNext and Marley: clinic tenancy, isolation, platform billing and audit
 
+### What it does
+
+- Resolves each request's host to a clinic (Company) and refuses users who don't belong to it.
+- Classifies every installed DocType and filters clinic data by Company on every access path:
+  lists, forms, link search, reports, prints, files, sharing and the API.
+- Per-clinic AES-GCM encryption keys and an append-only, hash-chained audit log.
+- One public interface for clinical apps: `clinic_network.api`
+  ([contract](specs/001-clinic-isolation-core/contracts/api.md), [ADR-002](docs/adr/0002-clinic-network-api-v1-and-access-classes.md)).
+
+Install after `erpnext` and `healthcare` (Marley). Set a 32-byte base64 master key in the
+`CLINIC_MASTER_KEY` environment variable or `clinic_master_key` in site config before creating
+clinic accounts.
+
 ### Installation
 
 You can install this app using the [bench](https://github.com/frappe/bench) CLI:

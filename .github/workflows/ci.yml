@@ -88,3 +88,50 @@ jobs:
         run: clinic_network/.github/scripts/bench.sh clinic_network "$GITHUB_WORKSPACE/clinic_network"
         env:
           CI: "Yes"
+
+  marley-regression:
+    # Spec SC-007: Marley's own suite passes with clinic_network installed (no clinical module).
+    name: Marley regression (${{ github.event_name == 'schedule' && 'upstream heads' || 'pinned upstream' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      UPSTREAM: ${{ github.event_name == 'schedule' && 'heads' || 'pinned' }}
+      RUN_TESTS: run-parallel-tests --lightmode  # how Marley's own CI runs its suite
+
+    services:
+      redis-cache:
+        image: redis:alpine
+        ports:
+          - 13000:6379
+      redis-queue:
+        image: redis:alpine
+        ports:
+          - 11000:6379
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: --health-cmd="mariadb-admin ping" --health-interval=5s --health-timeout=2s --health-retries=3
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: clinic_network
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Install MariaDB client
+        run: sudo apt-get update && sudo apt-get install -y mariadb-client
+
+      - name: Build bench, install apps in order, run Marley's tests
+        run: clinic_network/.github/scripts/bench.sh healthcare "$GITHUB_WORKSPACE/clinic_network"
+        env:
+          CI: "Yes"
