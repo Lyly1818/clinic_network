@@ -1,0 +1,13 @@
+# Layer boundaries (spec 2, rule 2; spec 11). Run from the repo root: lint-imports
+[importlinter]
+root_packages =
+    clinic_network
+include_external_packages = True
+
+[importlinter:contract:clinic-network-never-imports-mental-health]
+name = clinic_network never imports mental_health
+type = forbidden
+source_modules =
+    clinic_network
+forbidden_modules =
+    mental_health

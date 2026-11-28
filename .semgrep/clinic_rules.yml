@@ -1,0 +1,52 @@
+# Architecture rules (spec 2 "Rules" and 3.4 layer 3).
+# Run: semgrep scan --metrics=off --config .semgrep/clinic_rules.yml --error clinic_network/
+# Tested by: semgrep --test --config .semgrep/clinic_rules.yml .semgrep/clinic_rules.py
+#
+# A reviewed exception gets an inline `# nosemgrep: <rule-id>` with the reason on the same line.
+rules:
+  - id: clinic-raw-sql-outside-cross-clinic
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Raw SQL bypasses clinic isolation. Use frappe.get_all / frappe.qb with permissions, or wrap
+      the code in clinic_network.api.cross_clinic(reason) if it must span clinics (spec 3.4).
+    paths:
+      exclude: ["**/tests/**", "**/test_*.py"]
+    patterns:
+      - pattern: frappe.db.$METHOD(...)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^(sql|multisql|sql_list|sql_ddl)$
+      - pattern-not-inside: |
+          with $API.cross_clinic(...):
+            ...
+      - pattern-not-inside: |
+          with cross_clinic(...):
+            ...
+
+  - id: clinic-ignore-permissions-outside-cross-clinic
+    languages: [python]
+    severity: ERROR
+    message: >-
+      ignore_permissions skips clinic isolation. Run with the user's permissions, or wrap the code
+      in clinic_network.api.cross_clinic(reason) if it must span clinics (spec 3.4).
+    paths:
+      exclude: ["**/tests/**", "**/test_*.py"]
+    patterns:
+      - pattern-either:
+          - pattern: $F(..., ignore_permissions=True, ...)
+          - pattern: $X.flags.ignore_permissions = True
+      - pattern-not-inside: |
+          with $API.cross_clinic(...):
+            ...
+      - pattern-not-inside: |
+          with cross_clinic(...):
+            ...
+
+  - id: clinic-network-names-mental-health
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      clinic_network must never import or name mental_health (spec 2, rule 2). Clinical modules
+      register themselves through hooks (clinic_scope, clinic_modules) instead.
+    pattern-regex: \bmental_health\b

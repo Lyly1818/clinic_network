@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 3 * * *" # nightly: latest commits of the upstream release branches
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Lint and architecture checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: pip install ruff import-linter semgrep
+
+      - name: Ruff
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Layer boundaries (import-linter)
+        run: lint-imports
+
+      - name: Architecture rules (Semgrep)
+        run: |
+          semgrep --test --config .semgrep/clinic_rules.yml .semgrep/clinic_rules.py
+          semgrep scan --metrics=off --error --config .semgrep/clinic_rules.yml clinic_network/
+
+      - name: Frappe Semgrep rules
+        run: |
+          git clone --depth 1 https://github.com/frappe/semgrep-rules.git /tmp/frappe-semgrep-rules
+          semgrep scan --metrics=off --error --config /tmp/frappe-semgrep-rules/rules clinic_network/
+
+  tests:
+    name: Install and test (${{ github.event_name == 'schedule' && 'upstream heads' || 'pinned upstream' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      UPSTREAM: ${{ github.event_name == 'schedule' && 'heads' || 'pinned' }}
+
+    services:
+      redis-cache:
+        image: redis:alpine
+        ports:
+          - 13000:6379
+      redis-queue:
+        image: redis:alpine
+        ports:
+          - 11000:6379
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: --health-cmd="mariadb-admin ping" --health-interval=5s --health-timeout=2s --health-retries=3
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: clinic_network
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Install MariaDB client
+        run: sudo apt-get update && sudo apt-get install -y mariadb-client
+
+      - name: Build bench, install apps in order, run tests
+        run: clinic_network/.github/scripts/bench.sh clinic_network "$GITHUB_WORKSPACE/clinic_network"
+        env:
+          CI: "Yes"
