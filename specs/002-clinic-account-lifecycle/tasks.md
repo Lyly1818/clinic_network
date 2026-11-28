@@ -47,3 +47,11 @@ fail before the implementation.
 
 - [X] T019 Full suite, ruff, ruff format, import-linter, Semgrep (local bench or CI)
 - [X] T020 Self-check the diff against spec.md and the constitution; PR with "Decisions for you"
+
+## Phase 5: Review fixes (independent review of PR #2)
+
+- [X] T021 Daily job re-checks status and date under the row lock (`expected_from`); race tests
+- [X] T022 `purge_allowed` requires the aged 7-day notice; Archived accounts get notices; tests
+- [X] T023 Commit per account in the daily job; savepoint-rollback fallback; unique savepoint names; tests
+- [X] T024 Semgrep rule `clinic-lifecycle-fields-outside-lifecycle` with rule tests
+- [X] T025 `lifecycle.deadlines()`; event inserts only from the lifecycle, server-set timestamp; tests

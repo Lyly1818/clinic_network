@@ -81,11 +81,13 @@ banners) belongs to the suspension-and-banners task.**
 from clinic_network import lifecycle
 
 lifecycle.status_of(company) -> str | None             # None: not a clinic
+lifecycle.deadlines(company) -> dict | None            # status, trial_ends_on, grace_ends_on,
+                                                       # suspended_on, purge_due_on (banners, notices)
 lifecycle.can(company, capability) -> bool
 lifecycle.capabilities(company) -> dict[str, bool]
 lifecycle.allowed_next(status) -> tuple[str, ...]
 
-lifecycle.transition(company, to_status, reason, source) -> Document | None
+lifecycle.transition(company, to_status, reason, source, *, expected_from=None) -> Document | None
 lifecycle.payment_succeeded(company, reason) -> Document | None   # billing
 lifecycle.payment_failed(company, reason) -> Document | None      # billing
 lifecycle.cancel(company, reason, source) -> Document | None
@@ -96,7 +98,12 @@ lifecycle.mark_purged(company, reason, source="Scheduler") -> Document
 - `transition` locks the account row (`SELECT ... FOR UPDATE`), checks the table, sets the dates,
   saves the account and inserts a **Clinic Lifecycle Event**, all in the caller's transaction and
   inside a savepoint: if anything fails (including a listener), the change and its event are
-  undone and the error propagates. It returns the event, or `None` for a no-op. `reason` is required. `source` is one of
+  undone and the error propagates. It returns the event, or `None` for a no-op.
+- `expected_from`: if given and the account isn't in that status once its row is locked,
+  `transition` does nothing and returns `None`. Pass it whenever you decide on a transition from
+  a status you read earlier (a listing, a webhook payload): otherwise a clinic that paid in the
+  meantime could be moved on from its new status.
+- Listeners may call `transition()` themselves (savepoints are uniquely named). `reason` is required. `source` is one of
   `lifecycle.SOURCES`: `Signup`, `Billing`, `Scheduler`, `Platform Admin`, `Clinic`, `Migration`.
 - It doesn't check the session user's permission: callers authorise their actor (a verified
   payment webhook, a clinic admin's cancel button). The one whitelisted entry point,
@@ -107,29 +114,37 @@ lifecycle.mark_purged(company, reason, source="Scheduler") -> Document
   with `transition(..., "Active", ...)`).
 - `payment_failed`: Trial / Active → Past due; already Past due or Suspended → no-op (the grace
   period isn't restarted); Cancelled / Archived → no-op.
-- `mark_purged`: only while `purge_allowed(company)` is True (Archived, `purge_due_on` reached,
-  not yet purged); sets `purged_on` and records an event `Purged`. It deletes nothing: the purge
+- `purge_allowed(company)`: Archived, not yet purged, `purge_due_on` reached **and** the 7-day
+  purge notice sent at least 7 days earlier.
+- `mark_purged`: only while `purge_allowed(company)` is True; sets `purged_on` and records an event `Purged`. It deletes nothing: the purge
   itself is the export/purge task's, which checks `purge_allowed` before deleting anything.
+- `deadlines` doesn't check permissions (clinic members can't read Clinic Account): show a
+  clinic only its own.
 - Errors: `lifecycle.IllegalTransition` (a `frappe.ValidationError`), `frappe.DoesNotExistError`
   for a Company without a Clinic Account.
 
 ## Time-based transitions (daily job `clinic_network.lifecycle.daily`)
 
-In this order, each account in its own savepoint (one failure is logged and doesn't stop the
-others):
+In this order. The listing is unlocked, so each account is re-checked under its row lock
+(status and date) before anything changes; each runs in its own savepoint and is **committed on
+its own**, so a failure (logged in Error Log) or a deadlock costs only that account's step, and a
+row lock is held only while that account is processed:
 
 1. Trial with `trial_ends_on` ≤ today → Past due ("Trial ended without payment").
 2. Past due with `grace_ends_on` ≤ today → Suspended ("Grace period ended").
 3. Suspended for `cancel_after_suspended_days` or more → Cancelled, only when that setting is
    above 0. It is 0 (never) by default: non-payment alone never starts the purge clock.
-4. Cancelled: purge notices (below), then → Archived when `purge_due_on` ≤ today and the 7-day
-   notice went out at least 7 days ago.
+4. Cancelled or Archived, not purged: purge notices that are due (below); then a Cancelled
+   account → Archived when `purge_due_on` ≤ today and the 7-day notice went out at least 7 days
+   ago. (Archived accounts get notices too: one patched in as Archived still gets its 30- and
+   7-day notices before purge is allowed.)
 
 ### Purge notices
 
 A Clinic Lifecycle Event with `event = "Purge notice"` and `notice_days` 90 (at cancellation,
 inserted by the transition itself), 30 and 7 (inserted by the daily job on or after
-`purge_notice_30_on` / `purge_notice_7_on`). Each is recorded once per cancellation. If a notice
+`purge_notice_30_on` / `purge_notice_7_on`). Each is recorded once per cancellation (a
+reactivation followed by a new cancellation starts a new cycle). If a notice
 goes out late (the scheduler was down), `purge_due_on` moves later so the clinic still gets the
 full 30 or 7 days: the purge date is only ever postponed, never brought forward. **Sending the
 email or in-app message is the listener's job** (export/purge task), not this module's.
@@ -170,6 +185,12 @@ def on_lifecycle_event(event, method=None):
 	if event.event == "Transition" and event.to_status == "Suspended":
 		...
 ```
+
+Only `lifecycle` can insert events (any other insert is refused, even with
+`ignore_permissions`), and the server sets `user` and `timestamp`: a backdated notice can't
+unlock an early purge. Changing a Clinic Account's lifecycle fields with `db_set`,
+`frappe.db.set_value` or a query-builder update is blocked by the Semgrep rule
+`clinic-lifecycle-fields-outside-lifecycle` (outside `lifecycle.py` and `patches/`).
 
 Event fields: `company`, `event` (`Transition`, `Purge notice`, `Purged`), `from_status`
 (empty for a new account), `to_status`, `reason`, `source`, `user`, `timestamp`, `notice_days`

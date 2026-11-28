@@ -123,10 +123,11 @@
   {
    "fieldname": "grace_ends_on",
    "fieldtype": "Date",
-   "label": "Grace Ends On",
+   "label": "Suspension Due On",
    "read_only": 1,
    "no_copy": 1,
-   "depends_on": "grace_ends_on"
+   "depends_on": "grace_ends_on",
+   "description": "End of the grace period: the clinic is suspended on this day if it still hasn't paid."
   },
   {
    "fieldname": "suspended_on",
@@ -154,7 +155,8 @@
    "label": "Purge Due On",
    "read_only": 1,
    "no_copy": 1,
-   "depends_on": "purge_due_on"
+   "depends_on": "purge_due_on",
+   "description": "The clinic can export until the day before; only ever postponed."
   },
   {
    "fieldname": "purge_notice_30_on",

@@ -113,7 +113,9 @@ listener through a hooks part and check it runs on a transition.
 ### Edge Cases
 
 - Two transitions at once (a payment webhook and the daily job): the account row is locked, so
-  the second sees the first's result and is checked against it.
+  the second sees the first's result and is checked against it; the daily job also re-checks
+  status and date under the lock (`expected_from`), so a clinic that paid after the job listed it
+  is left alone.
 - Purge of an account that isn't Archived, or whose purge date hasn't come: `purge_allowed()` is
   False and `mark_purged` refuses.
 - Reactivating a Cancelled clinic before purge (Cancelled → Active): allowed for a person (platform
@@ -204,6 +206,18 @@ Each is listed under "Decisions for you" in the PR.
   need it (for example to allow signing a started note while Suspended);
   [ADR-003](../../docs/adr/0003-lifecycle-in-the-public-api.md) proposes `api.clinic_can()` and
   `api.clinic_status()`.
+
+### Open questions for a person (not implemented)
+
+- **Q1. Administrative suspension.** There is no way to suspend a clinic for abuse, legal or
+  security reasons: Active → Suspended isn't in the spec 3.6 table, and Suspended is reached only
+  after a grace period. If the platform needs it, it should probably be a separate flag or state
+  rather than reusing billing suspension (whose deadlines and banners differ).
+- **Q2. What Suspended blocks.** The matrix gives Suspended no `write`, while spec 3.6 says only
+  "no new appointments" besides read, export and signing started notes. Read strictly, a
+  suspended clinic also can't cancel existing appointments, record risk information or update a
+  safety plan. The suspension-and-banners task should get a decision on which writes stay open
+  (for example cancelling appointments, risk and safety records) before enforcing.
 
 ## Assumptions
 

@@ -7,7 +7,7 @@ filled; each account changed gets a Migration event.
 
 import frappe
 from frappe import _
-from frappe.utils import getdate, now_datetime, today
+from frappe.utils import formatdate, getdate, now_datetime, today
 
 from clinic_network import lifecycle
 
@@ -40,7 +40,7 @@ def backfill(doc) -> bool:
 	reason = _("Lifecycle dates added for an existing clinic")
 	lifecycle._record(doc.name, lifecycle.TRANSITION, status, status, reason, "Migration")
 	if status in (lifecycle.CANCELLED, lifecycle.ARCHIVED):
-		notice = _("Data will be purged on {0}").format(values["purge_due_on"])
+		notice = _("Data will be purged on {0}").format(formatdate(values["purge_due_on"]))
 		lifecycle._record(
 			doc.name,
 			lifecycle.PURGE_NOTICE,

@@ -7,11 +7,11 @@ Every change inserts a Clinic Lifecycle Event in the caller's transaction; other
 to it with ordinary doc_events (after_insert) in their own hooks part.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, cint, getdate, now_datetime, today
+from frappe.utils import add_days, cint, formatdate, get_datetime, getdate, now_datetime, today
 
 # --- states and transitions ------------------------------------------------------------------------
 
@@ -68,6 +68,9 @@ STATE_FIELDS = {
 DATE_FIELDS = tuple(dict.fromkeys(f for fields in STATE_FIELDS.values() for f in fields))
 LIFECYCLE_FIELDS = ("status", "status_since", *DATE_FIELDS)
 
+# What banners and notices need (lifecycle.deadlines)
+DEADLINE_FIELDS = ("status", "trial_ends_on", "grace_ends_on", "suspended_on", "purge_due_on")
+
 SETTINGS = "Clinic Lifecycle Settings"
 DEFAULTS = {"trial_days": 30, "grace_days": 14, "cancel_after_suspended_days": 0}
 
@@ -99,6 +102,14 @@ def capabilities(company: str | None) -> dict[str, bool]:
 	return {c: status is None or c in ALLOWED[status] for c in CAPABILITIES}
 
 
+def deadlines(company: str | None) -> dict | None:
+	"""Status and the dates banners and notices show (DEADLINE_FIELDS); None if not a clinic.
+	Doesn't check permissions: show a clinic only its own deadlines."""
+	if not company:
+		return None
+	return frappe.get_cached_value("Clinic Account", company, DEADLINE_FIELDS, as_dict=True)
+
+
 def allowed_next(status: str) -> tuple[str, ...]:
 	return TRANSITIONS[status]
 
@@ -109,33 +120,33 @@ def setting(field: str) -> int:
 
 
 def purge_allowed(company: str) -> bool:
-	"""Whether the export/purge task may purge the clinic's data now."""
+	"""Whether the export/purge task may purge the clinic's data now: Archived, not yet purged, the
+	purge date reached, and the 7-day notice sent at least 7 days ago."""
 	doc = frappe.db.get_value(
-		"Clinic Account", company, ["status", "purge_due_on", "purged_on"], as_dict=True
+		"Clinic Account",
+		company,
+		["name", "status", "purge_due_on", "purged_on", "cancelled_on"],
+		as_dict=True,
 	)
 	return bool(doc) and _purge_allowed(doc)
 
 
-def _purge_allowed(doc) -> bool:
-	return (
-		doc.status == ARCHIVED
-		and bool(doc.purge_due_on)
-		and getdate(doc.purge_due_on) <= getdate(today())
-		and not doc.purged_on
-	)
+def _purge_allowed(doc, on=None) -> bool:
+	return doc.status == ARCHIVED and not doc.purged_on and _notice_period_over(doc, on or getdate(today()))
 
 
 # --- changes ---------------------------------------------------------------------------------------
 
 
-def transition(company: str, to_status: str, reason: str, source: str):
+def transition(company: str, to_status: str, reason: str, source: str, *, expected_from: str | None = None):
 	"""Move the clinic to `to_status`. Returns the Clinic Lifecycle Event, or None if the clinic is
-	already in that status. Raises IllegalTransition for a move the table (or its date guard)
+	already in that status, or isn't in `expected_from` once its row is locked (a caller acting on
+	what it read earlier). Raises IllegalTransition for a move the table (or its date guard)
 	doesn't allow. Doesn't check the session user's permission: callers authorise their actor."""
 	_check_arguments(to_status, reason, source)
 	doc = _locked(company)
 	from_status = doc.status
-	if to_status == from_status:
+	if to_status == from_status or (expected_from is not None and from_status != expected_from):
 		return None
 	if to_status not in TRANSITIONS[from_status] or not _guard_passes(doc, to_status):
 		frappe.throw(
@@ -146,8 +157,9 @@ def transition(company: str, to_status: str, reason: str, source: str):
 		_save(doc)
 		event = _record(company, TRANSITION, from_status, to_status, reason, source)
 		if to_status == CANCELLED:
-			notice = _("Data will be purged on {0}").format(doc.purge_due_on)
-			_record(company, PURGE_NOTICE, CANCELLED, CANCELLED, notice, source, PURGE_AFTER_DAYS)
+			_record(
+				company, PURGE_NOTICE, CANCELLED, CANCELLED, _notice_reason(doc), source, PURGE_AFTER_DAYS
+			)
 	return event
 
 
@@ -160,15 +172,16 @@ def payment_succeeded(company: str, reason: str):
 	status = _locked(company).status
 	if status in (CANCELLED, ARCHIVED):
 		frappe.throw(_("A payment doesn't reactivate a {0} clinic.").format(_(status)), IllegalTransition)
-	return transition(company, ACTIVE, reason, "Billing")
+	return transition(company, ACTIVE, reason, "Billing", expected_from=status)
 
 
 def payment_failed(company: str, reason: str):
 	"""Billing: a payment failed. Past due and Suspended clinics stay where they are (the grace
 	period isn't restarted); Cancelled and Archived ones aren't billed."""
-	if _locked(company).status not in (TRIAL, ACTIVE):
+	status = _locked(company).status
+	if status not in (TRIAL, ACTIVE):
 		return None
-	return transition(company, PAST_DUE, reason, "Billing")
+	return transition(company, PAST_DUE, reason, "Billing", expected_from=status)
 
 
 def mark_purged(company: str, reason: str, source: str = "Scheduler"):
@@ -224,45 +237,51 @@ def record_creation(doc) -> None:
 
 
 def daily() -> None:
-	"""Time-based transitions (contracts/lifecycle.md). Each account in its own savepoint."""
+	"""Time-based transitions (contracts/lifecycle.md). Each account is re-checked under its row
+	lock, runs in its own savepoint and is committed on its own."""
 	on = getdate(today())
 	for company in _accounts(TRIAL, trial_ends_on=["<=", on]):
-		_isolated(company, transition, company, PAST_DUE, _("Trial ended without payment"), "Scheduler")
+		reason = _("Trial ended without payment")
+		_isolated(
+			company, _when_due, company, TRIAL, PAST_DUE, reason, lambda d: _reached(d.trial_ends_on, on)
+		)
 	for company in _accounts(PAST_DUE, grace_ends_on=["<=", on]):
-		_isolated(company, transition, company, SUSPENDED, _("Grace period ended"), "Scheduler")
+		reason = _("Grace period ended")
+		_isolated(
+			company, _when_due, company, PAST_DUE, SUSPENDED, reason, lambda d: _reached(d.grace_ends_on, on)
+		)
 	if days := setting("cancel_after_suspended_days"):
-		for company in _accounts(SUSPENDED, suspended_on=["<=", add_days(on, -days)]):
-			reason = _("Suspended for {0} days").format(days)
-			_isolated(company, transition, company, CANCELLED, reason, "Scheduler")
-	for company in _accounts(CANCELLED):
-		_isolated(company, _cancelled_daily, company, on)
+		cutoff = getdate(add_days(on, -days))
+		reason = _("Suspended for {0} days").format(days)
+		for company in _accounts(SUSPENDED, suspended_on=["<=", cutoff]):
+			due = lambda d: _reached(d.suspended_on, cutoff)  # noqa: E731
+			_isolated(company, _when_due, company, SUSPENDED, CANCELLED, reason, due)
+	for company in _accounts(["in", (CANCELLED, ARCHIVED)], purged_on=["is", "not set"]):
+		_isolated(company, _purge_window_daily, company, on)
 
 
-def _accounts(status: str, **filters) -> list[str]:
+def _accounts(status, **filters) -> list[str]:
 	return frappe.get_all("Clinic Account", filters={"status": status, **filters}, pluck="name")
 
 
-def _isolated(company: str, fn, *args) -> None:
-	savepoint = "clinic_lifecycle_daily"
-	frappe.db.savepoint(savepoint)
-	try:
-		fn(*args)
-	except Exception:
-		frappe.db.rollback(save_point=savepoint)
-		frappe.clear_document_cache("Clinic Account", company)
-		frappe.clear_messages()
-		frappe.log_error(
-			title=f"Clinic lifecycle: daily job failed for {company}",
-			reference_doctype="Clinic Account",
-			reference_name=company,
-		)
-	else:
-		frappe.db.release_savepoint(savepoint)
+def _reached(date, on) -> bool:
+	return bool(date) and getdate(date) <= on
 
 
-def _cancelled_daily(company: str, on) -> None:
-	"""Purge notices that are due, then archive once the export window has ended."""
+def _when_due(company: str, from_status: str, to_status: str, reason: str, is_due) -> None:
+	"""The listing above wasn't locked: re-check status and date under the row lock, so a clinic
+	that paid in the meantime is left alone."""
 	doc = _locked(company)
+	if doc.status == from_status and is_due(doc):
+		transition(company, to_status, reason, "Scheduler", expected_from=from_status)
+
+
+def _purge_window_daily(company: str, on) -> None:
+	"""Cancelled or Archived and not purged: send the purge notices that are due, then archive a
+	Cancelled clinic once its notice period is over."""
+	doc = _locked(company)
+	if doc.status not in (CANCELLED, ARCHIVED) or doc.purged_on:
+		return
 	sent = _notices_sent(doc)
 	for days in PURGE_NOTICE_DAYS:
 		purge_due = getdate(doc.purge_due_on)
@@ -273,11 +292,10 @@ def _cancelled_daily(company: str, on) -> None:
 			# notice period. The purge date only ever moves later.
 			_set_purge_due(doc, add_days(on, days))
 			_save(doc)
-		reason = _("Data will be purged on {0}").format(doc.purge_due_on)
-		_record(company, PURGE_NOTICE, CANCELLED, CANCELLED, reason, "Scheduler", notice_days=days)
+		_record(company, PURGE_NOTICE, doc.status, doc.status, _notice_reason(doc), "Scheduler", days)
 		sent[days] = now_datetime()
-	if _guard_passes(doc, ARCHIVED, on, sent):
-		transition(company, ARCHIVED, _("Export window ended"), "Scheduler")
+	if doc.status == CANCELLED and _notice_period_over(doc, on, sent):
+		transition(company, ARCHIVED, _("Export window ended"), "Scheduler", expected_from=CANCELLED)
 
 
 # --- internals -------------------------------------------------------------------------------------
@@ -292,20 +310,60 @@ def _check_arguments(to_status, reason, source) -> None:
 		frappe.throw(_("Unknown lifecycle source {0}").format(source))
 
 
+def _savepoint() -> str:
+	# Unique, so a listener may itself call transition() without breaking the outer savepoint.
+	return f"clinic_lifecycle_{frappe.generate_hash(length=12)}"
+
+
 @contextmanager
 def _atomic(company: str):
 	"""A change and its event (with its listeners) succeed or fail together, even when the caller
 	catches the error and carries on."""
-	savepoint = "clinic_lifecycle_change"
+	savepoint = _savepoint()
 	frappe.db.savepoint(savepoint)
 	try:
 		yield
 	except Exception:
-		frappe.db.rollback(save_point=savepoint)
+		# After a deadlock or lock timeout the server has already rolled the transaction back and
+		# the savepoint is gone; the original error is the one to raise.
+		with suppress(Exception):
+			frappe.db.rollback(save_point=savepoint)
 		frappe.clear_document_cache("Clinic Account", company)
 		raise
 	else:
 		frappe.db.release_savepoint(savepoint)
+
+
+def _isolated(company: str, fn, *args) -> None:
+	"""Run one account's daily step: a failure is logged and undone without touching the other
+	accounts, and each account's result is committed on its own (releasing its row lock)."""
+	savepoint = _savepoint()
+	frappe.db.savepoint(savepoint)
+	try:
+		fn(*args)
+	except Exception:
+		try:
+			frappe.db.rollback(save_point=savepoint)
+		except Exception:
+			# The transaction is already gone (deadlock, timeout); everything since the previous
+			# account's commit belongs to this account.
+			frappe.db.rollback()
+		frappe.clear_document_cache("Clinic Account", company)
+		frappe.clear_messages()
+		frappe.log_error(
+			title=f"Clinic lifecycle: daily job failed for {company}",
+			reference_doctype="Clinic Account",
+			reference_name=company,
+		)
+	else:
+		frappe.db.release_savepoint(savepoint)
+	_commit()
+
+
+def _commit() -> None:
+	# One account per transaction (contracts/lifecycle.md): a timeout or deadlock loses one
+	# account's step, not the whole run, and row locks are held only while an account is processed.
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 
 def _locked(company: str):
@@ -313,29 +371,56 @@ def _locked(company: str):
 	return frappe.get_doc("Clinic Account", company, for_update=True)
 
 
-def _guard_passes(doc, to_status: str, on=None, sent=None) -> bool:
+def _guard_passes(doc, to_status: str) -> bool:
 	"""Date conditions of the time-based transitions, whoever requests them."""
-	on = on or getdate(today())
+	on = getdate(today())
 	if to_status == SUSPENDED:
-		return bool(doc.grace_ends_on) and getdate(doc.grace_ends_on) <= on
+		return _reached(doc.grace_ends_on, on)
 	if to_status == ARCHIVED:
-		if not doc.purge_due_on or getdate(doc.purge_due_on) > on:
-			return False
-		seven_day_notice = (sent if sent is not None else _notices_sent(doc)).get(PURGE_NOTICE_DAYS[-1])
-		return bool(seven_day_notice) and getdate(seven_day_notice) <= getdate(
-			add_days(on, -PURGE_NOTICE_DAYS[-1])
-		)
+		return _notice_period_over(doc, on)
 	return True
 
 
+def _notice_period_over(doc, on, sent=None) -> bool:
+	"""The purge date has come and the 7-day notice went out at least 7 days before `on`."""
+	if not _reached(doc.purge_due_on, on):
+		return False
+	last_notice = PURGE_NOTICE_DAYS[-1]
+	sent_on = (sent if sent is not None else _notices_sent(doc)).get(last_notice)
+	return bool(sent_on) and getdate(sent_on) <= getdate(add_days(on, -last_notice))
+
+
 def _notices_sent(doc) -> dict[int, object]:
-	"""notice_days -> timestamp of the purge notices of the current cancellation."""
-	rows = frappe.get_all(
+	"""notice_days -> timestamp of the purge notices of the current cancellation. A locking read,
+	so a concurrent run that already sent a notice (and committed) is seen."""
+	rows = frappe.db.get_values(
 		"Clinic Lifecycle Event",
-		filters={"company": doc.name, "event": PURGE_NOTICE, "timestamp": [">=", doc.status_since]},
-		fields=["notice_days", "timestamp"],
+		{"company": doc.name, "event": PURGE_NOTICE, "timestamp": [">=", _cancellation_started(doc)]},
+		["notice_days", "timestamp"],
+		as_dict=True,
+		for_update=True,
+		order_by="timestamp asc",
 	)
 	return {r.notice_days: r.timestamp for r in rows}
+
+
+def _cancellation_started(doc):
+	"""When the current cancellation began: its Transition event (a reactivation followed by a new
+	cancellation starts a new notice cycle), or, for an account patched in already cancelled or
+	archived, the start of its cancelled_on day."""
+	started = frappe.db.get_value(
+		"Clinic Lifecycle Event",
+		{"company": doc.name, "event": TRANSITION, "to_status": CANCELLED},
+		"timestamp",
+		order_by="timestamp desc",
+	)
+	if started:
+		return started
+	return get_datetime(doc.cancelled_on) if doc.cancelled_on else now_datetime()
+
+
+def _notice_reason(doc) -> str:
+	return _("Data will be purged on {0}").format(formatdate(doc.purge_due_on))
 
 
 def _enter(doc, status: str) -> None:
@@ -387,11 +472,10 @@ def _record(company, event, from_status, to_status, reason, source, notice_days=
 			"to_status": to_status,
 			"reason": reason,
 			"source": source,
-			"user": frappe.session.user,
-			"timestamp": now_datetime(),
 			"notice_days": notice_days,
 		}
 	)
+	row.flags.from_lifecycle = True  # the controller refuses inserts without it; it sets user and time
 	# The lifecycle's own append-only record; no user holds create rights on it.
 	row.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
 	return row
