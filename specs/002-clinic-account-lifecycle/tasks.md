@@ -1,0 +1,49 @@
+---
+
+description: "Task list for Clinic Account Lifecycle (Wave 2, sequential step)"
+---
+
+# Tasks: Clinic Account Lifecycle
+
+**Input**: [spec.md](spec.md), [plan.md](plan.md), [data-model.md](data-model.md),
+[contracts/lifecycle.md](contracts/lifecycle.md)
+
+**Tests**: Required (constitution V): the lifecycle decides what a clinic may do with its records,
+so the guard, permission, transition, capability and scheduler tests are written first and must
+fail before the implementation.
+
+## Format: `[ID] [P?] [Story] Description`
+
+---
+
+## Phase 1: Contract
+
+- [X] T001 Write the contract for the parallel tasks in `specs/002-clinic-account-lifecycle/contracts/lifecycle.md`
+- [X] T002 [P] Propose ADR-003 (lifecycle in `clinic_network.api`) in `docs/adr/0003-lifecycle-in-the-public-api.md`; don't change `api.py`
+
+## Phase 2: Tests first (must fail)
+
+- [X] T003 [US1] Transition table: every (from, to) pair, allowed ones record one event, others raise and record none; same-status no-op; reason and source required, in `clinic_network/tests/test_lifecycle.py`
+- [X] T004 [US1] Guard: direct edits of status and dates refused for Administrator, through `save()` and `frappe.client.set_value`; new accounts only in Trial or Active
+- [X] T005 [US1] `change_status`: refused for clinic staff and Platform Billing, allowed for Platform Admin
+- [X] T006 [US1] Dates per state set on entry, cleared on exit; settings drive trial and grace lengths
+- [X] T007 [US2] Daily job: trial end, grace end, optional auto-cancel (off by default), notices 90/30/7 once each, late notice postpones purge, archive at purge due, idempotent, one failing account doesn't stop the others
+- [X] T008 [US2] Phase 2 path: payment failed → Past due → grace ends → Suspended, export still allowed (SC-002)
+- [X] T009 [US3] Capability matrix 6 × 6 against spec 3.6; non-clinic unrestricted; unknown capability raises
+- [X] T010 [US3] Listener through `doc_events` sees the new status; a raising listener rolls the transition back
+- [X] T011 [US3] `purge_allowed` / `mark_purged` only for Archived past purge due
+
+## Phase 3: Implementation
+
+- [X] T012 Add the lifecycle fields to Clinic Account; status read-only; guard in the controller `validate`; after-insert creation event
+- [X] T013 [P] Create DocType Clinic Lifecycle Event (append-only, platform)
+- [X] T014 [P] Create single Clinic Lifecycle Settings (platform) with validation
+- [X] T015 Implement `clinic_network/lifecycle.py` per the contract
+- [X] T016 Declare scope, append-only `doc_events` and the daily job in `clinic_network/hooks_parts/lifecycle.py`
+- [X] T017 "Change Status" button on the Clinic Account form (`clinic_account.js`)
+- [X] T018 Patch `clinic_network/patches/v2_0/clinic_account_lifecycle_dates.py` and its line in `patches.txt`
+
+## Phase 4: Checks
+
+- [X] T019 Full suite, ruff, ruff format, import-linter, Semgrep (local bench or CI)
+- [X] T020 Self-check the diff against spec.md and the constitution; PR with "Decisions for you"
