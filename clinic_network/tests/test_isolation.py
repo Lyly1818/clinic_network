@@ -189,3 +189,120 @@ class TestIsolationOutsidePermissionHooks(IntegrationTestCase):
 
 		builder = frappe._dict(name="Any Builder Report", report_type="Report Builder")
 		self.assertTrue(report_allowed(builder, self.f.A.staff))
+
+
+class TestReviewFindingsIsolation(IntegrationTestCase):
+	"""Findings of the independent Wave 1 review (reviews/wave1-independent-review.md)."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.f = make_two_clinics()
+
+	def test_user_list_shows_only_own_clinic_people(self):
+		condition = scope.query_conditions(self.f.A.staff, "User")
+		visible = set(frappe.db.sql_list(f"select name from `tabUser` where {condition}"))
+		self.assertIn(self.f.A.staff, visible)
+		self.assertIn(self.f.A.client, visible)
+		self.assertNotIn(self.f.B.staff, visible)
+		self.assertNotIn(self.f.B.client, visible)
+		self.assertFalse(scope.has_permission(frappe.get_doc("User", self.f.B.staff), "read", self.f.A.staff))
+
+	def test_notes_and_tags_follow_their_clinic(self):
+		with set_user(self.f.B.staff):
+			note = frappe.get_doc({"doctype": "Note", "title": "Synthetic B note", "public": 1}).insert()
+		self.assertEqual(note.company, self.f.B.company)
+		self.assertFalse(scope.has_permission(note, "read", self.f.A.staff))
+		tag = frappe.get_doc(
+			{
+				"doctype": "Tag Link",
+				"document_type": "Patient",
+				"document_name": self.f.B.patient,
+				"tag": "synthetic",
+				"title": "Patient B",
+			}
+		)
+		scope.stamp_company(tag)
+		self.assertEqual(tag.company, self.f.B.company)
+
+	def test_platform_print_formats_are_shared_and_read_only(self):
+		letter_head = frappe.get_doc({"doctype": "Letter Head", "letter_head_name": "Platform Standard"})
+		letter_head.flags.ignore_permissions = True
+		letter_head.insert(ignore_if_duplicate=True)
+		letter_head = frappe.get_doc("Letter Head", "Platform Standard")
+		self.assertFalse(letter_head.company)
+		self.assertTrue(scope.has_permission(letter_head, "read", self.f.A.staff))
+		self.assertFalse(scope.has_permission(letter_head, "write", self.f.A.staff))
+
+	def test_carriers_of_an_unassigned_record_stay_hidden(self):
+		"""Review follow-up 1: a Comment on a Patient whose clinic is unknown is visible to no clinic."""
+		patient = frappe.get_doc({"doctype": "Patient", "first_name": "Unassigned", "sex": "Female"})
+		patient.flags.ignore_mandatory = True
+		patient.db_insert()  # models a record that predates clinic_network and the backfill missed
+		comment = frappe.get_doc(
+			{
+				"doctype": "Comment",
+				"comment_type": "Comment",
+				"reference_doctype": "Patient",
+				"reference_name": patient.name,
+				"content": "synthetic",
+			}
+		).insert(ignore_permissions=True)
+		self.assertFalse(comment.company)
+		self.assertFalse(scope.has_permission(comment, "read", self.f.A.staff))
+		condition = scope.query_conditions(self.f.A.staff, "Comment")
+		self.assertNotIn(comment.name, frappe.db.sql_list(f"select name from `tabComment` where {condition}"))
+
+	def test_upload_before_its_record_exists_is_private(self):
+		"""Review follow-up 2: an Attach upload on a new, unsaved form."""
+		file = frappe.get_doc(
+			{
+				"doctype": "File",
+				"file_name": "intake.txt",
+				"content": b"synthetic",
+				"attached_to_doctype": "Patient",
+				"attached_to_name": "new-patient-not-saved-yet",
+			}
+		).insert()
+		self.assertEqual(file.is_private, 1)
+
+	def test_clinic_files_stay_private_when_saved_again(self):
+		file = frappe.get_doc(
+			{
+				"doctype": "File",
+				"file_name": "consent.txt",
+				"content": b"synthetic",
+				"attached_to_doctype": "Patient",
+				"attached_to_name": self.f.A.patient,
+			}
+		).insert()
+		file.is_private = 0
+		file.save()
+		file.reload()
+		self.assertEqual(file.is_private, 1)
+		self.assertTrue(file.file_url.startswith("/private/files/"))
+
+	def test_company_arguments_and_filters_are_checked(self):
+		allowed = [
+			{"company": self.f.A.company},
+			{"filters": {"company": self.f.A.company}},
+			{"company": "Platform Billing Co (Test)"},  # not a clinic
+		]
+		for args in allowed:
+			with self.subTest(args=args):
+				tenancy.check_arguments(self.f.A.company, args)
+		refused = [
+			{"company": self.f.B.company},
+			{"filters": '{"company": "%s"}' % self.f.B.company},
+			{"filters": [["Healthcare Service Unit", "company", "=", self.f.B.company]]},
+			{"filters": {"patient": self.f.B.patient}},
+		]
+		for args in refused:
+			with self.subTest(args=args), self.assertRaises(frappe.PermissionError):
+				tenancy.check_arguments(self.f.A.company, args)
+
+	def test_non_members_are_closed_out_on_a_clinic_site(self):
+		user = make_user("no-clinic@platform.test", ["Physician"])
+		tenancy.clear_membership_cache()
+		self.assertEqual(tenancy.access(user), (tenancy.NOBODY, None))
+		self.assertEqual(scope.query_conditions(user, "Patient"), "1=0")

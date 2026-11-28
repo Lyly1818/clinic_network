@@ -6,6 +6,8 @@ value, so a value moved to another clinic fails to authenticate.
 """
 
 import base64
+import hashlib
+import hmac
 import os
 
 import frappe
@@ -23,7 +25,7 @@ class ClinicDecryptionError(frappe.ValidationError):
 	pass
 
 
-def _master() -> AESGCM:
+def _master_key() -> bytes:
 	encoded = os.environ.get("CLINIC_MASTER_KEY") or frappe.conf.get("clinic_master_key")
 	if not encoded:
 		frappe.throw(_("The clinic master key is not configured."))
@@ -33,7 +35,17 @@ def _master() -> AESGCM:
 		key = b""
 	if len(key) != 32:
 		frappe.throw(_("The clinic master key must be 32 bytes, base64-encoded."))
-	return AESGCM(key)
+	return key
+
+
+def _master() -> AESGCM:
+	return AESGCM(_master_key())
+
+
+def derived_key(label: str) -> bytes:
+	"""A key for another purpose (for example the audit chain), derived from the master key so it
+	is never stored in the database."""
+	return hmac.new(_master_key(), f"clinic-network:{label}".encode(), hashlib.sha256).digest()
 
 
 def _key_aad(company: str) -> bytes:
@@ -73,9 +85,9 @@ def encrypt(text: str | None, company: str) -> str | None:
 def decrypt(value: str | None, company: str) -> str | None:
 	if not value or not value.startswith(PREFIX):
 		return value
-	raw = base64.b64decode(value[len(PREFIX) :])
 	try:
+		raw = base64.b64decode(value[len(PREFIX) :], validate=True)
 		plain = _clinic_key(company).decrypt(raw[:NONCE_BYTES], raw[NONCE_BYTES:], company.encode())
-	except InvalidTag:
+	except InvalidTag, ValueError:
 		raise ClinicDecryptionError(_("This value can't be decrypted for clinic {0}.").format(company))
 	return plain.decode()

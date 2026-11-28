@@ -322,7 +322,10 @@ reports whether it is active for each clinic.
 
 ## Assumptions
 
-- A clinic is an accounting Company, one per clinic, in one shared installation (source spec ADR-001).
+- A clinic is an accounting Company with a Clinic Account, one per clinic, in one shared
+  installation (source spec ADR-001). Companies without a Clinic Account (the platform's own, or
+  any Company on a site that hosts no clinics) aren't clinics, and upstream behaviour is unchanged
+  for them.
 - Staff belong to exactly one clinic: a provider working at two clinics has two accounts (source
   spec 3.2). Staff membership is a clinic grant on the user.
 - A client's portal account is linked through the upstream patient record's existing user link;

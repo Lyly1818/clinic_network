@@ -104,6 +104,16 @@ class TestMembershipRules(IntegrationTestCase):
 				}
 			).insert()
 
+	def test_companies_without_a_clinic_account_do_not_make_members(self):
+		from clinic_network.tests.fixtures import grant_clinic, make_company, make_user
+
+		company = make_company("Platform Billing Co (Test)", "PBT")
+		user = make_user("billing-admin@platform.test", ["System Manager"])
+		grant_clinic(user, company)  # allowed: not a clinic, so no System Manager conflict
+		tenancy.clear_membership_cache()
+		self.assertEqual(tenancy.user_clinics(user), frozenset())
+		self.assertEqual(tenancy.access(user), (tenancy.ALL, None))
+
 	def test_member_cannot_hold_system_manager(self):
 		user = frappe.get_doc("User", self.f.A.staff)
 		user.append("roles", {"role": "System Manager"})
@@ -111,7 +121,7 @@ class TestMembershipRules(IntegrationTestCase):
 			user.save()
 
 
-class TestRequestsEndToEnd(FrappeAPITestCase):
+class EndToEndCase(FrappeAPITestCase):
 	"""Real requests through frappe.app with a Host header: before_request, login and auth_hooks.
 
 	The client keeps no cookies, so each request carries only the credentials a test gives it.
@@ -139,6 +149,8 @@ class TestRequestsEndToEnd(FrappeAPITestCase):
 	def login(self, user, host):
 		return self.request("post", "/api/method/login", host, json={"usr": user, "pwd": PASSWORD})
 
+
+class TestRequestsEndToEnd(EndToEndCase):
 	def test_staff_signs_in_only_on_their_clinic(self):
 		self.assertEqual(self.login(self.f.A.staff, self.f.A.domain).status_code, 200)
 		self.assertEqual(self.login(self.f.A.staff, self.f.B.domain).status_code, 401)
@@ -180,3 +192,79 @@ class TestRequestsEndToEnd(FrappeAPITestCase):
 		self.assertEqual(own.json["message"], self.f.A.staff)
 		self.assertEqual(self.request("get", path, self.f.B.domain, headers=auth).status_code, 403)
 		self.assertEqual(self.request("get", path, "platform.test", headers=auth).status_code, 403)
+
+
+class TestUpstreamEndpointsEndToEnd(EndToEndCase):
+	"""Review findings 1, 12 and the upstream SQL injection, through real requests."""
+
+	def auth(self):
+		return {"Authorization": f"token {self.api_key}:{self.api_secret}"}
+
+	def call(self, method, params):
+		response = self.request(
+			"get", f"/api/method/{method}", self.f.A.domain, headers=self.auth(), query_string=params
+		)
+		return response.status_code, (response.json or {}).get("message")
+
+	def search_params(self, **extra):
+		return {
+			"doctype": "Healthcare Practitioner",
+			"txt": "Practitioner",
+			"searchfield": "name",
+			"start": 0,
+			"page_len": 20,
+			**extra,
+		}
+
+	def test_upstream_practitioner_query_called_by_name_is_filtered(self):
+		from clinic_network.search import PRACTITIONER_LIST
+
+		status, rows = self.call(PRACTITIONER_LIST, self.search_params())
+		self.assertEqual(status, 200)
+		names = {r[0] for r in rows}
+		self.assertIn(self.f.A.practitioner, names)
+		self.assertNotIn(self.f.B.practitioner, names)
+
+	def test_upstream_query_named_in_a_link_search_is_filtered(self):
+		from clinic_network.search import PRACTITIONER_LIST
+
+		status, rows = self.call(
+			"frappe.desk.search.search_link",
+			{"doctype": "Healthcare Practitioner", "txt": "Practitioner", "query": PRACTITIONER_LIST},
+		)
+		self.assertEqual(status, 200)
+		values = {r["value"] for r in rows}
+		self.assertIn(self.f.A.practitioner, values)
+		self.assertNotIn(self.f.B.practitioner, values)
+
+	def test_marley_get_leave_from_injection_is_closed(self):
+		from clinic_network.search import LEAVE_FROM
+
+		payload = "x' union select name from `tabUser` -- "
+		status, rows = self.call(
+			LEAVE_FROM,
+			{
+				"doctype": "Healthcare Service Unit",
+				"txt": "",
+				"searchfield": "name",
+				"start": 0,
+				"page_len": 20,
+				"filters": '{"docname": "%s"}' % payload,
+			},
+		)
+		self.assertEqual(status, 200)
+		self.assertEqual(rows, [])
+
+	def test_another_clinics_private_file_cannot_be_downloaded(self):
+		file = frappe.get_doc(
+			{
+				"doctype": "File",
+				"file_name": "lab-b.txt",
+				"content": b"synthetic",
+				"attached_to_doctype": "Patient",
+				"attached_to_name": self.f.B.patient,
+			}
+		).insert()
+		frappe.db.commit()
+		response = self.request("get", file.file_url, self.f.A.domain, headers=self.auth())
+		self.assertEqual(response.status_code, 403)

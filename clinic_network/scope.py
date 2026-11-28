@@ -4,7 +4,13 @@ import frappe
 from frappe import _
 
 from clinic_network import tenancy
-from clinic_network.classification import CHILD_REFERENCES, FRAPPE_CARRIERS, REFERENCE_FIELDS
+from clinic_network.classification import (
+	CHILD_REFERENCES,
+	FRAPPE_CARRIERS,
+	MANDATORY_COMPANY,
+	REFERENCE_FIELDS,
+	SHARED_WHEN_UNSTAMPED,
+)
 from clinic_network.tenancy import ALL, CLINIC, PLATFORM
 
 DIRECT, VIA_PARENT, GLOBAL, PLATFORM_SCOPE, FRAMEWORK = (
@@ -112,6 +118,8 @@ def query_conditions(user: str | None = None, doctype: str | None = None) -> str
 	kind, clinic = tenancy.access(user)
 	if kind == ALL or not doctype:
 		return ""
+	if doctype == "User":
+		return _user_condition(user, clinic) if kind == CLINIC else ""
 	scope = scope_of(doctype)
 	if scope in (GLOBAL, FRAMEWORK):
 		return ""
@@ -122,8 +130,29 @@ def query_conditions(user: str | None = None, doctype: str | None = None) -> str
 	if scope == DIRECT:
 		if not has_company_field(doctype):
 			return "1=0"
-		return f"`tab{doctype}`.`company` = {frappe.db.escape(clinic)}"
+		own = f"`tab{doctype}`.`company` = {frappe.db.escape(clinic)}"
+		if doctype in SHARED_WHEN_UNSTAMPED:
+			shared = f"ifnull(`tab{doctype}`.`company`, '') = ''"
+			if extra := SHARED_WHEN_UNSTAMPED[doctype]:
+				shared = f"{shared} and {extra}"
+			return f"({own} or ({shared}))"
+		return own
 	return _child_condition(doctype, clinic)
+
+
+def _user_condition(user: str | None, clinic: str) -> str:
+	"""Clinic members see their own clinic's staff and portal clients, and themselves."""
+	me, clinic = frappe.db.escape(user or frappe.session.user), frappe.db.escape(clinic)
+	return (
+		f"(`tabUser`.`name` = {me} or `tabUser`.`name` in (select `user` from `tabUser Permission` "
+		f"where `allow` = 'Company' and `for_value` = {clinic}) or `tabUser`.`name` in "
+		f"(select `user_id` from `tabPatient` where `company` = {clinic}))"
+	)
+
+
+def _user_visible(user_doc, user: str | None, clinic: str) -> bool:
+	name = user_doc.name
+	return name == (user or frappe.session.user) or clinic in tenancy.user_clinics(name)
 
 
 def has_permission(doc, ptype=None, user=None, debug=False) -> bool:
@@ -131,6 +160,8 @@ def has_permission(doc, ptype=None, user=None, debug=False) -> bool:
 	kind, clinic = tenancy.access(user)
 	if kind == ALL:
 		return True
+	if doc.doctype == "User":
+		return kind != CLINIC or _user_visible(doc, user, clinic)
 	scope = scope_of(doc.doctype)
 	if scope == FRAMEWORK or scope == VIA_PARENT:
 		return True  # framework: Frappe defaults; child rows: the parent decides
@@ -141,8 +172,19 @@ def has_permission(doc, ptype=None, user=None, debug=False) -> bool:
 	if kind != CLINIC or scope is None:
 		return False
 	company = doc.get("company")
-	# a new record without a company yet is stamped with the user's clinic before insert
-	return company == clinic or (not company and doc.is_new())
+	if company == clinic:
+		return True
+	if company:
+		return False
+	# a new record without a company yet is stamped with the user's clinic before insert;
+	# platform-owned carriers (SHARED_WHEN_UNSTAMPED) are shared and read-only
+	return doc.is_new() or (_shared_unstamped(doc) and ptype not in WRITE_PTYPES)
+
+
+def _shared_unstamped(doc) -> bool:
+	if doc.doctype not in SHARED_WHEN_UNSTAMPED:
+		return False
+	return doc.doctype != "File" or not doc.get("attached_to_doctype")
 
 
 # --- stamping, consistency, immutability (doc_events "*") ----------------------------------------
@@ -205,27 +247,34 @@ def stamp_company(doc, method=None):
 
 
 def validate_clinic(doc, method=None):
-	"""validate: the company can't change, must be the actor's clinic, and links stay inside it."""
+	"""validate: a clinic record can't change clinic, must be the actor's clinic, and links stay
+	inside it. Records of Companies that aren't clinics keep upstream behaviour."""
 	if scope_of(doc.doctype) != DIRECT or not has_company_field(doc.doctype):
 		return
+	clinics = tenancy.clinic_companies()
+	if not clinics:
+		return  # a site that hosts no clinics
+	before = None if doc.is_new() else doc.get_doc_before_save()
+	moved_from = before.get("company") if before else None
+	if moved_from and moved_from != doc.get("company") and {moved_from, doc.get("company")} & clinics:
+		frappe.throw(_("A record can't move to another clinic."), frappe.PermissionError)
 	if frappe.flags.get("cross_clinic"):
 		return
-	before = None if doc.is_new() else doc.get_doc_before_save()
-	if before and before.get("company") and before.get("company") != doc.get("company"):
-		frappe.throw(_("A record can't move to another clinic."), frappe.PermissionError)
+	if doc.doctype in MANDATORY_COMPANY and not doc.get("company"):
+		frappe.throw(_("{0} must belong to a clinic.").format(_(doc.doctype)), frappe.MandatoryError)
 	kind, clinic = tenancy.access()
 	if kind == CLINIC and doc.get("company") and doc.company != clinic:
 		frappe.throw(_("This record belongs to another clinic."), frappe.PermissionError)
 	if doc.get("company"):
 		others = referenced_companies(doc) - {doc.company}
-		if others:
+		if others and (others | {doc.company}) & clinics:
 			frappe.throw(_("A record can't link to another clinic's records."), frappe.PermissionError)
 
 
 def validate_share(doc, method=None):
 	"""DocShare: a clinic record can be shared only with users of that clinic (research R5)."""
 	company = company_of(doc.share_doctype, doc.share_name)
-	if not company or frappe.flags.get("cross_clinic"):
+	if company not in tenancy.clinic_companies() or frappe.flags.get("cross_clinic"):
 		return
 	if doc.get("everyone"):
 		frappe.throw(_("Clinic records can't be shared with everyone."), frappe.PermissionError)
@@ -237,7 +286,16 @@ class ClinicFileMixin:
 	"""Files attached to clinic records are never public. A mixin, not a doc_event, because File's
 	own before_insert writes the content to the public or private folder first."""
 
-	def before_insert(self):
-		if self.attached_to_doctype and scope_of(self.attached_to_doctype) == DIRECT:
+	def _keep_private(self):
+		# On a clinic site, a file on any clinic-owned DocType is private, including uploads made
+		# before their record exists (its clinic isn't known yet).
+		if tenancy.clinic_companies() and scope_of(self.attached_to_doctype or "") == DIRECT:
 			self.is_private = 1
+
+	def before_insert(self):
+		self._keep_private()
 		super().before_insert()
+
+	def validate(self):
+		self._keep_private()  # unticking Private would move the file to the public /files folder
+		super().validate()

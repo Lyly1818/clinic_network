@@ -19,22 +19,28 @@ and Marley v16.9.0, and publish the interface clinical apps build on.
    `assert_same_clinic`, `encrypt`, `decrypt`, `log_access`, `registered_modules`, `cross_clinic`,
    `same_clinic_query`, `same_clinic_has_permission`, `ClinicDecryptionError`. Removing or changing
    any of them is a major version.
-2. **Access classes** decide filtering: `Administrator` and non-member superusers see everything;
+2. **A clinic is a Company with a Clinic Account.** Isolation rules act on clinic records and on
+   sites that host clinics; elsewhere upstream behaviour is unchanged (Marley's suite: 706 tests
+   with and without clinic_network).
+3. **Access classes** decide filtering: `Administrator` and non-member superusers see everything;
    a clinic member (exactly one Company User Permission, or a portal client of one clinic's
    Patient) sees only their clinic; a Platform role without superuser roles sees platform data and
-   no clinic data; guests and members of several clinics see neither.
-3. **Clinic members never hold `System Manager`.** On a shared site that role controls code (Server
+   no clinic data; every other user on a clinic site (guests, members of several clinics, users
+   with no clinic) sees neither: fail closed.
+4. **Clinic members never hold `System Manager`.** On a shared site that role controls code (Server
    Scripts), permissions and settings for every clinic. Clinic administration gets its own role in
    Wave 2.
-4. **Generic enforcement** through one wildcard `permission_query_conditions` and `has_permission`
+5. **Generic enforcement** through one wildcard `permission_query_conditions` and `has_permission`
    driven by the scope registry, plus wildcard `doc_events` that stamp `company`, keep links and
    shares inside one clinic and make the stamp immutable. Unclassified DocTypes are closed to
    clinic members.
-5. **Raw-SQL escape hatches upstream are closed at their choke points**: a `Report` mixin hides
+6. **Raw-SQL escape hatches upstream are closed at their choke points**: a `Report` mixin hides
    unverified Query/Script reports from clinic members (`clinic_safe_reports` opts a report back
-   in); a wrapper filters upstream `standard_queries`; the per-request auth hook refuses API calls
-   whose arguments name another clinic's record.
-6. **Global (shared reference) data is read-only for clinic members**, as the source spec says
+   in); unsafe upstream search queries are replaced wherever they're reachable (standard query,
+   named in a search request, called directly); the per-request auth hook refuses API calls whose
+   arguments, including `company` and `filters`, name another clinic's record. Marley's
+   `get_leave_from` (SQL injection) is replaced; the fix should go upstream.
+7. **Global (shared reference) data is read-only for clinic members**, as the source spec says
    ("write for platform admins").
 
 ## Consequences

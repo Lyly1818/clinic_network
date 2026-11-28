@@ -9,7 +9,9 @@
   "seal_date",
   "head_hash",
   "row_count",
-  "last_log"
+  "last_log",
+  "previous_seal_hash",
+  "seal_hash"
  ],
  "fields": [
   {
@@ -47,6 +49,18 @@
    "fieldtype": "Link",
    "label": "Last Log",
    "options": "Clinic Audit Log",
+   "read_only": 1
+  },
+  {
+   "fieldname": "previous_seal_hash",
+   "fieldtype": "Data",
+   "label": "Previous Seal Hash",
+   "read_only": 1
+  },
+  {
+   "fieldname": "seal_hash",
+   "fieldtype": "Data",
+   "label": "Seal Hash",
    "read_only": 1
   }
  ],

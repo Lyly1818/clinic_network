@@ -219,6 +219,8 @@ ERPNEXT_GLOBAL = [
 
 # --- Frappe: records that carry another record's data (research R5) --------------------------------
 
+# A carrier with no company is hidden from clinic members (fail closed): it may reference a record
+# whose clinic isn't known yet. Only SHARED_WHEN_UNSTAMPED below are shared, read-only.
 FRAPPE_CARRIERS = [
 	"File",
 	"Comment",
@@ -228,12 +230,28 @@ FRAPPE_CARRIERS = [
 	"Address",
 	"Event",
 	"Prepared Report",
+	# found by the Wave 1 review: readable by All / Desk User and holding clinic data
+	"Tag Link",  # title = the tagged record's title (patient names)
+	"Note",
+	"Document Follow",
+	"Auto Repeat",
+	"Email Account",
+	"Letter Head",
+	"Print Format",
 ]
 
 # --- clinic_network's own DocTypes -------------------------------------------------------------------
 
 CLINIC_NETWORK_DIRECT = ["Clinic Audit Log"]
 CLINIC_NETWORK_PLATFORM = ["Clinic Account", "Clinic Domain", "Clinic Audit Seal", "Cross Clinic Access Log"]
+
+# Carriers whose unstamped rows are platform-owned (standard print formats and letter heads,
+# system files attached to nothing): shared and read-only for clinic members.
+SHARED_WHEN_UNSTAMPED = {
+	"Print Format": "",
+	"Letter Head": "",
+	"File": "ifnull(`tabFile`.`attached_to_doctype`, '') = ''",
+}
 
 # Where a carrier's clinic is read from when the reference name isn't a Dynamic Link field.
 REFERENCE_FIELDS = {

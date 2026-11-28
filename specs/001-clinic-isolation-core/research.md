@@ -34,6 +34,14 @@ v16.9.0). File references are to those repositories.
 - **Alternatives**: a custom "clinic" field on User: duplicates User Permissions and bypasses the
   framework's own filtering.
 
+**Amended after the Marley regression run**: a clinic is a Company *with a Clinic Account*. Only
+permissions on such Companies make a user a clinic member, and the site-level rules (mandatory
+Patient clinic, immutability, link and share checks, private files, fail-closed access) act only
+on clinic records and only on sites that host clinics. ERPNext creates Company User Permissions
+for any Employee with a user (`employee.py` `update_user_permissions`), and Marley's own suite
+creates patients with no clinic; without this scoping, `clinic_network` changed upstream
+behaviour on sites and Companies that aren't clinics.
+
 ## R3. Access classes (who is filtered how)
 
 | Who | Clinic data (`direct`) | Platform data | Unclassified |
@@ -41,12 +49,15 @@ v16.9.0). File references are to those repositories.
 | `Administrator` | all | all | all |
 | Clinic member | own clinic only | none | none |
 | Non-member holding a Platform role | none (source spec 4.2) | yes (by role) | none |
-| Other non-members (`System Manager` on the platform address, jobs/CLI as system users) | all | by role | by role |
+| `System Manager` with no clinic (installation superuser) | all | by role | by role |
+| Any other non-member, on a site that hosts clinics | none | none | none |
+| Anyone, on a site that hosts no clinics | upstream behaviour | | |
 
-- **Rationale**: non-members can't reach the web on a clinic address (R1), and on the platform
-  address only Platform roles and System Manager may sign in (source spec 10.4). Treating other
-  non-members as unrestricted keeps Marley and ERPNext behaving exactly as upstream for system
-  processes and their own test suites (SC-007), while every web path for clinic users is filtered.
+- **Rationale**: fail closed on clinic sites (review finding 10): a user who is neither a member
+  nor a superuser sees no clinic data in any context, including jobs and the console. A site with
+  no clinics keeps upstream behaviour, so Marley's and ERPNext's own suites run unchanged (SC-007).
+- **User records**: clinic members see only their own clinic's staff and portal clients, and
+  themselves (review finding 2).
 - **Consequence**: a `System Manager` with no clinic is an installation superuser, equivalent to
   `Administrator`. Platform staff therefore get Platform roles only, never `System Manager`.
 - **Clinic members never hold `System Manager`** (enforced on User and User Permission). On a
@@ -140,6 +151,14 @@ child.
   with the Company as associated data, so a value moved to another clinic fails authentication.
 
 ## R10. Audit log and tamper evidence
+
+**Amended after review finding 5**: the chain is HMAC-SHA256 under a key derived from the master
+key (never in the database), seals are chained to each other, and each committed seal's head is
+appended to an anchor file outside the database (`clinic_audit_anchor_path`, default the site's
+`logs/clinic_audit_anchor.jsonl`; point it at append-only storage in production). Removing the
+latest seal with its rows is caught against the anchor. The anchor is written after commit, so a
+rolled-back seal isn't mistaken for a removed one. Clinic Auditor (clinic role) reads its own
+clinic's trail.
 
 - **Decision**: `api.log_access` enqueues rows (`frappe.enqueue`, short queue; synchronous in
   tests) so reads don't wait on writes. Rows are append-only: DocType permissions grant create and

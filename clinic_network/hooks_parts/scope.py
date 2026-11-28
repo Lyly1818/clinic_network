@@ -15,5 +15,13 @@ doc_events = {
 
 extend_doctype_class = {"File": "clinic_network.scope.ClinicFileMixin"}
 
-# Upstream search queries that skip permissions, wrapped (clinic_network.search.WRAPPED).
+# Upstream search queries that skip permissions or build unsafe SQL (clinic_network.search).
 standard_queries = {"Healthcare Practitioner": "clinic_network.search.same_clinic_search"}
+override_whitelisted_methods = {
+	"healthcare.healthcare.doctype.healthcare_practitioner.healthcare_practitioner.get_practitioner_list": (
+		"clinic_network.search.same_clinic_search"
+	),
+	"healthcare.healthcare.doctype.inpatient_record.inpatient_record.get_leave_from": (
+		"clinic_network.search.get_leave_from"
+	),
+}

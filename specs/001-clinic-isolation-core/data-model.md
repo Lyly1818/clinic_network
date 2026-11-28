@@ -16,7 +16,9 @@ Module: **Clinic Network**. Scope column refers to the scope registry (spec FR-0
 | wrapped_data_key | Small Text | hidden, read-only; set on insert by crypto (R9); never exported |
 | created_on | Datetime | default now |
 
-Naming: by `company`. Permissions: Platform Admin (all but delete), System Manager.
+Naming: by `company`. Permissions: Platform Admin and System Manager, create/read/write, no
+delete (the account holds the wrapped data key; deleting is refused). A clinic is a Company with a
+Clinic Account. The Company of a clinic can't be renamed (its name is bound into ciphertext).
 
 ### Clinic Domain — scope `platform`
 
@@ -47,7 +49,8 @@ Naming: by `domain`. On update/trash: clear the domain cache (FR-005).
 | chain_index | Int (read-only; position in the clinic's chain, 0 = not sealed yet) |
 | sealed_on | Date (read-only) |
 
-No edits or deletes (controller + permissions). Indexed on (company, timestamp).
+No edits or deletes (controller + permissions). Indexed on (company, timestamp). Readable by
+System Manager and by the clinic role Clinic Auditor (own clinic's rows only).
 
 ### Clinic Audit Seal — scope `platform`, append-only
 
@@ -58,6 +61,8 @@ No edits or deletes (controller + permissions). Indexed on (company, timestamp).
 | head_hash | Data |
 | row_count | Int (cumulative sealed rows for the clinic) |
 | last_log | Link Clinic Audit Log |
+| previous_seal_hash | Data (the previous seal's seal_hash) |
+| seal_hash | Data (HMAC over previous_seal_hash, company, head_hash, row_count) |
 
 One row per clinic per sealing run.
 

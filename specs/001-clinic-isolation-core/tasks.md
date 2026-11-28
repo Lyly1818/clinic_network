@@ -28,7 +28,7 @@ is `clinic_network/`.
 **Purpose**: CI and test environment for a multi-clinic suite
 
 - [X] T001 Set a throwaway `clinic_master_key` on the CI test site in `.github/scripts/bench.sh` (research R9)
-- [ ] T002 [P] Add a CI job that runs Marley's own suite with clinic_network installed (`bench run-tests --app healthcare`) in `.github/workflows/ci.yml` (SC-007, research R11)
+- [X] T002 [P] Add a CI job that runs Marley's own suite with clinic_network installed (`bench run-tests --app healthcare`) in `.github/workflows/ci.yml` (SC-007, research R11)
 
 ---
 
@@ -162,7 +162,7 @@ is `clinic_network/`.
 - [X] T033 Update the upstream-contract test with the facts Wave 1 now relies on (`Report.is_permitted`, `extend_doctype_class`, `auth_hooks` order) in `clinic_network/tests/test_upstream_contract.py`
 - [X] T034 [P] ADR-002 for `clinic_network.api` v1 and the access classes in `docs/adr/0002-clinic-network-api-v1.md`
 - [X] T035 [P] Update `CLAUDE.md` (new modules, devbench, hooks parts) and `README.md`
-- [ ] T036 Run quickstart.md validation locally and in CI, including the Marley regression job
+- [X] T036 Run quickstart.md validation locally and in CI, including the Marley regression job
 
 ---
 
@@ -172,6 +172,27 @@ is `clinic_network/`.
 - [X] T038 [US1] Refuse API requests whose arguments name another clinic's record, in the auth hook in `clinic_network/tenancy.py` (research R5)
 - [X] T039 [US1] Make files on clinic records private through a `File` mixin instead of a doc_event, in `clinic_network/scope.py`
 - [X] T040 [US2] Guard membership: one clinic per user, no System Manager for clinic members, in `clinic_network/tenancy.py` (research R3)
+
+## Phase 12: Independent review and regression findings
+
+Source: `reviews/wave1-independent-review.md` (workflow.md step 7) and the local Marley regression
+run (706 tests).
+
+- [X] T041 [US1] Replace unsafe upstream queries wherever reachable: `override_whitelisted_methods` and rewriting a named `query` in the auth hook (`search.py`, finding 1); end-to-end tests call them by name
+- [X] T042 [US1] Classify Tag Link, Note, Document Follow, Auto Repeat, Email Account, Letter Head, Print Format as carriers; unstamped carriers hidden from clinic members except platform-owned Print Formats, Letter Heads and unattached Files (shared, read-only; review follow-up 1); User records filtered by membership (finding 2)
+- [X] T043 [US1] Check `company` and values inside `filters` in API arguments (finding 3)
+- [X] T044 [US2] Validate `Patient.user_id` (finding 4)
+- [X] T045 [US6] HMAC chain under a key derived from the master key, chained seals, anchor file written after commit (finding 5)
+- [X] T046 [US6] Clinic Auditor role reads its own clinic's trail (finding 6)
+- [X] T047 [US1] Files on clinic DocTypes stay private on every save, including uploads made before their record exists (finding 7, follow-up 2)
+- [X] T048 [US5] Refuse renaming a clinic's Company and deleting a Clinic Account (finding 8, nit)
+- [X] T049 [US3] Company immutable even inside `cross_clinic`; access log queued outside the caller's transaction (finding 9)
+- [X] T050 [US1] Fail closed on clinic sites for non-members without superuser roles (finding 10)
+- [X] T051 [US3] Backfill `company` on existing records on install and migrate (finding 11)
+- [X] T052 [US1] Replace Marley's `get_leave_from` (SQL injection) with a parameterised, permission-checked version
+- [X] T053 Scope isolation rules to clinic records and clinic sites: a clinic is a Company with a Clinic Account (regression run)
+- [ ] T054 Probe export (`reportview.export_query`) and global search in the harness (finding 12, partly done: upstream endpoints and private file download are covered end to end)
+- [ ] T055 Send the `get_leave_from` fix upstream to Marley (needs a person: outward-facing)
 
 ## Dependencies & Execution Order
 

@@ -1,6 +1,6 @@
 """clinic_network.api v1: the only module other apps may import (contracts/api.md, ADR-002)."""
 
-import inspect
+import sys
 from contextlib import contextmanager
 
 import frappe
@@ -67,17 +67,8 @@ def cross_clinic(reason: str):
 	"""Lift clinic filtering for a block of code; every use is logged with user, reason and caller."""
 	if not (reason or "").strip():
 		frappe.throw(_("A reason is required to work across clinics."))
-	caller = inspect.stack()[2]
-	entry = frappe.get_doc(
-		{
-			"doctype": "Cross Clinic Access Log",
-			"user": frappe.session.user,
-			"reason": reason,
-			"function": f"{caller.frame.f_globals.get('__name__')}.{caller.function}",
-		}
-	)
-	# The log must be written whatever the caller may read.
-	entry.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	caller = sys._getframe(2)  # 0: this generator, 1: contextlib's __enter__, 2: the caller
+	audit.log_cross_clinic(reason, f"{caller.f_globals.get('__name__')}.{caller.f_code.co_name}")
 	depth = frappe.flags.get("cross_clinic") or 0
 	frappe.flags.cross_clinic = depth + 1
 	try:

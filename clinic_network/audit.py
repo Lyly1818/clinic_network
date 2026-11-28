@@ -7,11 +7,16 @@ compares it with the latest seal, so an edited, inserted or removed row is repor
 """
 
 import hashlib
+import hmac
 import json
+import os
 
 import frappe
 from frappe import _
 from frappe.utils import now_datetime, today
+from frappe.utils.synchronization import filelock
+
+from clinic_network import crypto
 
 ACTIONS = ("read", "print", "export", "api_read", "cross_clinic")
 DIGEST_FIELDS = (
@@ -68,6 +73,26 @@ def write_entries(entries: list[dict]) -> None:
 		row.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
 
 
+def log_cross_clinic(reason: str, function: str) -> None:
+	"""Queue the Cross Clinic Access Log row: written outside the caller's transaction, so it survives
+	if the cross-clinic block fails and rolls back (FR-021)."""
+	frappe.enqueue(
+		"clinic_network.audit.write_cross_clinic_log",
+		queue="short",
+		user=frappe.session.user,
+		reason=reason,
+		function=function,
+		now=bool(frappe.flags.in_test),
+	)
+
+
+def write_cross_clinic_log(user: str, reason: str, function: str) -> None:
+	row = frappe.get_doc(
+		{"doctype": "Cross Clinic Access Log", "user": user, "reason": reason, "function": function}
+	)
+	row.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+
+
 # --- append-only controllers -----------------------------------------------------------------------
 
 
@@ -81,6 +106,15 @@ def refuse_delete(doc, method=None):
 
 
 # --- hash chain ------------------------------------------------------------------------------------
+#
+# Rows are chained with HMAC-SHA256 under a key derived from the master key, which is never in the
+# database: someone who can write the database can't recompute the chain after an edit. Each seal
+# is chained to the previous one, and its head is also appended to an anchor file outside the
+# database, so removing the latest seal together with its rows is detected too.
+
+
+def _chain_key() -> bytes:
+	return crypto.derived_key("audit-chain:v1")
 
 
 def row_digest(row) -> str:
@@ -88,54 +122,92 @@ def row_digest(row) -> str:
 	return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def chain(previous: str, digest: str) -> str:
-	return hashlib.sha256(f"{previous}:{digest}".encode()).hexdigest()
+def chain(previous: str, digest: str, key: bytes | None = None) -> str:
+	return hmac.new(key or _chain_key(), f"{previous}:{digest}".encode(), hashlib.sha256).hexdigest()
 
 
-def _latest_seal(company: str):
-	seals = frappe.get_all(
+def seal_digest(company: str, previous_seal_hash: str, head_hash: str, row_count: int, key=None) -> str:
+	return chain(previous_seal_hash, f"{company}:{head_hash}:{row_count}", key)
+
+
+def anchor_path() -> str:
+	return frappe.conf.get("clinic_audit_anchor_path") or frappe.get_site_path(
+		"logs", "clinic_audit_anchor.jsonl"
+	)
+
+
+def _write_anchor(company: str, row_count: int, seal_hash: str) -> None:
+	path = anchor_path()
+	os.makedirs(os.path.dirname(path), exist_ok=True)
+	with open(path, "a") as f:
+		f.write(json.dumps({"company": company, "row_count": row_count, "seal_hash": seal_hash}) + "\n")
+
+
+def latest_anchor(company: str) -> dict | None:
+	try:
+		with open(anchor_path()) as f:
+			entries = [json.loads(line) for line in f if line.strip()]
+	except FileNotFoundError:
+		return None
+	mine = [e for e in entries if e.get("company") == company]
+	return max(mine, key=lambda e: e["row_count"]) if mine else None
+
+
+def _seals(company: str) -> list:
+	return frappe.get_all(
 		"Clinic Audit Seal",
 		filters={"company": company},
-		fields=["head_hash", "row_count", "last_log"],
-		order_by="row_count desc",
-		limit=1,
+		fields=["name", "head_hash", "row_count", "last_log", "previous_seal_hash", "seal_hash"],
+		order_by="row_count asc",
 	)
-	return seals[0] if seals else None
 
 
 def seal_company(company: str) -> int:
 	"""Seal the clinic's unsealed rows; returns how many were sealed."""
-	seal = _latest_seal(company)
-	previous, count, last = (seal.head_hash, seal.row_count, seal.last_log) if seal else ("", 0, None)
+	with filelock(f"clinic_audit_seal_{frappe.scrub(company)}"):
+		return _seal_company(company)
+
+
+def _seal_company(company: str) -> int:
+	key = _chain_key()
+	seals = _seals(company)
+	seal = seals[-1] if seals else None
+	previous, count = (seal.head_hash, seal.row_count) if seal else ("", 0)
 	rows = frappe.get_all(
 		"Clinic Audit Log",
 		filters={"company": company, "chain_index": 0},
 		fields=["*"],
 		order_by="creation asc, name asc",
 	)
+	if not rows:
+		return 0
 	for row in rows:
 		count += 1
-		previous = chain(previous, row_digest(row))
+		previous = chain(previous, row_digest(row), key)
 		frappe.db.set_value(
 			"Clinic Audit Log",
 			row.name,
 			{"chain_hash": previous, "chain_index": count, "sealed_on": today()},
 			update_modified=False,
 		)
-		last = row.name
-	if rows:
-		seal_doc = frappe.get_doc(
-			{
-				"doctype": "Clinic Audit Seal",
-				"company": company,
-				"seal_date": today(),
-				"head_hash": previous,
-				"row_count": count,
-				"last_log": last,
-			}
-		)
-		# Sealing is a system job; no user holds create rights on seals.
-		seal_doc.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	previous_seal_hash = seal.seal_hash if seal else ""
+	seal_hash = seal_digest(company, previous_seal_hash, previous, count, key)
+	seal_doc = frappe.get_doc(
+		{
+			"doctype": "Clinic Audit Seal",
+			"company": company,
+			"seal_date": today(),
+			"head_hash": previous,
+			"row_count": count,
+			"last_log": rows[-1].name,
+			"previous_seal_hash": previous_seal_hash,
+			"seal_hash": seal_hash,
+		}
+	)
+	# Sealing is a system job; no user holds create rights on seals.
+	seal_doc.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	# Anchor only what is committed: a rolled-back seal must not look like a removed one.
+	frappe.db.after_commit.add(lambda: _write_anchor(company, count, seal_hash))
 	return len(rows)
 
 
@@ -150,26 +222,50 @@ def seal_all() -> None:
 
 
 def verify_chain(company: str) -> list[str]:
-	"""Problems found in the clinic's sealed chain; empty when intact."""
-	seal = _latest_seal(company)
+	"""Problems found in the clinic's sealed chain, seals and anchor; empty when intact."""
+	key = _chain_key()
+	problems = []
+
+	seals, previous_seal_hash = _seals(company), ""
+	for seal in seals:
+		if seal.previous_seal_hash != previous_seal_hash or seal.seal_hash != seal_digest(
+			company, previous_seal_hash, seal.head_hash, seal.row_count, key
+		):
+			problems.append(f"seal {seal.name}: doesn't chain to the previous seal")
+			break
+		previous_seal_hash = seal.seal_hash
+	heads = {s.row_count: s.head_hash for s in seals}
+
 	rows = frappe.get_all(
 		"Clinic Audit Log",
 		filters={"company": company, "chain_index": [">", 0]},
 		fields=["*"],
 		order_by="chain_index asc",
 	)
-	problems, previous = [], ""
+	previous = ""
 	for expected_index, row in enumerate(rows, start=1):
 		if row.chain_index != expected_index:
 			problems.append(f"row {row.name}: chain index {row.chain_index}, expected {expected_index}")
 			break
-		previous = chain(previous, row_digest(row))
+		previous = chain(previous, row_digest(row), key)
 		if row.chain_hash != previous:
 			problems.append(f"row {row.name}: hash mismatch")
 			break
-	if seal and not problems:
-		if len(rows) != seal.row_count:
-			problems.append(f"{len(rows)} sealed rows, seal records {seal.row_count}")
-		elif previous != seal.head_hash:
-			problems.append("chain head differs from the latest seal")
+		if expected_index in heads and heads[expected_index] != previous:
+			problems.append(f"seal at row {expected_index}: head differs from the chain")
+			break
+
+	if seals and not problems and len(rows) != seals[-1].row_count:
+		problems.append(f"{len(rows)} sealed rows, latest seal records {seals[-1].row_count}")
+	anchor = latest_anchor(company)
+	if seals and not anchor and not problems:
+		problems.append(f"no anchor at {anchor_path()} for {len(seals)} seals: can't rule out removed seals")
+	if anchor and not problems:
+		latest = seals[-1] if seals else None
+		if not latest or latest.row_count < anchor["row_count"]:
+			problems.append(f"seals end before the anchored row {anchor['row_count']}: rows or seals removed")
+		elif heads.get(anchor["row_count"]) is None or not any(
+			s.seal_hash == anchor["seal_hash"] for s in seals
+		):
+			problems.append("the anchored seal is missing or altered")
 	return problems
