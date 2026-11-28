@@ -5,7 +5,7 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 
-from clinic_network import crypto
+from clinic_network import crypto, lifecycle
 
 
 class ClinicAccount(Document):
@@ -13,7 +13,17 @@ class ClinicAccount(Document):
 		if not self.wrapped_data_key:
 			self.wrapped_data_key = crypto.new_wrapped_key(self.company)
 
+	def onload(self):
+		self.set_onload("allowed_next", lifecycle.allowed_next(self.status) if self.status else ())
+
+	def validate(self):
+		# status and lifecycle dates change only through clinic_network.lifecycle (spec 3.6)
+		lifecycle.guard(self)
+
+	def after_insert(self):
+		lifecycle.record_creation(self)
+
 	def on_trash(self):
 		# The account holds the clinic's wrapped data key; deleting it loses the clinic's encrypted
-		# data. Clinics are archived and purged through the lifecycle (Wave 2), never deleted here.
+		# data. Clinics are cancelled, archived and purged through the lifecycle, never deleted here.
 		frappe.throw(_("A Clinic Account can't be deleted."))

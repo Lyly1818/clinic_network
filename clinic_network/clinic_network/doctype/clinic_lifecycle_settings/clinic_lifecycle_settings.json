@@ -1,0 +1,66 @@
+{
+ "actions": [],
+ "creation": "2026-11-28 18:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "trial_days",
+  "grace_days",
+  "cancel_after_suspended_days"
+ ],
+ "fields": [
+  {
+   "fieldname": "trial_days",
+   "fieldtype": "Int",
+   "label": "Trial Length (Days)",
+   "default": "30",
+   "reqd": 1,
+   "non_negative": 1
+  },
+  {
+   "fieldname": "grace_days",
+   "fieldtype": "Int",
+   "label": "Grace Period After a Failed Payment (Days)",
+   "default": "14",
+   "reqd": 1,
+   "non_negative": 1
+  },
+  {
+   "fieldname": "cancel_after_suspended_days",
+   "fieldtype": "Int",
+   "label": "Cancel After Suspended For (Days)",
+   "default": "0",
+   "non_negative": 1,
+   "description": "0 = never: a suspended clinic is cancelled only by a person. Cancellation starts the 90-day purge clock."
+  }
+ ],
+ "issingle": 1,
+ "links": [],
+ "modified": "2026-11-28 18:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Clinic Lifecycle Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "System Manager",
+   "create": 1,
+   "write": 1,
+   "read": 1,
+   "print": 1,
+   "email": 1
+  },
+  {
+   "role": "Platform Admin",
+   "create": 1,
+   "write": 1,
+   "read": 1,
+   "print": 1,
+   "email": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}
