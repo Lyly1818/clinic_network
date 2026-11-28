@@ -23,6 +23,16 @@ class ClinicAccount(Document):
 	def after_insert(self):
 		lifecycle.record_creation(self)
 
+	def db_set(self, fieldname, value=None, *args, **kwargs):
+		# db_set skips validate (and so lifecycle.guard); lifecycle.py itself never calls it
+		fields = fieldname.keys() if isinstance(fieldname, dict) else [fieldname]
+		if set(fields) & set(lifecycle.LIFECYCLE_FIELDS) and not self.flags.get("lifecycle_change"):
+			frappe.throw(
+				_("A clinic's status and lifecycle dates change only through the lifecycle (Change Status)."),
+				frappe.PermissionError,
+			)
+		return super().db_set(fieldname, value, *args, **kwargs)
+
 	def on_trash(self):
 		# The account holds the clinic's wrapped data key; deleting it loses the clinic's encrypted
 		# data. Clinics are cancelled, archived and purged through the lifecycle, never deleted here.

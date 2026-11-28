@@ -54,8 +54,10 @@ Permissions: Platform Admin and System Manager read/write.
 ## Patch
 
 `clinic_network.patches.v2_0.clinic_account_lifecycle_dates` (post model sync): for each
-existing Clinic Account, set `status_since` (now) and the dates its status needs, counting from
-the patch day so no deadline lands in the past: Trial → trial end = today + `trial_days`; Past due
-→ since today, grace end = today + `grace_days`; Suspended → those plus suspended today;
-Cancelled and Archived → cancelled today, purge due today + 90 (Archived also archived today).
-Fills only empty fields; records a `Migration` event per account it changed.
+Clinic Account created before the lifecycle (no `status_since`), set `status_since` (now) and the
+dates its status needs, counting from the patch day so no deadline lands in the past: Trial →
+trial end = today + `trial_days`; Past due → since today, grace end = today + `grace_days`;
+Suspended → those plus suspended today; Cancelled → cancelled today, purge due today + 90.
+An Archived account not yet purged becomes **Cancelled** the same way (spec D10); an Archived
+account already purged stays Archived. Records a `Migration` event per account it changed (and the
+90-day purge notice for Cancelled ones).

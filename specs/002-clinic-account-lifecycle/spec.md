@@ -207,6 +207,11 @@ Each is listed under "Decisions for you" in the PR.
   [ADR-003](../../docs/adr/0003-lifecycle-in-the-public-api.md) proposes `api.clinic_can()` and
   `api.clinic_status()`.
 
+- **D10. Archived accounts from before the lifecycle.** The patch turns an existing Archived
+  account that hasn't been purged into Cancelled, with a 90-day export window counted from the
+  patch day, and then the usual notices: under D1 Archived is the state after the export window,
+  and these accounts never had one. An Archived account already purged stays Archived.
+
 ### Open questions for a person (not implemented)
 
 - **Q1. Administrative suspension.** There is no way to suspend a clinic for abuse, legal or

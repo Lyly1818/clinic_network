@@ -247,6 +247,12 @@ class TestTransitions(LifecycleTestCase):
 		self.assertEqual(lifecycle.status_of(self.one), "Active")
 		self.assertEqual(len(events(self.one)), before)
 
+	def test_expected_from_must_be_a_known_status(self):
+		for typo in ("Past Due", "trial", "Paused"):
+			with self.subTest(typo=typo), self.assertRaises(frappe.ValidationError):
+				lifecycle.transition(self.one, "Active", "synthetic", "Billing", expected_from=typo)
+		self.assertEqual(lifecycle.status_of(self.one), "Trial")
+
 	def test_deadlines_for_banners_and_notices(self):
 		lifecycle.payment_failed(self.one, "synthetic")
 		doc = account(self.one)
@@ -361,6 +367,17 @@ class TestGuard(LifecycleTestCase):
 			doc.set(field, "2020-01-01")
 			with self.subTest(field=field), self.assertRaises(frappe.PermissionError):
 				doc.save()
+
+	def test_db_set_of_lifecycle_fields_is_refused(self):
+		doc = account(self.one)
+		field = "status"  # held in a variable: Semgrep can't see it, the controller can
+		for fieldname, value in ((field, "Archived"), ({"purge_due_on": "2020-01-01"}, None)):
+			with self.subTest(fieldname=fieldname), self.assertRaises(frappe.PermissionError):
+				doc.db_set(fieldname, value)
+		self.assertEqual(lifecycle.status_of(self.one), "Trial")
+		self.assertIsNone(account(self.one).purge_due_on)
+		doc.db_set("clinic_name", "Renamed by db_set")
+		self.assertEqual(account(self.one).clinic_name, "Renamed by db_set")
 
 	def test_rest_set_value_is_refused(self):
 		import frappe.client
@@ -699,33 +716,50 @@ class TestPurgeHandOver(LifecycleTestCase):
 			lifecycle.mark_purged(self.one, "synthetic: twice")
 
 
+def as_before_the_lifecycle(company, status, **values):
+	"""An account as it was before the lifecycle: a status and no lifecycle dates."""
+	frappe.db.set_value(
+		"Clinic Account",
+		company,
+		{"status": status, **{f: None for f in lifecycle.LIFECYCLE_FIELDS if f != "status"}, **values},
+	)
+
+
 class TestPurgeNeedsNotices(LifecycleTestCase):
-	def test_archived_account_from_before_the_lifecycle_gets_notices_before_purge(self):
+	def test_archived_account_from_before_the_lifecycle_keeps_its_export_window(self):
 		from clinic_network.patches.v2_0 import clinic_account_lifecycle_dates as patch_module
 
-		frappe.db.set_value(
-			"Clinic Account",
-			self.one,
-			{"status": "Archived", **{f: None for f in lifecycle.LIFECYCLE_FIELDS if f != "status"}},
-		)
+		as_before_the_lifecycle(self.one, "Archived")
 		patch_module.backfill(account(self.one))
+		self.assertEqual(lifecycle.status_of(self.one), "Cancelled")
+		self.assertTrue(lifecycle.can(self.one, "export"))
 		purge_due = account(self.one).purge_due_on
+		self.assertEqual(getdate(purge_due), getdate(add_days(today(), 90)))
 		with freeze_time(purge_due):
-			self.assertFalse(lifecycle.purge_allowed(self.one), "no 30- or 7-day notice yet")
-			lifecycle.daily()  # the 30-day notice, late: the purge moves 30 days later
 			self.assertFalse(lifecycle.purge_allowed(self.one))
-		self.assertEqual([e.notice_days for e in events(self.one, event="Purge notice")], [90, 30])
-		after_30 = account(self.one).purge_due_on
-		self.assertEqual(getdate(after_30), getdate(add_days(purge_due, 30)))
-		with freeze_time(after_30):
-			lifecycle.daily()  # the 7-day notice, late: 7 more days
-			self.assertFalse(lifecycle.purge_allowed(self.one))
+		for day in (-30, -7, 0):
+			with freeze_time(add_days(purge_due, day)):
+				lifecycle.daily()
 		self.assertEqual([e.notice_days for e in events(self.one, event="Purge notice")], [90, 30, 7])
-		final = account(self.one).purge_due_on
-		with freeze_time(final):
-			lifecycle.daily()
-			self.assertTrue(lifecycle.purge_allowed(self.one))
+		with freeze_time(purge_due):
 			self.assertEqual(lifecycle.status_of(self.one), "Archived")
+			self.assertTrue(lifecycle.purge_allowed(self.one))
+
+	def test_cancelled_account_without_a_cancellation_date_gets_no_notices(self):
+		put_in(self.one, "Cancelled")
+		purge_due = account(self.one).purge_due_on
+		frappe.db.delete("Clinic Lifecycle Event", {"company": self.one, "to_status": "Cancelled"})
+		frappe.db.set_value("Clinic Account", self.one, "cancelled_on", None)
+		frappe.clear_document_cache("Clinic Account", self.one)
+		for day in (-30, -29, 0):
+			with freeze_time(add_days(purge_due, day)):
+				lifecycle.daily()
+				self.assertFalse(lifecycle.purge_allowed(self.one))
+		self.assertFalse(events(self.one, event="Purge notice"), "no fresh notice cycle every day")
+		self.assertEqual(lifecycle.status_of(self.one), "Cancelled")
+		self.assertTrue(
+			frappe.db.exists("Error Log", {"method": ["like", f"%daily job failed for {self.one}%"]})
+		)
 
 	def test_purge_waits_for_the_seven_day_notice_to_age(self):
 		put_in(self.one, "Archived")
@@ -750,15 +784,11 @@ class TestPatch(LifecycleTestCase):
 		):
 			with self.subTest(status=status):
 				new_account(self.one)
-				# an account as it was before the lifecycle: a status, no dates
-				frappe.db.set_value(
-					"Clinic Account",
-					self.one,
-					{"status": status, **{f: None for f in lifecycle.LIFECYCLE_FIELDS if f != "status"}},
-				)
+				as_before_the_lifecycle(self.one, status)
 				self.assertTrue(patch.backfill(account(self.one)))
 				doc = account(self.one)
-				self.assertEqual(doc.status, status)
+				# an archived clinic that was never purged gets its export window (decision D10)
+				self.assertEqual(doc.status, "Cancelled" if status == "Archived" else status)
 				self.assertTrue(doc.status_since)
 				self.assertEqual(getdate(doc.get(field)), getdate(add_days(today(), days)))
 				self.assertEqual(
@@ -766,3 +796,11 @@ class TestPatch(LifecycleTestCase):
 					"Migration",
 				)
 				self.assertFalse(patch.backfill(account(self.one)), "a second run changes nothing")
+
+	def test_archived_and_already_purged_stays_archived(self):
+		from clinic_network.patches.v2_0 import clinic_account_lifecycle_dates as patch
+
+		as_before_the_lifecycle(self.one, "Archived", purged_on="2026-01-15")
+		patch.backfill(account(self.one))
+		doc = account(self.one)
+		self.assertEqual((doc.status, str(doc.purged_on)), ("Archived", "2026-01-15"))

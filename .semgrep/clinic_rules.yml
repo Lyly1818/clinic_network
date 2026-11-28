@@ -59,10 +59,14 @@ rules:
       (transition, payment_succeeded/failed, cancel, mark_purged). A direct write skips the
       transition table, the Clinic Lifecycle Event and its listeners
       (specs/002-clinic-account-lifecycle/contracts/lifecycle.md). Other Clinic Account fields:
-      use doc.save().
+      use doc.save(), or frappe.db.set_value with a literal field name.
+    # Known limits (contracts/lifecycle.md): frappe.qb.update(<variable>), doc.db_update(), raw SQL
+    # inside cross_clinic, and a doctype name held in a variable. ClinicAccount.db_set refuses
+    # lifecycle fields at runtime, whatever the field name expression.
     paths:
       exclude: ["clinic_network/lifecycle.py", "**/patches/**", "**/tests/**", "**/test_*.py"]
     pattern-either:
+      # set_value / db_set naming a lifecycle date field
       - patterns:
           - pattern-either:
               - pattern: 'frappe.db.set_value("Clinic Account", $NAME, "$F", ...)'
@@ -72,10 +76,24 @@ rules:
           - metavariable-regex:
               metavariable: $F
               # `status` is only matched through set_value("Clinic Account"): db_set("status") is
-              # common on other DocTypes.
+              # common on other DocTypes (ClinicAccount.db_set refuses it at runtime).
               regex: ^(status_since|trial_ends_on|past_due_since|grace_ends_on|suspended_on|cancelled_on|purge_due_on|purge_notice_30_on|purge_notice_7_on|archived_on|purged_on)$
       - pattern: 'frappe.db.set_value("Clinic Account", $NAME, "status", ...)'
-      - pattern: 'frappe.db.set_value("Clinic Account", $NAME, {..., "status": $V, ...}, ...)'
+      # set_value on Clinic Account whose fields aren't one literal name (a dict, a variable, a
+      # keyword argument) or that names the doctype by keyword: can't be checked, so refused
+      - patterns:
+          - pattern-either:
+              - pattern: 'frappe.db.set_value("Clinic Account", ...)'
+              - pattern: 'frappe.db.set_value(..., dt="Clinic Account", ...)'
+          - pattern-not: 'frappe.db.set_value("Clinic Account", $NAME, "$F", ...)'
+      - pattern: 'frappe.db.bulk_update("Clinic Account", ...)'
       - pattern: 'frappe.qb.update("Clinic Account")'
       - pattern: 'frappe.qb.update(frappe.qb.DocType("Clinic Account"))'
       - pattern: 'frappe.qb.update(DocType("Clinic Account"))'
+      # the flags that let a save or an event insert past the lifecycle's own guards
+      - pattern: '$X.flags.lifecycle_change = $V'
+      - pattern: '$X.flags.from_lifecycle = $V'
+      - pattern: '$X.flags["lifecycle_change"] = $V'
+      - pattern: '$X.flags["from_lifecycle"] = $V'
+      - pattern: '$X.flags.update({..., "lifecycle_change": $V, ...})'
+      - pattern: '$X.flags.update({..., "from_lifecycle": $V, ...})'

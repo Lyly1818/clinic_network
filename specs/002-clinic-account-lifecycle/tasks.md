@@ -55,3 +55,10 @@ fail before the implementation.
 - [X] T023 Commit per account in the daily job; savepoint-rollback fallback; unique savepoint names; tests
 - [X] T024 Semgrep rule `clinic-lifecycle-fields-outside-lifecycle` with rule tests
 - [X] T025 `lifecycle.deadlines()`; event inserts only from the lifecycle, server-set timestamp; tests
+
+## Phase 6: Re-review fixes
+
+- [X] T026 `ClinicAccount.db_set` refuses lifecycle fields; Semgrep rule covers flags, non-literal and keyword fields, `bulk_update`; rule tests; known limits documented
+- [X] T027 `expected_from` validated against `STATUSES`; no fresh notice cycle without `cancelled_on`
+- [X] T028 Patch: Archived and not purged → Cancelled with a fresh export window (D10); tests
+- [X] T029 Contract: `deadlines()` wrappers take the company from `api.current_clinic()`; `daily()` is scheduler-only

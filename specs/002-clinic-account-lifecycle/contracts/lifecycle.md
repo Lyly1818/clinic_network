@@ -100,7 +100,8 @@ lifecycle.mark_purged(company, reason, source="Scheduler") -> Document
   inside a savepoint: if anything fails (including a listener), the change and its event are
   undone and the error propagates. It returns the event, or `None` for a no-op.
 - `expected_from`: if given and the account isn't in that status once its row is locked,
-  `transition` does nothing and returns `None`. Pass it whenever you decide on a transition from
+  `transition` does nothing and returns `None`. It must be one of `STATUSES` (a typo such as
+  `"Past Due"` raises rather than silently matching nothing). Pass it whenever you decide on a transition from
   a status you read earlier (a listing, a webhook payload): otherwise a clinic that paid in the
   meantime could be moved on from its new status.
 - Listeners may call `transition()` themselves (savepoints are uniquely named). `reason` is required. `source` is one of
@@ -118,12 +119,16 @@ lifecycle.mark_purged(company, reason, source="Scheduler") -> Document
   purge notice sent at least 7 days earlier.
 - `mark_purged`: only while `purge_allowed(company)` is True; sets `purged_on` and records an event `Purged`. It deletes nothing: the purge
   itself is the export/purge task's, which checks `purge_allowed` before deleting anything.
-- `deadlines` doesn't check permissions (clinic members can't read Clinic Account): show a
-  clinic only its own.
+- `deadlines` doesn't check permissions (clinic members can't read Clinic Account). A
+  whitelisted wrapper around it (for a banner) **must take the company from
+  `api.current_clinic()`, never from a client argument**, so a clinic sees only its own.
 - Errors: `lifecycle.IllegalTransition` (a `frappe.ValidationError`), `frappe.DoesNotExistError`
   for a Company without a Clinic Account.
 
 ## Time-based transitions (daily job `clinic_network.lifecycle.daily`)
+
+**Scheduler only.** `daily()` commits after each account, so never call it from a request, a
+listener or other code that expects to roll back; tests replace `lifecycle._commit`.
 
 In this order. The listing is unlocked, so each account is re-checked under its row lock
 (status and date) before anything changes; each runs in its own savepoint and is **committed on
@@ -188,9 +193,22 @@ def on_lifecycle_event(event, method=None):
 
 Only `lifecycle` can insert events (any other insert is refused, even with
 `ignore_permissions`), and the server sets `user` and `timestamp`: a backdated notice can't
-unlock an early purge. Changing a Clinic Account's lifecycle fields with `db_set`,
-`frappe.db.set_value` or a query-builder update is blocked by the Semgrep rule
-`clinic-lifecycle-fields-outside-lifecycle` (outside `lifecycle.py` and `patches/`).
+unlock an early purge.
+
+### What stops other ways round the lifecycle
+
+- `save()` from any path (form, REST, import, code): the controller's `validate` guard.
+- `doc.db_set(...)` of a lifecycle field, whatever the field name expression: refused by
+  `ClinicAccount.db_set` at runtime (`lifecycle.py` never calls `db_set`).
+- Semgrep rule `clinic-lifecycle-fields-outside-lifecycle` (outside `lifecycle.py` and
+  `patches/`): `frappe.db.set_value("Clinic Account", ...)` naming a lifecycle field, or with
+  fields that aren't one literal name (a dict, a variable, `field=` keyword) or `dt=` keyword;
+  `db_set` with a literal lifecycle date field; `frappe.db.bulk_update("Clinic Account", ...)`;
+  `frappe.qb.update("Clinic Account")` / `DocType("Clinic Account")`; and setting
+  `flags.lifecycle_change` or `flags.from_lifecycle`.
+- **Known limits** (review catches these, nothing else does): `frappe.qb.update(<variable>)`,
+  `doc.db_update()` called directly, a doctype name held in a variable
+  (`frappe.db.set_value(dt, ...)`), and raw SQL inside `api.cross_clinic(...)`.
 
 Event fields: `company`, `event` (`Transition`, `Purge notice`, `Purged`), `from_status`
 (empty for a new account), `to_status`, `reason`, `source`, `user`, `timestamp`, `notice_days`

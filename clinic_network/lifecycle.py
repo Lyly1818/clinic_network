@@ -143,7 +143,7 @@ def transition(company: str, to_status: str, reason: str, source: str, *, expect
 	already in that status, or isn't in `expected_from` once its row is locked (a caller acting on
 	what it read earlier). Raises IllegalTransition for a move the table (or its date guard)
 	doesn't allow. Doesn't check the session user's permission: callers authorise their actor."""
-	_check_arguments(to_status, reason, source)
+	_check_arguments(to_status, reason, source, expected_from)
 	doc = _locked(company)
 	from_status = doc.status
 	if to_status == from_status or (expected_from is not None and from_status != expected_from):
@@ -301,9 +301,11 @@ def _purge_window_daily(company: str, on) -> None:
 # --- internals -------------------------------------------------------------------------------------
 
 
-def _check_arguments(to_status, reason, source) -> None:
-	if to_status is not None and to_status not in STATUSES:
-		frappe.throw(_("Unknown clinic status {0}").format(to_status))
+def _check_arguments(to_status, reason, source, expected_from=None) -> None:
+	for status in (to_status, expected_from):
+		# a typo ("Past Due") must fail, not silently match nothing
+		if status is not None and status not in STATUSES:
+			frappe.throw(_("Unknown clinic status {0}").format(status))
 	if not (reason or "").strip():
 		frappe.throw(_("A reason is required to change a clinic's status."))
 	if source not in SOURCES:
@@ -383,7 +385,7 @@ def _guard_passes(doc, to_status: str) -> bool:
 
 def _notice_period_over(doc, on, sent=None) -> bool:
 	"""The purge date has come and the 7-day notice went out at least 7 days before `on`."""
-	if not _reached(doc.purge_due_on, on):
+	if not _reached(doc.purge_due_on, on) or not doc.cancelled_on:
 		return False
 	last_notice = PURGE_NOTICE_DAYS[-1]
 	sent_on = (sent if sent is not None else _notices_sent(doc)).get(last_notice)
@@ -407,7 +409,8 @@ def _notices_sent(doc) -> dict[int, object]:
 def _cancellation_started(doc):
 	"""When the current cancellation began: its Transition event (a reactivation followed by a new
 	cancellation starts a new notice cycle), or, for an account patched in already cancelled or
-	archived, the start of its cancelled_on day."""
+	archived, the start of its cancelled_on day. Every Cancelled or Archived account has a
+	cancelled_on; one without it is an error (logged by the daily job), never a fresh notice cycle."""
 	started = frappe.db.get_value(
 		"Clinic Lifecycle Event",
 		{"company": doc.name, "event": TRANSITION, "to_status": CANCELLED},
@@ -416,7 +419,9 @@ def _cancellation_started(doc):
 	)
 	if started:
 		return started
-	return get_datetime(doc.cancelled_on) if doc.cancelled_on else now_datetime()
+	if not doc.cancelled_on:
+		frappe.throw(_("Clinic {0} is {1} without a cancellation date.").format(doc.name, _(doc.status)))
+	return get_datetime(doc.cancelled_on)
 
 
 def _notice_reason(doc) -> str:
