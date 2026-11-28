@@ -63,7 +63,12 @@ class TestDomainResolution(IntegrationTestCase):
 		# from data that doesn't have the change yet.
 		before = tenancy.domain_map()
 		frappe.get_doc(
-			{"doctype": "Clinic Domain", "domain": "late.test", "company": self.f.A.company, "dns_verified": 1}
+			{
+				"doctype": "Clinic Domain",
+				"domain": "late.test",
+				"company": self.f.A.company,
+				"dns_verified": 1,
+			}
 		).insert()
 		frappe.cache.set_value(tenancy.DOMAIN_CACHE_KEY, before)
 		frappe.db.after_commit.run()
@@ -72,11 +77,16 @@ class TestDomainResolution(IntegrationTestCase):
 	def test_domain_map_is_dropped_when_the_change_rolls_back(self):
 		# This connection's own lookups see the uncommitted change; a rollback must not leave it cached.
 		frappe.get_doc(
-			{"doctype": "Clinic Domain", "domain": "undone.test", "company": self.f.A.company, "dns_verified": 1}
+			{
+				"doctype": "Clinic Domain",
+				"domain": "undone.test",
+				"company": self.f.A.company,
+				"dns_verified": 1,
+			}
 		).insert()
 		self.assertEqual(tenancy.clinic_for_host("undone.test"), self.f.A.company)
 		frappe.db.after_rollback.run()
-		self.assertIsNone(frappe.cache.get_value(tenancy.DOMAIN_CACHE_KEY))
+		self.assertFalse(frappe.cache.exists(tenancy.DOMAIN_CACHE_KEY))  # get_value would memoise the miss
 
 	def test_one_primary_domain_per_clinic(self):
 		with self.assertRaises(frappe.ValidationError):

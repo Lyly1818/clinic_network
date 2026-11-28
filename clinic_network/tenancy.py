@@ -42,8 +42,16 @@ def domain_map() -> dict[str, str]:
 	return frappe.cache.get_value(DOMAIN_CACHE_KEY, generator=_load_domain_map)
 
 
-def clear_domain_cache(doc=None, method=None):
+def _drop_domain_map():
 	frappe.cache.delete_value(DOMAIN_CACHE_KEY)
+
+
+def clear_domain_cache(doc=None, method=None):
+	"""Drop the map now, and again when the transaction ends: until it commits, another connection
+	can rebuild the map without the change, and this one can cache a change that then rolls back."""
+	_drop_domain_map()
+	frappe.db.after_commit.add(_drop_domain_map)
+	frappe.db.after_rollback.add(_drop_domain_map)
 
 
 def clinic_for_host(host: str | None) -> str | None:
