@@ -17,8 +17,15 @@ the checks). Every task cites the spec sections it implements.
 4. Every installed DocType is classified in the scope registry (`direct`, `via_parent`, `global`,
    `platform`, `framework`). A `direct` DocType has a `company` field.
 5. No raw SQL (`frappe.db.sql` and friends) and no `ignore_permissions=True` outside
-   `with api.cross_clinic(reason):`. A reviewed exception gets `# nosemgrep: <rule-id>` with the
-   reason on the same line.
+   `with api.cross_clinic(reason):`. A reviewed exception gets `# nosemgrep: <rule-id>` on the
+   line where the call starts (keep that call on one line, or ruff's wrapping moves the comment
+   off it), with the reason in a comment above.
+7. Clinic members never hold `System Manager` (enforced; ADR-002): it controls code, permissions
+   and settings for every clinic on the shared site.
+8. Upstream SQL that bypasses permissions is closed at its choke point, never by editing upstream:
+   `Report` mixin (`reports.py`), wrapped `standard_queries` (`search.py`), the API argument guard
+   (`tenancy.check_arguments`). A new upstream report becomes available to clinics only through
+   `clinic_safe_reports` plus an isolation test.
 6. Order of preference for extending upstream: new DocType linked to Marley's → Custom Field /
    Property Setter → `doc_events` → `override_doctype_class` (subclass, call `super()`) →
    `override_whitelisted_methods`.
@@ -29,6 +36,14 @@ the checks). Every task cites the spec sections it implements.
   `clinic_network/hooks_parts/<feature>.py`; they are merged automatically (merge rules in
   `hooks_parts/__init__.py`). Don't edit another feature's part.
 - DocTypes: `clinic_network/clinic_network/doctype/` (module "Clinic Network").
+- Modules: `api.py` (public, contracts in `specs/001-clinic-isolation-core/contracts/`),
+  `tenancy.py` (host → clinic, membership, login/request checks), `scope.py` (registry, permission
+  hooks, stamping, links, shares), `classification.py` (reviewed scope lists for upstream
+  DocTypes), `crypto.py`, `audit.py`, `reports.py`, `search.py`, `setup.py` (roles, `company`
+  Custom Fields from the registry on install/migrate).
+- An upstream DocType the classification test reports: decide its scope in `classification.py`
+  (holds patient/party/clinic data → `direct`; shared reference data → `global`).
+- Feature specs, plans and tasks: `specs/<NNN-feature>/` (Spec Kit; `.claude/skills/speckit-*`).
 - Fixtures: exported with `bench --site <site> export-fixtures --app clinic_network`, filtered
   to module "Clinic Network". Never hand-edit exported JSON.
 - `patches.txt`: append one line per patch; conflicts are resolved at merge.
@@ -42,10 +57,21 @@ the checks). Every task cites the spec sections it implements.
   Field. Patient Appointment, Patient Encounter, Healthcare Service Unit, Vital Signs, Lab Test
   and Clinical Procedure already have one.
 - Pinned versions: `.github/upstream-pins.env`. Python 3.14, Node 24, MariaDB 11.8.
+- `/api/method/login` runs before `before_request` hooks, so login checks resolve the host
+  themselves (`tenancy.check_login`).
+- Marley's practitioner link search uses `frappe.get_all`; `search.py` filters it.
 
 ## Commands
 
-Run from the bench directory unless noted.
+Local bench: `devbench/` beside this repo (Docker; this checkout is soft-linked into it):
+
+```bash
+cd ../devbench && docker compose up -d && docker compose exec bench bash
+cd ~/data/frappe-bench   # then the bench commands below
+```
+
+Run from the bench directory unless noted. After changing hooks or classification, run
+`bench --site test.localhost migrate` first (it creates the `company` Custom Fields).
 
 ```bash
 bench --site test.localhost run-tests --app clinic_network

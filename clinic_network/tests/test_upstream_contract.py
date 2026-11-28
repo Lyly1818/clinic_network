@@ -66,3 +66,49 @@ class TestUpstreamContract(IntegrationTestCase):
 					df is None or df.get("is_custom_field"),
 					f"Marley now ships {doctype}.company; replace the custom field with a patch (spec 11)",
 				)
+
+
+class TestWave1UpstreamBehaviour(IntegrationTestCase):
+	"""Framework behaviour the isolation layer relies on (research R1, R4, R5)."""
+
+	def test_every_report_entry_point_checks_report_is_permitted(self):
+		import inspect
+
+		from frappe.desk import query_report
+
+		self.assertIn("is_permitted()", inspect.getsource(query_report.get_report_doc))
+
+	def test_doctype_class_extensions_are_applied(self):
+		from clinic_network.reports import ClinicReportMixin
+		from clinic_network.scope import ClinicFileMixin
+
+		self.assertIsInstance(frappe.new_doc("Report"), ClinicReportMixin)
+		self.assertIsInstance(frappe.new_doc("File"), ClinicFileMixin)
+
+	def test_wildcard_permission_hooks_are_merged(self):
+		import inspect
+
+		from frappe.model.db_query import DatabaseQuery
+		from frappe.permissions import has_controller_permissions
+
+		self.assertIn('hooks.get("*"', inspect.getsource(DatabaseQuery.get_permission_query_conditions))
+		self.assertIn('hooks.get("*"', inspect.getsource(has_controller_permissions))
+
+	def test_on_login_runs_before_the_session_is_created(self):
+		import inspect
+
+		from frappe.auth import LoginManager
+
+		source = inspect.getsource(LoginManager.post_login)
+		self.assertLess(source.index('run_trigger("on_login")'), source.index("make_session"))
+
+	def test_upstream_search_queries_on_clinic_doctypes_are_wrapped(self):
+		from clinic_network import scope
+		from clinic_network.search import WRAPPED
+
+		for doctype, queries in (frappe.get_hooks("standard_queries") or {}).items():
+			if scope.scope_of(doctype) != scope.DIRECT:
+				continue
+			with self.subTest(doctype=doctype):
+				self.assertIn(doctype, WRAPPED)
+				self.assertEqual(queries[-1], "clinic_network.search.same_clinic_search")
