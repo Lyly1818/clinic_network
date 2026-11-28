@@ -239,21 +239,22 @@ def _scalars(value) -> list:
 	return [v for v in (value if isinstance(value, list | tuple) else [value]) if isinstance(v, str) and v]
 
 
-def named_records(args) -> list[tuple[str, str]]:
+def named_records(request_args) -> list[tuple[str, str]]:
 	"""(doctype, name) pairs a request names, at top level and inside its `filters`."""
 	refs = []
-	for source in (args, _filter_values(args.get("filters"))):
+	for source in (request_args, _filter_values(request_args.get("filters"))):
 		for param, doctype in {**ARGUMENT_DOCTYPES, "company": "Company"}.items():
 			refs += [(doctype, v) for v in _scalars(source.get(param))]
 		refs += [(source.get(dt), source.get(dn)) for dt, dn in DOCTYPE_NAME_ARGUMENTS]
 	return [(dt, dn) for dt, dn in refs if isinstance(dt, str) and isinstance(dn, str) and dt and dn]
 
 
-def check_arguments(clinic: str, args=None):
+def check_arguments(clinic: str, request_args=None):
 	from clinic_network.scope import company_of
 
 	others = clinic_companies() - {clinic}
-	for doctype, name in named_records(args if args is not None else frappe.local.form_dict):
+	form_dict = request_args if request_args is not None else frappe.local.form_dict
+	for doctype, name in named_records(form_dict):
 		company = name if doctype == "Company" else company_of(doctype, name)
 		if company and company != clinic and (doctype != "Company" or company in others):
 			frappe.throw(_("This record belongs to another clinic."), frappe.PermissionError)

@@ -100,8 +100,9 @@ def _backfill_carrier(doctype: str) -> None:
 		for ref in referenced:
 			if not ref or scope.scope_of(ref) != scope.DIRECT or not scope.has_company_field(ref):
 				continue
-			# Only called from backfill_company, inside its cross_clinic block.
-			frappe.db.sql(  # nosemgrep: clinic-raw-sql-outside-cross-clinic
+			# Only called from backfill_company, inside its cross_clinic block. Table and column names
+			# come from DocType metadata, never from input; the value is a bound parameter.
+			frappe.db.sql(  # nosemgrep: clinic-raw-sql-outside-cross-clinic, frappe-sql-format-injection
 				f"""update `tab{doctype}` c join `tab{ref}` r on r.`name` = c.`{name_field}`
 				set c.`company` = r.`company`
 				where c.`{dt_field}` = %s and ifnull(c.`company`, '') = ''""",

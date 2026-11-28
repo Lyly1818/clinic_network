@@ -31,12 +31,12 @@ REPLACEMENTS = {
 SEARCH_ARGUMENTS = ("query",)
 
 
-def replace_unsafe_query(args) -> None:
+def replace_unsafe_query(form_dict) -> None:
 	"""Auth hook helper: point a search request that names an unsafe upstream query at its
 	replacement."""
 	for key in SEARCH_ARGUMENTS:
-		if (query := args.get(key)) in REPLACEMENTS:
-			args[key] = REPLACEMENTS[query]
+		if (query := form_dict.get(key)) in REPLACEMENTS:
+			form_dict[key] = REPLACEMENTS[query]
 
 
 def _row_name(row):
@@ -46,7 +46,15 @@ def _row_name(row):
 
 
 @frappe.whitelist()
-def same_clinic_search(doctype, txt, searchfield, start, page_len, filters=None, **kwargs):
+def same_clinic_search(
+	doctype: str,
+	txt: str,
+	searchfield: str,
+	start: int,
+	page_len: int,
+	filters: dict | str | None = None,
+	**kwargs,
+):
 	"""Run the upstream query, then keep only rows the user may read."""
 	upstream = WRAPPED.get(doctype)
 	if not upstream:
@@ -61,7 +69,9 @@ def same_clinic_search(doctype, txt, searchfield, start, page_len, filters=None,
 
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
-def get_leave_from(doctype, txt, searchfield, start, page_len, filters):
+def get_leave_from(
+	doctype: str, txt: str, searchfield: str, start: int, page_len: int, filters: dict | str | None = None
+):
 	"""Same result as Marley's get_leave_from, parameterised and permission-checked."""
 	if isinstance(filters, str):
 		filters = frappe.parse_json(filters)

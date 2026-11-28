@@ -139,13 +139,14 @@ def anchor_path() -> str:
 def _write_anchor(company: str, row_count: int, seal_hash: str) -> None:
 	path = anchor_path()
 	os.makedirs(os.path.dirname(path), exist_ok=True)
-	with open(path, "a") as f:
+	# The path comes from site config (set by the operator), never from a request.
+	with open(path, "a") as f:  # nosemgrep: frappe-security-file-traversal
 		f.write(json.dumps({"company": company, "row_count": row_count, "seal_hash": seal_hash}) + "\n")
 
 
 def latest_anchor(company: str) -> dict | None:
 	try:
-		with open(anchor_path()) as f:
+		with open(anchor_path()) as f:  # nosemgrep: frappe-security-file-traversal
 			entries = [json.loads(line) for line in f if line.strip()]
 	except FileNotFoundError:
 		return None

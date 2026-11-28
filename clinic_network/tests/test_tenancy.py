@@ -58,6 +58,26 @@ class TestDomainResolution(IntegrationTestCase):
 		domain.save()
 		self.assertIsNone(tenancy.clinic_for_host("moving.test"))
 
+	def test_domain_map_is_dropped_again_when_the_change_commits(self):
+		# A request on another connection can rebuild the map between the save and the commit,
+		# from data that doesn't have the change yet.
+		before = tenancy.domain_map()
+		frappe.get_doc(
+			{"doctype": "Clinic Domain", "domain": "late.test", "company": self.f.A.company, "dns_verified": 1}
+		).insert()
+		frappe.cache.set_value(tenancy.DOMAIN_CACHE_KEY, before)
+		frappe.db.after_commit.run()
+		self.assertEqual(tenancy.clinic_for_host("late.test"), self.f.A.company)
+
+	def test_domain_map_is_dropped_when_the_change_rolls_back(self):
+		# This connection's own lookups see the uncommitted change; a rollback must not leave it cached.
+		frappe.get_doc(
+			{"doctype": "Clinic Domain", "domain": "undone.test", "company": self.f.A.company, "dns_verified": 1}
+		).insert()
+		self.assertEqual(tenancy.clinic_for_host("undone.test"), self.f.A.company)
+		frappe.db.after_rollback.run()
+		self.assertIsNone(frappe.cache.get_value(tenancy.DOMAIN_CACHE_KEY))
+
 	def test_one_primary_domain_per_clinic(self):
 		with self.assertRaises(frappe.ValidationError):
 			frappe.get_doc(
