@@ -340,12 +340,18 @@ def retry(signup: str) -> None:
 
 @frappe.whitelist(methods=["POST"])
 def release_held(
-	since: str | None = None, until: str | None = None, ip: str | None = None, email_domain: str | None = None
+	since: str | None = None,
+	until: str | None = None,
+	ip: str | None = None,
+	email_domain: str | None = None,
+	all: int | str | None = None,  # the endpoint argument: all=1
 ) -> int:
-	"""Platform Admin: release Held signups together (after a flood, say): all of them, or those
-	confirmed in a time window, from one network (an IP; IPv6 by /64) or with one email domain.
-	Each signer is told to sign up again. Returns how many."""
+	"""Platform Admin: release Held signups together (after a flood, say): those confirmed in a time
+	window, from one network (an IP; IPv6 by /64) or with one email domain; or every one, only with
+	an explicit all=1. Each signer is told to sign up again. Returns how many."""
 	frappe.only_for(domains.PLATFORM_ADMIN_ROLES)
+	if not (since or until or ip or email_domain or cint(all)):
+		frappe.throw(_("Say which held signups to release, or pass all=1 to release every one."))
 	filters = [["status", "=", HELD]]
 	if since:
 		filters.append(["verified_on", ">=", get_datetime(since)])
@@ -426,6 +432,11 @@ def provision(signup: str) -> None:
 				_commit_attempted()  # someone swallowed the guard's error: still fail the attempt
 		except Exception as e:
 			error, traceback = f"{type(e).__name__}: {e}"[:1000], frappe.get_traceback()
+			# The build is over: the guard no longer applies to recording its failure. ERPNext's
+			# tree rebuild switches Frappe's commit-on-many-writes on and, interrupted by the guard,
+			# leaves it on: switch it off again.
+			frappe.flags.clinic_provisioning_build = False
+			frappe.db.auto_commit_on_many_writes = 0
 			_rollback()
 			_record_failure(signup, error, traceback)
 		else:
@@ -463,8 +474,11 @@ def _commit_attempted():
 
 
 def _refuse_commit() -> None:
-	"""before_commit while a clinic is being built: anything that commits (upstream DDL commits
-	first) would make part of the clinic permanent and release the signup's lock. Abort instead;
+	"""before_commit while a clinic is being built: anything that commits would make part of the
+	clinic permanent and release the signup's lock. Upstream does it in two ways: DDL (it commits
+	first), and ERPNext's rebuild of the whole Account tree on every new Company, which commits
+	once the transaction passes Frappe's max_writes_per_transaction (200,000 by default: about
+	2,000 clinics at 97 accounts each; raise that site setting well before). Abort instead;
 	provision() then rolls the whole attempt back. Frappe removes a callback before calling it, so
 	the guard puts itself back, and it sets a flag in case the caller swallows the error."""
 	if frappe.flags.get("clinic_provisioning_build"):

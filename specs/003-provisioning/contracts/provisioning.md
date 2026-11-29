@@ -10,7 +10,7 @@ Internal to `clinic_network` (not part of `clinic_network.api`). Source spec: 3.
 | `clinic_network.provisioning.verify_signup` | POST | Guest | 10 / hour / IP (IPv6: /64) | `{"message": <text>}` |
 | `clinic_network.provisioning.retry` | POST | Platform Admin, System Manager | — | `None` (Held or Failed → Verified, queued) |
 | `clinic_network.provisioning.release` | POST | Platform Admin, System Manager | — | `None` (Held or Failed → Released, claims freed) |
-| `clinic_network.provisioning.release_held(since, until, ip, email_domain)` | POST | Platform Admin, System Manager | — | number of Held signups released: all, or those confirmed in a time window, from one network (an IP; IPv6 by /64) or with one email domain |
+| `clinic_network.provisioning.release_held(since, until, ip, email_domain, all)` | POST | Platform Admin, System Manager | — | number of Held signups released: those confirmed in a time window, from one network (an IP; IPv6 by /64) or with one email domain; every one only with an explicit `all=1` (no filter and no `all` is refused) |
 
 A released signer is emailed that the sign-up wasn't completed and to sign up again (best effort:
 the release doesn't depend on outgoing mail).
@@ -56,6 +56,13 @@ Runs as Administrator. One transaction, holding the signup row lock. While it bu
 `before_commit` guard refuses any commit (upstream DDL commits first): the attempt then fails as a
 whole (`CommitDuringBuild`) instead of leaving part of a clinic committed. The guard puts itself
 back each time it fires, and the attempt fails even if the caller swallowed its error.
+
+**Scaling limit (upstream).** Every new Company makes ERPNext rebuild the whole site's Account
+tree (one UPDATE per account of every clinic; 97 per clinic with the Standard chart) with
+Frappe's commit-on-many-writes switched on. Past `max_writes_per_transaction` (200,000 by default,
+about 2,000 clinics) Frappe would commit inside `Company.insert`; the guard turns that into a
+failed signup. Raise that site setting well before, and treat the per-signup rebuild as a load to
+measure.
 
 Before building, the attempt is counted and that count committed. A signup whose job never
 finishes (a killed worker) is marked Failed after 3 attempts; `retry` starts the count again.
@@ -146,7 +153,11 @@ clinic; pending claims expire after `domain_claim_days` (7).
   certificate) are notified. The clinic must **keep the TXT record published** (the instructions
   say so). A lookup that fails either way (timeout, no name server: `domains.DnsLookupFailed`)
   doesn't count, unless the domain's DNS gives no answer at all for 14 days (lame delegation,
-  SERVFAIL): then it is withdrawn too. Domains a Platform Admin created by hand have no claim and
+  SERVFAIL): then it is withdrawn too, and the clinic is told its DNS no longer answers. That
+  count runs only while a control lookup of the platform domain succeeds in the same run: an
+  outage of the platform's own resolver never counts against anyone. A domain that is the clinic's
+  **only** verified domain is never withdrawn: it is kept, the count starts again and Platform
+  Admins are told to contact the clinic. Domains a Platform Admin created by hand have no claim and
   aren't re-checked.
 - On verification, `domains.request_certificate(domain)` is queued after commit.
 

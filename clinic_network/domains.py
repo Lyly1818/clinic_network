@@ -431,18 +431,39 @@ def verify_pending() -> None:
 
 def recheck_verified() -> None:
 	"""Daily: a verified custom domain whose TXT record is gone RECHECK_FAILURES times over at least
-	RECHECK_GRACE_HOURS is withdrawn (ownership can lapse); the platform subdomain becomes primary
-	again and the clinic is told."""
+	RECHECK_GRACE_HOURS, or whose DNS gives no answer at all for UNREACHABLE_DAYS, is withdrawn
+	(ownership can lapse); the platform subdomain becomes primary again and the clinic is told."""
 	started = time.monotonic()
+	control = {}
+
+	def platform_dns_answers() -> bool:
+		if "answers" not in control:  # one control lookup per run, and only if a domain needs it
+			control["answers"] = _control_lookup()
+		return control["answers"]
+
 	for name in frappe.get_all(
 		CLAIM, filters={"status": CLAIM_VERIFIED}, pluck="name", order_by="last_checked_on asc"
 	):
 		if time.monotonic() - started > JOB_BUDGET_SECONDS:
 			break
-		_isolated(name, _recheck, name)
+		_isolated(name, _recheck, name, platform_dns_answers)
 
 
-def _recheck(name: str) -> None:
+def _control_lookup() -> bool:
+	"""Whether the platform's own resolver works right now: a lookup of the platform domain comes
+	back, with records or with a definite "none". If it doesn't, a failed lookup of a clinic's
+	domain says nothing about that domain."""
+	base = platform_domain()
+	if not base:
+		return False
+	try:
+		txt_records(base)
+	except DnsLookupFailed:
+		return False
+	return True
+
+
+def _recheck(name: str, platform_dns_answers) -> None:
 	claim = frappe.get_doc(CLAIM, name)
 	now = now_datetime()
 	claim.last_checked_on = now
@@ -450,10 +471,15 @@ def _recheck(name: str) -> None:
 		published = _record_published(claim.company, claim.domain)
 	except DnsLookupFailed:
 		# A DNS outage is not a missing record: it doesn't count against the domain, unless its DNS
-		# stays unanswerable for UNREACHABLE_DAYS (lame delegation, SERVFAIL: the domain is gone).
+		# stays unanswerable for UNREACHABLE_DAYS (lame delegation, SERVFAIL: the domain is gone)
+		# while the platform's own resolver works. An outage on our side counts for nothing: it
+		# would otherwise withdraw every clinic's domain at once.
+		if not platform_dns_answers():
+			_save(claim)
+			return
 		claim.unreachable_since = claim.unreachable_since or now
 		if get_datetime(claim.unreachable_since) <= add_days(now, -UNREACHABLE_DAYS):
-			_withdraw(claim)
+			_withdraw(claim, unreachable=True)
 		else:
 			_save(claim)
 		return
@@ -471,8 +497,28 @@ def _recheck(name: str) -> None:
 	_withdraw(claim)
 
 
-def _withdraw(claim) -> None:
-	if frappe.db.exists("Clinic Domain", {"name": claim.domain, "company": claim.company}):
+def _withdraw(claim, unreachable: bool = False) -> None:
+	held = frappe.db.exists("Clinic Domain", {"name": claim.domain, "company": claim.company})
+	others = frappe.get_all(
+		"Clinic Domain",
+		filters={"company": claim.company, "dns_verified": 1, "name": ["!=", claim.domain]},
+		limit=1,
+	)
+	if held and not others:
+		# The clinic's only domain (a clinic set up by hand): withdrawing it would take the clinic
+		# offline. Keep it, start the count again, and leave it to a person.
+		claim.update({"failures": 0, "failing_since": None, "unreachable_since": None})
+		_save(claim)
+		notify_platform_admins(
+			_(
+				"{0} no longer verifies, but it is the only domain of {1}: it was kept so the clinic stays"
+				" reachable. Please contact the clinic."
+			).format(claim.domain, claim.company),
+			"Company",
+			claim.company,
+		)
+		return
+	if held:
 		was_primary = frappe.db.get_value("Clinic Domain", claim.domain, "is_primary")
 		_delete("Clinic Domain", claim.domain)
 		if was_primary and (subdomain := _primary_after_withdrawal(claim.company)):
@@ -485,12 +531,11 @@ def _withdraw(claim) -> None:
 		"Company",
 		claim.company,
 	)
-	notify_clinic_admins(
-		claim.company,
-		_("{0} was removed from your clinic: its verification record is no longer published.").format(
-			claim.domain
-		),
-	)
+	if unreachable:
+		reason = _("{0} was removed from your clinic: its DNS no longer answers.")
+	else:
+		reason = _("{0} was removed from your clinic: its verification record is no longer published.")
+	notify_clinic_admins(claim.company, reason.format(claim.domain))
 
 
 def _primary_after_withdrawal(company: str) -> str | None:

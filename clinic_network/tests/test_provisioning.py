@@ -515,7 +515,9 @@ class TestProvisioning(ProvisioningCase):
 		with mailbox() as box:
 			name = confirmed_signup(box)
 			claimed = frappe.db.get_value("Clinic Signup", name, "company")
-			make_company(claimed, "ADOPT")  # created by someone else after the claim
+			make_company(
+				claimed, frappe.generate_hash(length=6).upper()
+			)  # created by someone else after the claim
 			run_job(name)
 		self.assertEqual(frappe.db.get_value("Clinic Signup", name, "status"), "Failed")
 		self.assertFalse(frappe.db.exists("Clinic Account", claimed))
@@ -608,6 +610,28 @@ class TestProvisioning(ProvisioningCase):
 		self.assertEqual(signup.status, "Failed")
 		self.assertIn("CommitDuringBuild", signup.error)
 
+	def test_a_tree_rebuild_that_would_commit_fails_the_build_cleanly(self):
+		# ERPNext rebuilds the whole Account tree for every new Company with Frappe's
+		# commit-on-many-writes switched on: past max_writes_per_transaction it commits.
+		original = provisioning._create_company
+
+		def rebuilding(doc):
+			company = original(doc)
+			frappe.db.auto_commit_on_many_writes = 1  # as frappe.utils.nestedset.rebuild_tree does
+			frappe.db.transaction_writes = frappe.db.MAX_WRITES_PER_TRANSACTION + 1
+			frappe.db.set_value("Company", company, "phone_no", "000")  # the write that tips it over
+			raise AssertionError("the commit went through")
+
+		with mailbox() as box:
+			name = confirmed_signup(box)
+			with patch.object(provisioning, "_create_company", side_effect=rebuilding):
+				run_job(name)
+		signup = frappe.get_doc("Clinic Signup", name)
+		self.assertEqual(signup.status, "Failed")
+		self.assertIn("CommitDuringBuild", signup.error)
+		self.assertFalse(frappe.db.auto_commit_on_many_writes)  # not left on for what follows
+		self.assertFalse(frappe.flags.clinic_provisioning_build)
+
 	def test_a_job_that_never_finishes_is_given_up_after_three_attempts(self):
 		with mailbox() as box:
 			name = confirmed_signup(box)
@@ -634,7 +658,10 @@ class TestProvisioning(ProvisioningCase):
 		with set_user(self.f.A.staff), self.assertRaises(frappe.PermissionError):
 			provisioning.release_held()
 		with mailbox() as box, set_user(self.f.platform):
-			self.assertGreaterEqual(provisioning.release_held(), 2)
+			with self.assertRaises(frappe.ValidationError):
+				provisioning.release_held()  # everything, by accident: refused
+			self.assertEqual(frappe.db.get_value("Clinic Signup", names[0], "status"), "Held")
+			self.assertGreaterEqual(provisioning.release_held(all=1), 2)
 		for name in names:
 			status, slug, email = frappe.db.get_value(
 				"Clinic Signup", name, ["status", "claimed_slug", "email"]
@@ -747,7 +774,9 @@ class TestProvisioning(ProvisioningCase):
 
 		with mailbox() as box:
 			name = confirmed_signup(box)
-			make_company(frappe.db.get_value("Clinic Signup", name, "company"), "RELSE")
+			make_company(
+				frappe.db.get_value("Clinic Signup", name, "company"), frappe.generate_hash(length=6).upper()
+			)
 			run_job(name)  # fails: the Company appeared
 		slug = frappe.db.get_value("Clinic Signup", name, "slug")
 		with self.assertRaises(provisioning.SlugUnavailable):
