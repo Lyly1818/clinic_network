@@ -199,8 +199,8 @@ def sign_in_refusal(user: str, host: str | None) -> str | None:
 def check_login(login_manager):
 	"""on_login: runs before the session is created (research R1). A login request is handled while
 	frappe builds the request, before `before_request` hooks run, so resolve the host here."""
-	if not in_request():
-		return
+	if not in_request() or login_manager.user == "Guest":
+		return  # signing out signs the session in as Guest (LoginManager.logout): nothing to refuse
 	clinic = clinic_for_host(frappe.local.request.host)
 	if reason := _refusal(login_manager.user, clinic):
 		frappe.throw(reason, frappe.AuthenticationError)
