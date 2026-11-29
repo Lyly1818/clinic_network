@@ -176,11 +176,10 @@ clinic's site never shows other clinics.
   and "location" there is a Healthcare Service Unit whose name may be internal ("Room 3"). The
   clinic writes the public text itself. Only the practitioner's name, Medical Department (as
   specialty fallback) and status are read from Healthcare Practitioner, live.
-- **Location is free text plus a Virtual tick**, not a link to a Healthcare Service Unit (the
-  `is_virtual` field arrives with provisioning, PR 5, still open).
-- **Platform host = any host that isn't a clinic's** (`tenancy.request_clinic() is None`), as
-  everywhere in Wave 1. Once provisioning's `platform_domain` setting is merged, the page could be
-  limited to that exact host.
+- **Location is free text plus a Virtual tick**, not a link to a Healthcare Service Unit: a unit's
+  name can be internal ("Room 3"), and the clinic should choose what the public reads.
+- **Platform host = any host that isn't a clinic's** (`tenancy.request_clinic() is None`), the
+  same rule as provisioning's signup page. It could be limited to the exact `platform_domain` host.
 - **Past due clinics are not listed** (the card says Active/Trial only).
 - **Who edits**: the Clinic Admin role (the role billing's portal and provisioning already use).
 - **No platform-wide off switch**: everyone starts opted out, so an unused directory is an empty
