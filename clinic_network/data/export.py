@@ -10,6 +10,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import zipfile
@@ -48,6 +49,7 @@ PLATFORM_ADMIN = "Platform Admin"
 ADMIN_SOURCE = "Clinic Admin"
 MAX_ATTEMPTS = 3  # automatic tries of one export before only the platform can act
 CLOSED = "ClinicClosed"  # error of an export whose clinic may no longer export
+FOLDER_NAME = re.compile(r"[0-9a-f]{16}")  # data.company_folder
 FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 # DocTypes a clinical app withholds from every export (author-only content such as psychotherapy
 # notes, spec 7), and those withheld from patient exports only. Either hook lists the app's own
@@ -234,38 +236,48 @@ def check_exports() -> None:
 			queue_cancellation_export(company)  # a clinic cancelled before exports existed
 		elif latest[0].status in (FAILED, EXPIRED):
 			_retry(company, CLINIC, CANCELLATION)
-	sweep_folders()
 
 
 def sweep_folders() -> None:
-	"""Daily: decrypted exports nothing points at any more. A purged (or unknown) clinic's folder
-	goes whole; in another clinic's folder, a ZIP whose export isn't Ready or Running goes (a job
-	that ended after its row was deleted or failed)."""
+	"""Daily (its own step): decrypted exports nothing points at any more. A purged (or unknown)
+	clinic's folder goes whole; in another clinic's folder, a ZIP whose export isn't Ready or
+	Running goes (a job that ended after its row was deleted or failed). Only what is older than
+	the stale limit: a job moves its ZIP into place before it marks the row Ready, and this step's
+	reads may predate that. Each ZIP's row is read again, locked, just before it goes. Folders
+	that aren't a clinic folder's name (16 hex digits) are left alone."""
 	root = frappe.get_site_path("private", "clinic_exports")
 	if not os.path.isdir(root):
 		return
+	cutoff = add_to_date(now_datetime(), hours=-STALE_HOURS).timestamp()
 	accounts = frappe.get_all("Clinic Account", fields=["name", "purged_on"])
 	by_folder = {company_folder(a.name): a for a in accounts}
 	for entry in os.scandir(root):
-		if not entry.is_dir(follow_symlinks=False):
+		if not entry.is_dir(follow_symlinks=False) or not FOLDER_NAME.fullmatch(entry.name):
 			continue
 		account = by_folder.get(entry.name)
 		if not account or account.purged_on:
-			shutil.rmtree(entry.path, ignore_errors=True)
+			if _newest(entry.path) <= cutoff:
+				shutil.rmtree(entry.path, ignore_errors=True)
 			continue
-		kept = set(
-			frappe.get_all(
-				EXPORT, filters={"company": account.name, "status": ["in", (READY, RUNNING)]}, pluck="name"
-			)
-		)
 		for item in os.scandir(entry.path):
-			if (
-				item.is_file(follow_symlinks=False)
-				and item.name.endswith(".zip")
-				and item.name[:-4] not in kept
-			):
+			if not (item.is_file(follow_symlinks=False) and item.name.endswith(".zip")):
+				continue
+			if item.stat(follow_symlinks=False).st_mtime > cutoff:
+				continue
+			row = frappe.db.get_value(
+				EXPORT, item.name[:-4], ["status", "company"], as_dict=True, for_update=True
+			)
+			if not row or row.company != account.name or row.status not in (READY, RUNNING):
 				with contextlib.suppress(FileNotFoundError):
 					os.remove(item.path)
+
+
+def _newest(folder: str) -> float:
+	"""The latest modification time in a folder, itself included."""
+	times = [os.stat(folder, follow_symlinks=False).st_mtime]
+	for current, dirs, names in os.walk(folder):
+		times += [os.stat(os.path.join(current, n), follow_symlinks=False).st_mtime for n in dirs + names]
+	return max(times)
 
 
 def _retry(company, kind, source, requested_by=None, patient=None) -> None:

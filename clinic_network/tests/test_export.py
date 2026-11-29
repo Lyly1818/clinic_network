@@ -12,6 +12,7 @@ import csv
 import io
 import json
 import os
+import shutil
 from unittest.mock import patch
 
 import frappe
@@ -257,9 +258,16 @@ class TestFilePaths(ExportTestCase):
 		doc.thumbnail_url = doc.file_url
 		with self.assertRaises(frappe.ValidationError):
 			doc.save()
+		# nor a remote one: upstream deletes the thumbnail's last segment from the files folder
 		doc = frappe.get_doc("File", name)
-		doc.thumbnail_url = "https://cdn.example.test/thumb.png"  # remote: nothing on disk
-		doc.save()
+		doc.thumbnail_url = "https://cdn.example.test/" + os.path.basename(doc.file_url)
+		with self.assertRaises(frappe.ValidationError):
+			doc.save()
+		# nor a switch to a remote file_url, which would leave the stored file without a row
+		doc = frappe.get_doc("File", name)
+		doc.file_url = "https://cdn.example.test/elsewhere.txt"
+		with self.assertRaises(frappe.ValidationError):
+			doc.save()
 
 	def test_deleting_a_file_never_deletes_another_clinics(self):
 		b_url = frappe.get_all(
@@ -267,12 +275,26 @@ class TestFilePaths(ExportTestCase):
 		)[0]
 		b_path = files.stored_path(b_url)
 		name = attach_file("Patient", self.f.A.patient, "borrow-A.txt", b"synthetic borrow A")
-		for field in ("thumbnail_url", "file_url"):
-			with self.subTest(field=field):
+		remote = "https://x.test/" + os.path.basename(b_url)
+		for field, value in (("thumbnail_url", b_url), ("file_url", b_url), ("thumbnail_url", remote)):
+			with self.subTest(field=field, value=value):
 				doc = frappe.get_doc("File", name)
-				doc.set(field, b_url)
+				doc.set(field, value)
 				with self.assertRaises(frappe.ValidationError):
 					doc.save()
+		copy = frappe.get_doc(
+			{
+				"doctype": "File",
+				"file_name": "borrow-remote-A.txt",
+				"attached_to_doctype": "Patient",
+				"attached_to_name": self.f.A.patient,
+				"content": b"synthetic borrow remote A",
+				"is_private": 1,
+				"thumbnail_url": remote,
+			}
+		).insert()
+		self.assertFalse(frappe.db.get_value("File", copy.name, "thumbnail_url"))  # dropped
+		frappe.delete_doc("File", copy.name)
 		frappe.delete_doc("File", name)
 		self.assertTrue(os.path.exists(b_path))
 
@@ -471,25 +493,39 @@ class TestStaleExports(ExportTestCase):
 			export.check_exports()
 		self.assertEqual(sorted(os.listdir(folder)), [f"{ready}.zip"])
 
-	def test_daily_sweep_removes_exports_nothing_points_at(self):
+	def test_daily_sweep_removes_old_exports_nothing_points_at(self):
+		def aged(path, hours=8):
+			when = add_to_date(now_datetime(), hours=-hours).timestamp()
+			os.utime(path, (when, when))
+
 		c, name = self.closed_clinic("Sweep", "Cancelled")
 		folder = export.folder_path(c.company)
 		os.makedirs(folder, exist_ok=True)
 		self.addCleanup(export.remove_folder, c.company)
-		orphan = os.path.join(folder, "no-such-export.zip")
-		running = os.path.join(folder, f"{name}.zip")
-		for path in (orphan, running):
+		orphan, running = os.path.join(folder, "no-such-export.zip"), os.path.join(folder, f"{name}.zip")
+		fresh_name = export.queue_cancellation_export(c.company)
+		fresh = os.path.join(folder, f"{fresh_name}.zip")  # moved into place; its row not Ready yet
+		for path in (orphan, running, fresh):
 			with open(path, "wb") as f:
 				f.write(b"synthetic decrypted export")
+		for path in (orphan, running):
+			aged(path)
 		frappe.db.set_value("Clinic Data Export", name, {"status": "Running", "started_on": now_datetime()})
+		root = os.path.dirname(folder)
 		purged = throwaway_clinic("Swept", "Swept Clinic (Test)", "SWCT")
-		os.makedirs(export.folder_path(purged.company), exist_ok=True)
-		self.addCleanup(export.remove_folder, purged.company)
+		unknown, stray = os.path.join(root, "0123456789abcdef"), os.path.join(root, "lost+found")
+		for path in (export.folder_path(purged.company), unknown, stray):
+			os.makedirs(path, exist_ok=True)
+			aged(path)
+			self.addCleanup(shutil.rmtree, path, True)
 		frappe.db.set_value("Clinic Account", purged.company, "purged_on", now_datetime())
 		export.sweep_folders()
 		self.assertFalse(os.path.exists(orphan))
 		self.assertTrue(os.path.exists(running))  # its job is still writing it
+		self.assertTrue(os.path.exists(fresh))  # newer than the stale limit
 		self.assertFalse(os.path.exists(export.folder_path(purged.company)))
+		self.assertFalse(os.path.exists(unknown))
+		self.assertTrue(os.path.exists(stray))  # not a clinic folder's name
 
 	def test_daily_requeues_a_lost_cancellation_export_and_alerts_the_platform(self):
 		c = throwaway_clinic("Lost", "Stale Clinic Lost (Test)", "SCLT")

@@ -99,28 +99,32 @@ def validate(doc, method=None) -> None:
 	deleted, by base name and without asking whether another row uses them, so neither may be
 	pointed at a file through a save:
 
-	- a local `thumbnail_url` on a new row is dropped (upstream makes thumbnails itself, with
-	  `db_set`; `create_attachment_copy` copies the source's, which the copy doesn't need), and a
-	  change to one on an existing row is refused;
-	- a change to a local `file_url` on an existing row is refused. Upstream's own changes (moving
-	  the file between the private and public folders) happen later, in validate, or with `db_set`;
+	- a `thumbnail_url` sent with a new row is dropped, remote or local (upstream makes thumbnails
+	  itself, with `db_set`; `create_attachment_copy` copies the source's, which the copy doesn't
+	  need), and any change to it on an existing row is refused: upstream deletes the thumbnail's
+	  last path segment from the files folder whatever its scheme;
+	- a change to an existing row's `file_url` is refused when either value is local (a change to a
+	  remote URL would leave the stored file without a row). Upstream's own changes (moving the file
+	  between the private and public folders) happen later, in validate, or with `db_set`;
 	- a local URL with a control character is refused."""
 	if doc.is_folder:
 		return
 	new = doc.is_new()
 	before = None if new else doc.get_doc_before_save()
-	thumb = doc.get("thumbnail_url")
-	if thumb and not thumb.startswith(REMOTE):
-		if new:
-			doc.thumbnail_url = None
-		elif before and before.thumbnail_url != thumb:
-			_refuse(doc, "thumbnail_url")
+	if new:
+		doc.thumbnail_url = None
+	elif before and doc.get("thumbnail_url") and before.thumbnail_url != doc.thumbnail_url:
+		_refuse(doc, "thumbnail_url")  # (clearing it is fine)
 	url = doc.get("file_url")
-	if url and not url.startswith(REMOTE):
-		if any(ord(c) < 32 or ord(c) == 127 for c in url):
+	if url and not url.startswith(REMOTE) and any(ord(c) < 32 or ord(c) == 127 for c in url):
+		_refuse(doc, "file_url")
+	if before and (before.file_url or None) != (url or None):
+		if not _remote(before.file_url) or not _remote(url):
 			_refuse(doc, "file_url")
-		if before and before.file_url != url:
-			_refuse(doc, "file_url")
+
+
+def _remote(url: str | None) -> bool:
+	return bool(url) and url.startswith(REMOTE)
 
 
 def _refuse(doc, field: str) -> None:

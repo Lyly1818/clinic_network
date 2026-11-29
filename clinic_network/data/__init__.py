@@ -101,7 +101,7 @@ def daily():
 	step on its own, so a failure in one doesn't stop the others."""
 	from clinic_network.data import export, purge
 
-	for step in (export.expire_exports, export.check_exports, purge.daily):
+	for step in (export.expire_exports, export.check_exports, export.sweep_folders, purge.daily):
 		try:
 			with transaction.atomic("clinic_data_daily"):  # also drops what the step queued
 				step()
