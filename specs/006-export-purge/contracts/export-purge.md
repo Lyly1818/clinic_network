@@ -75,6 +75,8 @@ export.run_export(export: str)                    # the background job (queue "l
   child table's Dynamic Link, or File's `attached_to_*`, names one of them). DocTypes in the
   `clinic_patient_export_exclude` hook are withheld and listed in `manifest.excluded`. The patient
   must belong to `company` (else `frappe.PermissionError`). Audit row carries the patient.
+  Records the Patient only points to (its billing Customer, its practitioner) are not included
+  (decision D9).
 - Expiry (daily): Ready exports past `expires_on`, and cancellation exports of clinics that are no
   longer Cancelled or Archived once 7 days old, lose their file and become `Expired`.
 

@@ -192,6 +192,7 @@ unchanged and nothing of A remains.
 - **D2 Export storage and expiry**: ZIPs are stored unencrypted on the (encrypted) disk outside
   `/files`, for 7 days, then deleted; the cancellation export is kept until purge. Alternative:
   encrypt each ZIP with the clinic key, so purging the key also shreds forgotten copies.
+  **Decided 2026-11-29**: keep ZIPs unencrypted (the alternative was declined).
 - **D3 Users at purge**: users who belong only to the purged clinic are deleted (no Deleted
   Document copy). The primary contact is kept, disabled and without clinic membership, because
   the Clinic Account (kept as the platform's record) links to it. **Decided 2026-11-29**: keep
@@ -214,3 +215,5 @@ unchanged and nothing of A remains.
 - **D8 Early purge at the clinic's written request**: designed, not built (contract §"Early
   purge"). **Decided 2026-11-29**: not built for now; the 90-day window stands for every clinic
   and the lifecycle contract is unchanged.
+- **D9 Patient export scope**: records the Patient only points to (its billing Customer, its
+  practitioner) are not included. **Decided 2026-11-29**: leave the Customer out.
