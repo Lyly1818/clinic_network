@@ -1,4 +1,4 @@
-"""The new clinic admin's activation page, on the clinic's own address only: a button posts the
+"""The new clinic admin's activation page, on the clinic's platform subdomain only: a button posts the
 token (link scanners only GET it), then the browser goes on to Frappe's set-password page."""
 
 import re
@@ -6,13 +6,15 @@ import re
 import frappe
 from frappe import _
 
-from clinic_network import tenancy
+from clinic_network import domains, tenancy
 
 no_cache = 1
 
 
 def get_context(context):
-	if not tenancy.request_clinic():
+	# only on a clinic's platform subdomain: the address activation links are sent to
+	host = tenancy.normalise_host(frappe.local.request.host)
+	if not tenancy.request_clinic() or domains.platform_label(host) is None:
 		raise frappe.PageDoesNotExistError
 	context.no_cache = 1
 	context.title = _("Activate your clinic account")

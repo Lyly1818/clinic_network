@@ -111,7 +111,18 @@ def confirmed_signup(box: Mailbox, **overrides) -> str:
 	return frappe.db.get_value("Clinic Signup", {"claimed_slug": values["slug"]}, "name")
 
 
+def _fresh_transaction() -> None:
+	# What a commit or rollback does to Frappe's bookkeeping, without ending the test's
+	# transaction: the write count starts again (the job always builds in a fresh transaction;
+	# a test class that provisions many clinics would otherwise pass Frappe's 200,000-write limit
+	# and trigger its commit-on-many-writes inside a build).
+	frappe.db.transaction_writes = 0
+
+
 def run_job(signup: str) -> None:
 	"""The provisioning job inside the test's transaction."""
-	with patch.object(provisioning, "_commit"), patch.object(provisioning, "_rollback"):
+	with (
+		patch.object(provisioning, "_commit", side_effect=_fresh_transaction),
+		patch.object(provisioning, "_rollback", side_effect=_fresh_transaction),
+	):
 		provisioning.provision(signup)
