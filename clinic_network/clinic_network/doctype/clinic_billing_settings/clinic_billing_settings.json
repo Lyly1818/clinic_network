@@ -1,0 +1,139 @@
+{
+ "actions": [],
+ "creation": "2026-11-28 20:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "enabled",
+  "platform_company",
+  "monthly_price",
+  "currency",
+  "column_break_1",
+  "gateway",
+  "webhook_tolerance",
+  "sales_tax_template",
+  "deposit_account",
+  "plan_section",
+  "item",
+  "plan"
+ ],
+ "fields": [
+  {
+   "fieldname": "enabled",
+   "fieldtype": "Check",
+   "label": "Enabled",
+   "default": "0",
+   "description": "Off: new clinics get no Customer, Subscription or gateway customer."
+  },
+  {
+   "fieldname": "platform_company",
+   "fieldtype": "Link",
+   "label": "Platform Company",
+   "options": "Company",
+   "mandatory_depends_on": "eval:doc.enabled",
+   "description": "The platform's own Company, which invoices the clinics. Never a clinic."
+  },
+  {
+   "fieldname": "monthly_price",
+   "fieldtype": "Currency",
+   "label": "Monthly Price",
+   "default": "25",
+   "options": "currency",
+   "non_negative": 1,
+   "description": "Per clinic per month; no per-provider charge (spec 3.5)."
+  },
+  {
+   "fieldname": "currency",
+   "fieldtype": "Link",
+   "label": "Currency",
+   "options": "Currency",
+   "default": "USD"
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "gateway",
+   "fieldtype": "Select",
+   "label": "Payment Gateway",
+   "options": "Test",
+   "default": "Test",
+   "description": "Test makes no network calls (spec 8: mock provider for tests and staging)."
+  },
+  {
+   "fieldname": "webhook_tolerance",
+   "fieldtype": "Int",
+   "label": "Webhook Tolerance (Seconds)",
+   "default": "300",
+   "non_negative": 1,
+   "description": "Webhooks signed longer ago than this are refused. The signing secret is read from site config (clinic_billing_webhook_secret), never stored here."
+  },
+  {
+   "fieldname": "sales_tax_template",
+   "fieldtype": "Link",
+   "label": "Sales Tax Template",
+   "options": "Sales Taxes and Charges Template"
+  },
+  {
+   "fieldname": "deposit_account",
+   "fieldtype": "Link",
+   "label": "Deposit Account",
+   "options": "Account",
+   "description": "Where gateway payments are booked. Default: the platform Company's default bank or cash account."
+  },
+  {
+   "fieldname": "plan_section",
+   "fieldtype": "Section Break",
+   "label": "Plan"
+  },
+  {
+   "fieldname": "item",
+   "fieldtype": "Link",
+   "label": "Item",
+   "options": "Item",
+   "read_only": 1
+  },
+  {
+   "fieldname": "plan",
+   "fieldtype": "Link",
+   "label": "Subscription Plan",
+   "options": "Subscription Plan",
+   "read_only": 1
+  }
+ ],
+ "links": [],
+ "modified": "2026-11-28 20:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Clinic Billing Settings",
+ "owner": "Administrator",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "issingle": 1,
+ "track_changes": 1,
+ "permissions": [
+  {
+   "role": "System Manager",
+   "create": 1,
+   "write": 1,
+   "read": 1,
+   "print": 1,
+   "email": 1
+  },
+  {
+   "role": "Platform Admin",
+   "create": 1,
+   "write": 1,
+   "read": 1,
+   "print": 1,
+   "email": 1
+  },
+  {
+   "role": "Platform Billing",
+   "read": 1,
+   "print": 1
+  }
+ ]
+}
