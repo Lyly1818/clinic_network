@@ -1,34 +1,50 @@
-"""Support access grants: temporary, clinic-approved, logged access for platform staff (spec 3.5,
-5.1, 7). Contract: specs/008-support-access/contracts/support-access.md.
+"""Support access grants: temporary, clinic-approved, logged access for platform support staff
+(spec 3.5, 5.1, 7). Contract: specs/008-support-access/contracts/support-access.md.
 
 Platform staff hold no clinic access. A Support Access Grant, requested by the platform and
-approved by an admin of the clinic, lets one platform user act on one clinic's address until it
-expires or is revoked. `tenancy.access()` asks `granted_clinic()` on each of that user's own
-requests, so under a grant they are held by every clinic-member rule (isolation, argument guard,
-lifecycle). Every request under a grant is written to the clinic's Clinic Audit Log.
+approved by an admin of the clinic, lets one dedicated support account act on one clinic's platform
+subdomain until it expires or is revoked. `tenancy.access()` asks `granted_clinic()` on each of that
+user's own requests, so under a grant they are held by every clinic-member rule (isolation, argument
+guard, lifecycle). Every request under a grant, and every step of the grant, is written to the
+clinic's Clinic Audit Log, which the clinic's admin reads with `grant_activity()`.
 """
 
 import hashlib
 import hmac
+import json
 
 import frappe
 from frappe import _
-from frappe.utils import add_to_date, get_datetime, now_datetime
+from frappe.rate_limiter import rate_limit
+from frappe.utils import add_to_date, cint, get_datetime, now_datetime
 
-from clinic_network import api, crypto, tenancy
+from clinic_network import api, crypto, domains, lifecycle, passwords, scope, tenancy
 
 GRANT = "Support Access Grant"
-CLINIC_ADMIN = "Clinic Admin"
+AUDIT_LOG = "Clinic Audit Log"
+CLINIC_ADMIN = domains.CLINIC_ADMIN
+# The role that marks a dedicated support account. Not a platform role: outside a grant its holder
+# has no access at all (access class `nobody`).
+SUPPORT_ROLE = "Platform Support"
+# Roles a support account never holds: under a grant they would act on the platform, or as the
+# clinic's admin, from inside the clinic (lifecycle, domains, provisioning, billing).
+NOT_FOR_SUPPORT = tenancy.PLATFORM_ROLES | tenancy.SUPERUSER_ROLES | {CLINIC_ADMIN}
 REQUESTER_ROLES = frozenset({"Platform Admin", "System Manager"})
 MAX_HOURS = 72
+REQUESTS_PER_HOUR = 20
+ACTIVITY_PAGE = 500
 PENDING, APPROVED, DENIED, REVOKED, EXPIRED = "Pending", "Approved", "Denied", "Revoked", "Expired"
 CACHE = "clinic_support_grants"
-SIGNATURE_LABEL = "support-access-grant:v1"
+SIGNATURE_LABEL = "support-access-grant:v2"
+# Audit reasons. A request row starts with REQUEST_ROW; a grant's steps with the others.
+REQUEST_ROW = "Support access: "
+ENDED_ROW = "Support access ended: "
 LIST_FIELDS = [
 	"name",
 	"platform_user",
 	"reason",
 	"status",
+	"requested_by",
 	"requested_on",
 	"expires_on",
 	"approved_by",
@@ -36,7 +52,23 @@ LIST_FIELDS = [
 	"ended_by",
 	"ended_on",
 ]
-_SIGNED = ["name", "company", "platform_user", "approved_by", "approved_on", "expires_on", "signature"]
+ACTIVITY_FIELDS = ["timestamp", "user", "ip", "reason", "patient"]
+_SIGNED = [
+	"name",
+	"company",
+	"platform_user",
+	"approved_by",
+	"approved_on",
+	"expires_on",
+	"ended_on",
+	"signature",
+]
+
+
+def ensure_role():
+	"""after_install / after_migrate: the support role exists (no DocType permissions of its own)."""
+	if not frappe.db.exists("Role", SUPPORT_ROLE):
+		frappe.get_doc({"doctype": "Role", "role_name": SUPPORT_ROLE, "desk_access": 1}).insert()
 
 
 # --- who may hold, approve and request -----------------------------------------------------------
@@ -48,12 +80,13 @@ def _enabled(user: str | None) -> bool:
 	return bool(frappe.db.get_value("User", user, "enabled"))
 
 
-def eligible_platform_user(user: str | None) -> bool:
-	"""Platform staff only: enabled, a platform role, no superuser role, no clinic membership."""
+def eligible_support_user(user: str | None) -> bool:
+	"""A dedicated support account: enabled System User, holds the support role and none of the
+	platform, superuser or Clinic Admin roles, belongs to no clinic."""
 	if not _enabled(user) or frappe.db.get_value("User", user, "user_type") != "System User":
 		return False
 	roles = set(frappe.get_roles(user))
-	if roles & tenancy.SUPERUSER_ROLES or not roles & tenancy.PLATFORM_ROLES:
+	if SUPPORT_ROLE not in roles or roles & NOT_FOR_SUPPORT:
 		return False
 	return not tenancy.user_clinics(user)
 
@@ -82,15 +115,17 @@ def _ts(value) -> str:
 
 
 def _sign(grant) -> str:
-	payload = "|".join(
-		[
-			grant.name,
-			grant.company,
-			grant.platform_user,
-			grant.approved_by or "",
-			_ts(grant.approved_on),
-			_ts(grant.expires_on),
-		]
+	payload = json.dumps(
+		{
+			"name": grant.name,
+			"company": grant.company,
+			"platform_user": grant.platform_user,
+			"approved_by": grant.approved_by or "",
+			"approved_on": _ts(grant.approved_on),
+			"expires_on": _ts(grant.expires_on),
+		},
+		sort_keys=True,
+		separators=(",", ":"),
 	)
 	key = crypto.derived_key(SIGNATURE_LABEL)
 	return hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
@@ -103,19 +138,46 @@ def _signature_ok(grant) -> bool:
 # --- the check tenancy makes on each request -------------------------------------------------------
 
 
+def _on_platform_subdomain(clinic: str) -> bool:
+	"""The request is on the clinic's platform subdomain (never its own domain: whoever controls
+	that domain's DNS could serve it themselves and collect the support person's credentials)."""
+	if not tenancy.in_request():
+		return False
+	subdomain = passwords.platform_subdomain(clinic)
+	return bool(subdomain) and tenancy.normalise_host(frappe.local.request.host) == subdomain
+
+
 def active_grant(user: str, clinic: str | None) -> str | None:
-	"""The grant that lets `user` act on `clinic` right now, or None. Cached for this request only."""
-	if not clinic or user in (None, "", "Administrator", "Guest"):
+	"""The grant that lets `user` act on `clinic` in this request, or None. Cached for this request
+	only."""
+	if not clinic or user in (None, "", "Administrator", "Guest") or not tenancy.in_request():
 		return None
 	cache = tenancy.local_cache(CACHE)
-	key = f"{user}\n{clinic}"
+	key = f"{user}\n{clinic}\n{frappe.local.request.host}"
 	if key not in cache:
-		cache[key] = _find_active_grant(user, clinic)
+		cache[key] = _find_active_grant(user, clinic) if _on_platform_subdomain(clinic) else None
 	return cache[key]
 
 
 def granted_clinic(user: str, clinic: str | None) -> str | None:
 	return clinic if active_grant(user, clinic) else None
+
+
+def _ended_in_audit_log(grant) -> bool:
+	"""The clinic's sealed audit log records an end of this grant (a database edit that sets a
+	revoked grant back to Approved doesn't remove it unnoticed)."""
+	return bool(
+		frappe.db.exists(
+			AUDIT_LOG,
+			{
+				"company": grant.company,
+				"timestamp": [">=", grant.approved_on],
+				"reference_doctype": GRANT,
+				"reference_name": grant.name,
+				"reason": ["like", ENDED_ROW + "%"],
+			},
+		)
+	)
 
 
 def _find_active_grant(user: str, clinic: str) -> str | None:
@@ -128,13 +190,15 @@ def _find_active_grant(user: str, clinic: str) -> str | None:
 	if len(live) != 1:
 		return None  # none, or live grants for two clinics (approve refuses that): nothing
 	grant = live[0]
-	if grant.company != clinic or clinic not in tenancy.clinic_companies():
+	if grant.company != clinic or clinic not in tenancy.clinic_companies() or grant.ended_on:
 		return None
 	if not grant.approved_on or get_datetime(grant.approved_on) > now or not _signature_ok(grant):
 		return None
 	if grant.approved_by == user or not is_clinic_admin(grant.approved_by, clinic):
 		return None
-	if not eligible_platform_user(user):
+	if not eligible_support_user(user) or not lifecycle.can(clinic, "sign_in"):
+		return None
+	if _ended_in_audit_log(grant):
 		return None
 	return grant.name
 
@@ -180,7 +244,13 @@ def _other_live_grants(doc) -> list[str]:
 	)
 
 
+def _log_step(doc, reason: str) -> None:
+	"""A step of the grant (requested, approved, ended), in the clinic's audit log once it commits."""
+	_queue_audit(doc.name, doc.company, frappe.session.user, reason, after_commit=True)
+
+
 @frappe.whitelist(methods=["POST"])
+@rate_limit(limit=REQUESTS_PER_HOUR, seconds=60 * 60, user_based=True)
 def request_grant(company: str, platform_user: str, reason: str, expires_on: str) -> str:
 	"""The platform asks a clinic to let `platform_user` in until `expires_on` (at most 72 hours)."""
 	kind = tenancy.access()[0]
@@ -188,9 +258,9 @@ def request_grant(company: str, platform_user: str, reason: str, expires_on: str
 		frappe.throw(_("Only a Platform Admin can request support access."), frappe.PermissionError)
 	if not isinstance(company, str) or company not in tenancy.clinic_companies():
 		frappe.throw(_("Support access can be requested only for a clinic."))
-	if not isinstance(platform_user, str) or not eligible_platform_user(platform_user):
+	if not isinstance(platform_user, str) or not eligible_support_user(platform_user):
 		frappe.throw(
-			_("Support access can be granted only to platform staff who belong to no clinic."),
+			_("Support access can be granted only to a support account that belongs to no clinic."),
 			frappe.PermissionError,
 		)
 	if not isinstance(reason, str) or not reason.strip():
@@ -202,6 +272,14 @@ def request_grant(company: str, platform_user: str, reason: str, expires_on: str
 		ends = None
 	if not ends or ends <= now or ends > add_to_date(now, hours=MAX_HOURS):
 		frappe.throw(_("Support access must end within {0} hours from now.").format(MAX_HOURS))
+	pending = {
+		"company": company,
+		"platform_user": platform_user,
+		"status": PENDING,
+		"expires_on": [">", now],
+	}
+	if frappe.db.exists(GRANT, pending):
+		frappe.throw(_("This clinic already has a pending request for this person."))
 	doc = frappe.get_doc(
 		{
 			"doctype": GRANT,
@@ -215,6 +293,7 @@ def request_grant(company: str, platform_user: str, reason: str, expires_on: str
 		}
 	)
 	_write(doc)
+	_log_step(doc, f"Support access requested: for {platform_user} until {_ts(ends)}. {doc.reason}")
 	return doc.name
 
 
@@ -230,18 +309,21 @@ def _pending_for_my_clinic(grant: str):
 
 @frappe.whitelist(methods=["POST"])
 def approve(grant: str) -> str:
-	"""A clinic admin, on the clinic's own address, lets the request in as it was asked."""
+	"""A clinic admin, on one of the clinic's addresses, lets the request in as it was asked."""
 	doc = _pending_for_my_clinic(grant)
 	now = now_datetime().replace(microsecond=0)
 	if get_datetime(doc.expires_on) <= now:
 		frappe.throw(_("This request has expired."))
-	if not eligible_platform_user(doc.platform_user):
+	if not eligible_support_user(doc.platform_user):
 		frappe.throw(_("This person can no longer be given support access."))
+	if not lifecycle.can(doc.company, "sign_in"):
+		frappe.throw(_("Nobody can sign in to this clinic in its current status."))
 	if _other_live_grants(doc):
 		frappe.throw(_("This person already has support access to a clinic."))
 	doc.status, doc.approved_by, doc.approved_on = APPROVED, frappe.session.user, now
 	doc.signature = _sign(doc)
 	_write(doc)
+	_log_step(doc, f"Support access approved: for {doc.platform_user} until {_ts(doc.expires_on)}")
 	return doc.status
 
 
@@ -278,6 +360,7 @@ def _end(doc, status: str, by: str | None = None) -> None:
 	doc.status, doc.ended_on = status, now_datetime().replace(microsecond=0)
 	doc.ended_by = frappe.session.user if by is None else by or None
 	_write(doc)
+	_log_step(doc, f"{ENDED_ROW}{status}")
 
 
 @frappe.whitelist(methods=["GET"])
@@ -290,6 +373,25 @@ def clinic_grants() -> list[dict]:
 		if row.status in (PENDING, APPROVED) and get_datetime(row.expires_on) <= now:
 			row.status = EXPIRED
 	return rows
+
+
+@frappe.whitelist(methods=["GET"])
+def grant_activity(grant: str, start: int = 0) -> list[dict]:
+	"""The clinic admin's view of what happened under one of their clinic's grants: its steps and
+	every request made under it (from the clinic's audit log), oldest first, a page at a time."""
+	company = _clinic_admin()
+	owner = frappe.db.get_value(GRANT, grant, "company") if isinstance(grant, str) else None
+	if owner != company:
+		frappe.throw(_("This request belongs to another clinic."), frappe.PermissionError)
+	# The clinic's own audit rows for its own grant; Clinic Audit Log is readable only by auditors.
+	return frappe.get_all(
+		AUDIT_LOG,
+		filters={"company": company, "reference_doctype": GRANT, "reference_name": grant},
+		fields=ACTIVITY_FIELDS,
+		order_by="timestamp asc, creation asc",
+		start=max(cint(start), 0),
+		page_length=ACTIVITY_PAGE,
+	)
 
 
 def expire_grants() -> None:
@@ -307,9 +409,12 @@ def expire_grants() -> None:
 # --- audit (auth_hooks) ----------------------------------------------------------------
 
 
-def _queue_audit(grant: str, company: str, user: str, reason: str) -> None:
-	"""Queued now, not after commit: a refused or rolled-back request keeps its row. If the row
-	can't be queued, the request is refused (support access is never unlogged)."""
+def _queue_audit(
+	grant: str, company: str, user: str, reason: str, patient: str | None = None, after_commit: bool = False
+) -> None:
+	"""A request row is queued now, not after commit: a refused or rolled-back request keeps its row.
+	A step of the grant is queued after commit (it happened only if it committed). If the row can't
+	be queued, the request is refused (support access is never unlogged)."""
 	entry = {
 		"company": company,
 		"user": user,
@@ -317,8 +422,8 @@ def _queue_audit(grant: str, company: str, user: str, reason: str) -> None:
 		"action": "cross_clinic",
 		"reference_doctype": GRANT,
 		"reference_name": grant,
-		"patient": None,
-		"reason": reason[:500],
+		"patient": patient,
+		"reason": reason[:2000],
 		"timestamp": now_datetime(),
 	}
 	try:
@@ -327,22 +432,75 @@ def _queue_audit(grant: str, company: str, user: str, reason: str) -> None:
 			queue="short",
 			entries=[entry],
 			now=bool(frappe.flags.in_test),
+			enqueue_after_commit=after_commit,
 		)
 	except Exception:
 		frappe.log_error(title="Clinic audit queue failure", reference_doctype=GRANT)
 		frappe.throw(_("Support access can't be logged right now; try again later."), frappe.PermissionError)
 
 
+def _path_record(path: str) -> tuple[str, str] | None:
+	"""(doctype, name) of a document route: /api/resource/<doctype>/<name>, /api/v2/document/..."""
+	from urllib.parse import unquote
+
+	parts = [unquote(p) for p in path.split("/") if p]
+	if parts[1:2] in (["v1"], ["v2"]):
+		parts = parts[:1] + parts[2:]
+	if parts[:2] in (["api", "resource"], ["api", "document"]) and len(parts) >= 4:
+		return parts[2], parts[3]
+	return None
+
+
+def _patient_of(doctype: str, name: str) -> str | None:
+	if doctype == "Patient":
+		return name
+	if not frappe.db.exists("DocType", doctype) or not frappe.get_meta(doctype).has_field("patient"):
+		return None
+	patient = frappe.db.get_value(doctype, name, "patient")
+	return patient if isinstance(patient, str) else None
+
+
+def _records(clinic: str, form_dict, path: str) -> tuple[list[str], str | None]:
+	"""The records a request names (`tenancy.named_records`, never raw arguments), as `doctype/name`,
+	and the clinic's patient it concerns, if any. Another clinic's record is shown without its name:
+	the request is refused, and the name is that clinic's data."""
+	pairs = list(tenancy.named_records(form_dict))
+	if record := _path_record(path):
+		pairs.insert(0, record)
+	shown, patient = [], None
+	for doctype, name in dict.fromkeys(pairs):
+		owner = name if doctype == "Company" else scope.company_of(doctype, name)
+		if owner and owner != clinic:
+			shown.append(f"{doctype}/(another clinic)")
+			continue
+		shown.append(f"{doctype}/{name}")
+		if patient is None and owner == clinic:
+			candidate = _patient_of(doctype, name)
+			if candidate and scope.company_of("Patient", candidate) == clinic:
+				patient = candidate
+	return shown, patient
+
+
 def log_request():
+	"""auth_hooks: every request under a grant is logged for the clinic. Realtime rooms are refused:
+	a socket that joined a record's room keeps receiving its comments and emails after the grant
+	ends, and those messages are never logged."""
 	if not tenancy.in_request():
 		return
 	user, clinic = frappe.session.user, tenancy.request_clinic()
 	if user in (None, "", "Guest") or not clinic or tenancy.user_clinics(user):
 		return
-	if grant := active_grant(user, clinic):
-		request = frappe.local.request
-		reason = f"Support access: {request.method} {request.path}"
-		cmd = frappe.local.form_dict.get("cmd")
-		if isinstance(cmd, str) and cmd:
-			reason += f" cmd={cmd}"
-		_queue_audit(grant, clinic, user, reason)
+	grant = active_grant(user, clinic)
+	if not grant:
+		return
+	request, args = frappe.local.request, frappe.local.form_dict
+	reason = f"{REQUEST_ROW}{request.method} {request.path}"
+	function = tenancy._requested_function(request.path, args)
+	if isinstance(args.get("cmd"), str) and args.cmd:
+		reason += f" cmd={args.cmd}"
+	records, patient = _records(clinic, args, request.path)
+	if records:
+		reason += " records: " + ", ".join(records)
+	_queue_audit(grant, clinic, user, reason, patient=patient)
+	if function and function.startswith("frappe.realtime."):
+		frappe.throw(_("Realtime updates aren't available under support access."), frappe.PermissionError)

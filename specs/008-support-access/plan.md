@@ -45,12 +45,27 @@ Frappe v16.61.0, ERPNext v16.61.0, Marley v16.9.0, Python 3.14, MariaDB 11.8 (pi
    user System Manager ends the grant at once.
 6. **Audit through `audit.write_entries`**, queued immediately (not after commit), so refused and
    rolled-back requests keep their row.
+7. **Platform subdomain only** (review R1). A grant applies only when the request's host is the
+   clinic's `<slug>.<platform domain>` (`passwords.platform_subdomain`, the rule main already uses
+   for reset links). Checked inside `granted_clinic`, so `tenancy.py` needs no further change and
+   sign-in, requests and reset keys follow the same rule.
+8. **Dedicated support accounts** (review R2). The grantee holds `Platform Support` and no
+   platform, superuser or Clinic Admin role, so no platform method (`frappe.only_for`) and no
+   clinic-admin method (billing portal, domains, grants) is reachable under a grant, and outside a
+   grant the account has no access at all.
+9. **No realtime under a grant** (review R3): `frappe.realtime.*` refused in `log_request`.
+10. **The clinic reads the log** (review R4): `grant_activity(grant)` for the clinic's admin; each
+    step of a grant is also a row.
+11. **Rows name records** (review R5): `tenancy.named_records` plus the document route; another
+    clinic's record without its name; `patient` where derivable.
+12. **Revocation sticks** (review suggestion): `ended_on` must be empty and no end row may exist
+    in the clinic's sealed audit log.
 
 ## Files
 
 - `clinic_network/support_access.py`: functions in the contract.
-- `clinic_network/hooks_parts/support_access.py`: scope, doc_events (refuse delete, drop cache),
-  `auth_hooks`, hourly expiry.
+- `clinic_network/hooks_parts/support_access.py`: scope, doc_events (drop cache), `auth_hooks`,
+  hourly expiry, the support role on install and migrate.
 - `clinic_network/clinic_network/doctype/support_access_grant/`: DocType and controller guard.
 - `clinic_network/tenancy.py`: `access()` and `_refusal()` (one guarded call each).
 - `clinic_network/tests/test_support_access.py`.

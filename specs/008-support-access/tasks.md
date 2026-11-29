@@ -37,3 +37,19 @@ description: "Task list for Support Access Grants (Wave 2, batch B3)"
   suspension modules on the dev bench; full suite in CI
 - [X] T009 PR with spec sections, "Decisions for you", and the `tenancy.py` change flagged for a
   person's security review
+
+## Phase 5: Independent review (head ace73ff), Required R1-R6
+
+- [X] T010 Merge main (e9721e1); tests first for each item, each shown to fail when its fix is
+  reverted
+- [X] T011 R1: grants only on the clinic's platform subdomain (sign-in, requests, reset keys)
+- [X] T012 R2: dedicated support accounts (`Platform Support`; no Platform Admin, Platform Billing,
+  Clinic Admin, System Manager); platform and clinic-admin methods refused under a grant
+- [X] T013 R3: no realtime rooms under a grant; contract corrected
+- [X] T014 R4: `grant_activity()` for the clinic's admin; grant steps logged
+- [X] T015 R5: audit rows name the records and the patient
+- [X] T016 R6: reset-key interaction with main's `passwords.update_password` covered
+- [X] T017 Suggestions taken: signed JSON payload, `ended_on` and the audit log end row checked,
+  `requested_by` listed, one pending request per clinic and person, `request_grant` rate limit,
+  `domains.CLINIC_ADMIN` reused, approval refused when the clinic can't sign in, lifecycle test
+  shows the write succeeding on an Active clinic

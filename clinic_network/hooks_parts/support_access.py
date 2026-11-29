@@ -16,3 +16,7 @@ doc_events = {
 }
 
 scheduler_events = {"hourly": ["clinic_network.support_access.expire_grants"]}
+
+# the support role (a dedicated support account holds it; it is not a platform role)
+after_install = "clinic_network.support_access.ensure_role"
+after_migrate = "clinic_network.support_access.ensure_role"

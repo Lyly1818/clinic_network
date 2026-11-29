@@ -33,10 +33,11 @@ Contract: [contracts/support-access.md](contracts/support-access.md).
 ### User Story 1 - A clinic lets a named platform person in, for a limited time (Priority: P1)
 
 A clinic asks the platform for help with a problem only visible in its own data. A Platform Admin
-requests access for one named support person, with a reason and an end time. The clinic's admin
-sees the request and approves it. Until the end time, that person can sign in on the clinic's
-address and work there as if they were clinic staff with their own (platform-assigned) roles,
-limited to that clinic's records.
+requests access for one named support person (a dedicated support account), with a reason and an
+end time. The clinic's admin sees the request and approves it. Until the end time, that person can
+sign in on the clinic's platform subdomain (`<slug>.<platform domain>`, never the clinic's own
+domain) and work there as if they were clinic staff with their own roles, limited to that clinic's
+records.
 
 **Why this priority**: it is the only lawful way for platform staff to see clinic data (spec 7);
 without it, support means asking clinics to share screens or passwords.
@@ -52,7 +53,7 @@ expiry or revocation, with the same session cookie.
 2. **Given** a pending (requested, not approved) grant, **When** the same is tried, **Then** it is
    refused.
 3. **Given** a grant approved by a Clinic Admin of that clinic and not yet expired, **When** the
-   support user signs in on that clinic's address, **Then** it succeeds, and lists, forms and API
+   support user signs in on that clinic's platform subdomain, **Then** it succeeds, and lists, forms and API
    reads return that clinic's records only.
 4. **Given** an approved grant, **When** its end time passes, **Then** the very next request with
    the same session cookie or API key is refused.
@@ -61,13 +62,16 @@ expiry or revocation, with the same session cookie.
 6. **Given** an approved grant for Clinic A, **When** the support user goes to Clinic B's address,
    **Then** it is refused, and no request on Clinic A's address returns Clinic B's records.
 7. **Given** an approved grant, **When** the support user works on the platform's address,
-   **Then** they keep their normal platform access and see no clinic data there.
+   **Then** it is refused: a support account has no platform access.
+8. **Given** an approved grant, **When** the support user signs in, or uses a session, API key or
+   password-reset key, on the clinic's own domain, **Then** it is refused: whoever controls that
+   domain's DNS could serve it themselves and collect the support person's credentials.
 
 ---
 
 ### User Story 2 - The clinic decides, and nobody can approve for it (Priority: P1)
 
-Only an admin of the clinic, on the clinic's own address, can approve a grant for that clinic.
+Only an admin of the clinic, on one of the clinic's addresses, can approve a grant for that clinic.
 Nobody else can make a grant look approved: not the platform, not the support person, not an admin
 of another clinic, not an ordinary staff member.
 
@@ -87,6 +91,8 @@ of another clinic, not an ordinary staff member.
    signed with a key the database doesn't hold.
 5. **Given** an approved grant whose approver later stops being a Clinic Admin of that clinic (or
    is disabled), **When** the support user uses it, **Then** it gives no access.
+6. **Given** a grant revoked by the clinic, **When** the database row is set back to Approved,
+   **Then** it gives no access: the revocation is in the clinic's sealed audit log.
 
 ---
 
@@ -94,7 +100,9 @@ of another clinic, not an ordinary staff member.
 
 Every request the support user makes on the clinic's address under a grant (including refused
 ones, and the sign-in) is written to that clinic's Clinic Audit Log with the user, IP, time, the
-grant and the request's method and path. The clinic's auditors read it like any other audit row.
+grant, the request's method and path, the records it names and the patient it concerns. Each step
+of the grant (requested, approved, ended) is written there too. The clinic's admin reads a grant's
+activity with `grant_activity()`; its auditors read the rows like any other audit row.
 
 **Acceptance Scenarios**:
 
@@ -105,6 +113,11 @@ grant and the request's method and path. The clinic's auditors read it like any 
    read, **Then** the row is there (it is written outside the request's transaction).
 3. **Given** Clinic A's audit rows for a grant, **When** Clinic B's auditor lists audit rows,
    **Then** none of A's rows appear (Wave 1 isolation).
+4. **Given** a request that names a record (`getdoc?doctype=Patient&name=…`, `/api/resource/…`),
+   **When** its row is read, **Then** it names the record and sets the patient; another clinic's
+   record is shown as `(another clinic)`, without its name.
+5. **Given** a grant of Clinic A, **When** Clinic A's admin calls `grant_activity`, **Then** they
+   see its steps and requests; Clinic B's admin, A's other staff and the support user are refused.
 
 ---
 
@@ -112,9 +125,11 @@ grant and the request's method and path. The clinic's auditors read it like any 
 
 **Acceptance Scenarios**:
 
-1. **Given** a user holding System Manager (or Administrator), **When** a grant is requested for
-   them, **Then** it is refused; **Given** a grant approved earlier, **When** its user is later
-   given System Manager, **Then** the grant gives no access.
+1. **Given** a user holding Platform Admin, Platform Billing, Clinic Admin or System Manager, or
+   not holding Platform Support, **When** a grant is requested for them, **Then** it is refused;
+   **Given** a grant approved earlier, **When** its user is later given one of those roles,
+   **Then** the grant gives no access. So under a grant, no platform method (lifecycle, domains,
+   provisioning) and no clinic-admin method (billing portal, domains, grants) is available.
 2. **Given** an approved grant, **When** the support user tries to read Clinic Account (the
    wrapped data key), Clinic Domain, Support Access Grant or any other platform record on the
    clinic's address, **Then** it is refused.
@@ -125,6 +140,9 @@ grant and the request's method and path. The clinic's auditors read it like any 
    **Then** it is refused: grants are for platform staff only.
 5. **Given** a grant on a Suspended, Cancelled or Archived clinic, **When** the support user works
    there, **Then** the clinic's lifecycle limits apply to them exactly as to its staff.
+6. **Given** an approved grant, **When** the support user asks to join a realtime room, **Then**
+   it is refused: a record's room carries its comments and emails, and a socket keeps receiving
+   them after the grant ends.
 
 ### Edge Cases
 
@@ -145,10 +163,12 @@ grant and the request's method and path. The clinic's auditors read it like any 
 ### Functional Requirements
 
 - **FR-001**: Without an active grant, platform users MUST keep exactly Wave 1's access (no clinic
-  data; refused on clinic addresses).
+  data; refused on clinic addresses), and a support account has none at all.
 - **FR-002**: A grant MUST be requested only by a Platform Admin (or System Manager), for one
-  platform user, one clinic, a reason, and an end time at most 72 hours ahead. The platform user
-  MUST be enabled, hold a platform role, hold no superuser role, and belong to no clinic.
+  support account, one clinic, a reason, and an end time at most 72 hours ahead; one pending
+  request per clinic and person, 20 requests an hour per requester. The support account MUST be an
+  enabled System User holding `Platform Support` and none of Platform Admin, Platform Billing,
+  Clinic Admin, System Manager, and belong to no clinic.
 - **FR-003**: A grant MUST be approved, denied or revoked only through `clinic_network.support_access`;
   any other save (form, REST, data import, new insert with approval fields) MUST be refused, and
   deletion MUST be refused (the grant is evidence).
@@ -160,20 +180,26 @@ grant and the request's method and path. The clinic's auditors read it like any 
 - **FR-006**: A grant MUST give access only while, re-checked on every request with no cache that
   outlives the request: status Approved, approved_on ≤ now < expires_on, signature valid, approver
   still an enabled Clinic Admin member of that clinic, platform user still eligible (FR-002), the
-  request on that clinic's address, and no live grant for another clinic.
+  request on that clinic's platform subdomain, no end recorded (on the grant or in the clinic's
+  audit log), the clinic able to sign in (lifecycle), and no live grant for another clinic.
 - **FR-007**: Under a grant, the support user MUST have access class `clinic` for that clinic, for
   their own requests on that clinic's address only, so every Wave 1 isolation rule and every
   lifecycle (suspension) rule applies to them as to clinic staff. Their roles are their own; the
   grant adds none.
 - **FR-008**: Every request (and sign-in) under a grant MUST write a Clinic Audit Log row for the
-  clinic, outside the request's transaction.
+  clinic, outside the request's transaction, naming the records the request names
+  (`tenancy.named_records`, never raw arguments) and the patient where it can be derived. Each
+  step of the grant MUST write a row once it commits.
 - **FR-009**: Revocation MUST be possible by the clinic's admin (clinic address), a Platform Admin
   (platform address) or the support user themself; it takes effect on the next request.
 - **FR-010**: The clinic's admin MUST be able to list its clinic's grants (a field allow-list) and
-  nothing else of the DocType.
+  read each grant's activity (`grant_activity`), and nothing else of the DocType or the audit log.
 - **FR-011**: Only `tenancy.access()` and `tenancy._refusal()` change in `tenancy.py`, each by one
   guarded call (security review by a person, card B3). `lifecycle.py`, `scope.py`, `audit.py`,
   `crypto.py` and `clinic_network.api` MUST NOT change.
+- **FR-012**: A grant MUST apply only on the clinic's platform subdomain
+  (`passwords.platform_subdomain`), for sign-in, requests and password-reset keys alike.
+- **FR-013**: Under a grant, `frappe.realtime.*` methods MUST be refused (no realtime rooms).
 
 ### Key Entities
 
@@ -188,7 +214,7 @@ grant and the request's method and path. The clinic's auditors read it like any 
 - **SC-002**: A revoked or expired grant's existing session cookie and API key are refused on the
   first request after the change.
 - **SC-003**: Every request under a grant has its Clinic Audit Log row, readable by the clinic's
-  Clinic Auditor only.
+  Clinic Auditor and, per grant, by its Clinic Admin.
 - **SC-004**: The full app suite, Wave 1 isolation suite and Marley regression stay green.
 
 ## Assumptions and spec gaps filled (listed in the PR under "Decisions for you")
@@ -196,6 +222,9 @@ grant and the request's method and path. The clinic's auditors read it like any 
 - "Clinic admin" is the `Clinic Admin` role (as billing and provisioning use it) plus membership.
 - The end time is proposed by the platform at request and approved as is; maximum 72 hours.
 - The support user acts with their own Frappe roles; the grant opens the clinic boundary only.
+- Support users are dedicated accounts (`Platform Support`, no platform or Clinic Admin role), the
+  review's R2; whether to keep it so is decision 2 in the PR.
+- Grants work only on the platform subdomain (review R1); decision 1 in the PR.
 - Audit rows use the existing `cross_clinic` action with `reference_doctype = Support Access Grant`
   (a new action value would edit `audit.py` and the Clinic Audit Log DocType, outside the card).
 - No UI and no notification in this PR: endpoints only.
