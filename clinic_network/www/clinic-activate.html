@@ -1,0 +1,33 @@
+{% extends "templates/web.html" %}
+
+{% block title %}{{ _("Activate your clinic account") }}{% endblock %}
+
+{% block page_content %}
+<div class="container" style="max-width: 36rem">
+	<h1>{{ _("Activate your clinic account") }}</h1>
+	<p>{{ _("Continue to choose your password. This link works once.") }}</p>
+	<form id="clinic-activate">
+		<input type="hidden" name="token" value="{{ token|e }}">
+		<button type="submit" class="btn btn-primary">{{ _("Set my password") }}</button>
+	</form>
+</div>
+{% endblock %}
+
+{% block script %}
+<script>
+	frappe.ready(() => {
+		const form = document.getElementById("clinic-activate");
+		form.addEventListener("submit", (event) => {
+			event.preventDefault();
+			frappe.call({
+				method: "clinic_network.provisioning.activate",
+				type: "POST",
+				args: { token: form.elements.token.value },
+				callback: (r) => {
+					if (r.message) window.location.href = r.message;
+				},
+			});
+		});
+	});
+</script>
+{% endblock %}

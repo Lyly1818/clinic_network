@@ -7,8 +7,8 @@ enqueue_after_commit=True)` jobs), realtime messages (`publish_realtime(..., aft
 and webhooks. `atomic()` drops them, the way Frappe's own `discard_side_effects_since`
 (frappe/desk/form/linked_with.py) does for a rolled-back attempt.
 
-A deadlock or lock timeout is different: the server has already rolled the whole transaction back
-and the savepoint is gone, so nothing queued since the transaction began may run. Inside a doc
+A deadlock (or a lost connection) is different: the server has already rolled the whole
+transaction back and the savepoint is gone, so nothing queued since the transaction began may run. Inside a doc
 event (a lifecycle listener, for example) Frappe disables transaction control and
 `frappe.db.rollback()` only warns, so `atomic()` drops every queue itself and raises
 `TransactionLost`. Code that catches errors to carry on (a listener's catch-all, the daily job)
@@ -21,8 +21,9 @@ import frappe
 
 
 class TransactionLost(Exception):
-	"""The database transaction is gone (deadlock, lock timeout, lost connection): everything done
-	since it began is undone, and nothing it queued will run.
+	"""The database transaction is gone (deadlock, lost connection): everything done since it began
+	is undone, and nothing it queued will run. (A lock wait timeout fails only the statement, with
+	MariaDB's default innodb_rollback_on_timeout=OFF; the savepoint rollback copes with it.)
 
 	`rolled_back` is True when atomic() could roll the transaction back in full (outside a doc
 	event): the connection is then in a fresh transaction, and a caller that owns the whole
@@ -45,7 +46,12 @@ def atomic(prefix: str = "clinic"):
 	frappe.db.savepoint(name)
 	try:
 		yield
-	except TransactionLost:
+	except TransactionLost as lost:
+		if not lost.rolled_back and not frappe.db._disable_transaction_control:
+			# An inner block lost the transaction inside a doc event, where it couldn't roll back.
+			# Out here it can: roll back in full, so a caller that owns the transaction (the daily
+			# job) may carry on with the next account.
+			raise _lost() from lost
 		raise  # an inner block already dropped the whole transaction's queues
 	except Exception as error:
 		try:

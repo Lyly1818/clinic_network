@@ -189,6 +189,11 @@ def _refusal(user: str, clinic: str | None) -> str | None:
 	return None
 
 
+def sign_in_refusal(user: str, host: str | None) -> str | None:
+	"""Why `user` may not sign in on `host`, or None. The same rule as `check_login`."""
+	return _refusal(user, clinic_for_host(host))
+
+
 def check_login(login_manager):
 	"""on_login: runs before the session is created (research R1). A login request is handled while
 	frappe builds the request, before `before_request` hooks run, so resolve the host here."""

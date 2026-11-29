@@ -9,6 +9,7 @@ readme = "README.md"
 dynamic = ["version"]
 dependencies = [
     # "frappe~=16.0.0" # Installed and managed by bench.
+    "dnspython~=2.7",  # TXT lookups for clinics' own domains (clinic_network.domains)
 ]
 
 [build-system]

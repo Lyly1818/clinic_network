@@ -162,8 +162,8 @@ class TestAtomic(IntegrationTestCase):
 
 
 class TestLostTransaction(IntegrationTestCase):
-	"""After a deadlock or lock timeout the server has rolled the whole transaction back and the
-	savepoint is gone. Nothing queued since the transaction began may run."""
+	"""After a deadlock the server has rolled the whole transaction back and the savepoint is gone.
+	Nothing queued since the transaction began may run."""
 
 	def setUp(self):
 		RAN.clear()
@@ -246,6 +246,20 @@ class TestLostTransaction(IntegrationTestCase):
 		):
 			with self.assertRaises(transaction.TransactionLost), transaction.atomic("test"):
 				queue_everything("inside")
+		self.assert_nothing_queued()
+
+	def test_a_loss_inside_a_doc_event_is_rolled_back_by_the_block_outside_it(self):
+		"""A listener (in a doc event) can't roll back; the block around the doc event can, so it
+		does, and reports a transaction rolled back in full (the daily job may carry on)."""
+		with self.savepoint_lost() as calls:
+			with self.assertRaises(transaction.TransactionLost) as raised, transaction.atomic("outer"):
+				with in_doc_event(), transaction.atomic("inner"):
+					queue_everything("inside")
+					raise frappe.QueryDeadlockError("synthetic: deadlock")
+		self.assertTrue(raised.exception.rolled_back)
+		self.assertIsInstance(raised.exception.__cause__, transaction.TransactionLost)
+		self.assertFalse(raised.exception.__cause__.rolled_back)
+		self.assertEqual(calls[-1], None, "a full rollback, outside the doc event")
 		self.assert_nothing_queued()
 
 	def test_a_catch_all_lets_it_through(self):

@@ -1,0 +1,151 @@
+{
+ "actions": [],
+ "creation": "2026-11-28 20:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "issingle": 1,
+ "field_order": [
+  "platform_domain",
+  "url_scheme",
+  "signup_enabled",
+  "default_country",
+  "signup_countries",
+  "column_break_1",
+  "verification_hours",
+  "activation_days",
+  "domain_claim_days",
+  "reserved_slugs",
+  "limits_section",
+  "max_clinics_per_hour",
+  "max_clinics_per_day",
+  "column_break_2",
+  "brand_names"
+ ],
+ "fields": [
+  {
+   "fieldname": "platform_domain",
+   "fieldtype": "Data",
+   "label": "Platform Domain",
+   "description": "Clinics get <slug>.<platform domain>; one wildcard DNS record and certificate cover them (spec 3.1)."
+  },
+  {
+   "fieldname": "url_scheme",
+   "fieldtype": "Select",
+   "label": "URL Scheme",
+   "options": "https\nhttp",
+   "default": "https",
+   "description": "http only for local benches."
+  },
+  {
+   "fieldname": "signup_enabled",
+   "fieldtype": "Check",
+   "label": "Self-Service Signup Enabled",
+   "default": "0",
+   "description": "Off by default: switch on once the platform domain, wildcard DNS and certificate, email and the proxy's X-Forwarded-For handling are in place."
+  },
+  {
+   "fieldname": "default_country",
+   "fieldtype": "Link",
+   "options": "Country",
+   "label": "Default Country",
+   "default": "United States"
+  },
+  {
+   "fieldname": "signup_countries",
+   "fieldtype": "Small Text",
+   "label": "Countries Open for Signup",
+   "default": "United States",
+   "description": "One per line. Open a country only after its country review. The United Arab Emirates can't be open together with Italy or South Africa: ERPNext's regional setups for them conflict."
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "verification_hours",
+   "fieldtype": "Int",
+   "label": "Confirmation Link Valid (Hours)",
+   "default": "24",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "activation_days",
+   "fieldtype": "Int",
+   "label": "Activation Link Valid (Days)",
+   "default": "7",
+   "non_negative": 1,
+   "description": "The \"clinic is ready\" link the new admin uses to set a password; single use."
+  },
+  {
+   "fieldname": "domain_claim_days",
+   "fieldtype": "Int",
+   "label": "Unverified Custom Domains Removed After (Days)",
+   "default": "7",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "reserved_slugs",
+   "fieldtype": "Small Text",
+   "label": "More Reserved Addresses",
+   "description": "One per line, in addition to the built-in list (www, admin, api, ...)."
+  },
+  {
+   "fieldname": "limits_section",
+   "fieldtype": "Section Break",
+   "label": "Limits"
+  },
+  {
+   "fieldname": "max_clinics_per_hour",
+   "fieldtype": "Int",
+   "label": "New Clinics per Hour",
+   "default": "10",
+   "non_negative": 1,
+   "description": "Confirmations beyond this are held for a Platform Admin."
+  },
+  {
+   "fieldname": "max_clinics_per_day",
+   "fieldtype": "Int",
+   "label": "New Clinics per Day",
+   "default": "50",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "column_break_2",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "brand_names",
+   "fieldtype": "Small Text",
+   "label": "Platform Brand Names",
+   "description": "One per line. No clinic name or address may contain them."
+  }
+ ],
+ "links": [],
+ "modified": "2026-11-29 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Clinic Provisioning Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "print": 1,
+   "email": 1
+  },
+  {
+   "role": "Platform Admin",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "print": 1,
+   "email": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}
