@@ -5,6 +5,8 @@ import json
 import frappe
 from frappe import _
 
+from clinic_network import dispatch
+
 DOMAIN_CACHE_KEY = "clinic_network:domain_map"
 PLATFORM_ROLES = frozenset({"Platform Admin", "Platform Billing"})
 SUPERUSER_ROLES = frozenset({"System Manager", "Administrator"})
@@ -197,8 +199,8 @@ def sign_in_refusal(user: str, host: str | None) -> str | None:
 def check_login(login_manager):
 	"""on_login: runs before the session is created (research R1). A login request is handled while
 	frappe builds the request, before `before_request` hooks run, so resolve the host here."""
-	if not in_request():
-		return
+	if not in_request() or login_manager.user == "Guest":
+		return  # signing out signs the session in as Guest (LoginManager.logout): nothing to refuse
 	clinic = clinic_for_host(frappe.local.request.host)
 	if reason := _refusal(login_manager.user, clinic):
 		frappe.throw(reason, frappe.AuthenticationError)
@@ -232,7 +234,8 @@ def check_request():
 # users (access class `all`: Administrator, System Manager outside clinics), platform staff
 # included; reopening them for anyone is a person's decision.
 AGENT_PATHS = ("/api/v2/mcp", "/flow")  # and everything below them
-AGENT_MODULES = ("frappe.flow.",)
+AGENT_PACKAGES = ("frappe.flow",)
+AGENT_MODULES = tuple(f"{p}." for p in AGENT_PACKAGES)
 
 
 FLOW_MODULE = "Flow"  # Frappe Flow's DocTypes
@@ -244,14 +247,6 @@ def unrestricted(user: str | None) -> bool:
 	return access(user)[0] == ALL
 
 
-def _requested_function(path: str, args) -> str | None:
-	parts = [p for p in path.split("/") if p]
-	if parts[1:2] in (["v1"], ["v2"]):
-		parts = parts[:1] + parts[2:]
-	method = args.get("cmd") or (parts[2] if parts[:2] == ["api", "method"] and len(parts) >= 3 else None)
-	return method if isinstance(method, str) else None
-
-
 def check_agent_callback():
 	"""Frappe Flow's daemon calls back (as Guest, authenticated by a shared secret) to run each tool
 	of a run as the session's owner, so no request check sees those calls. Refuse the callback for
@@ -260,7 +255,9 @@ def check_agent_callback():
 	if not clinic_companies():
 		return
 	args = frappe.local.form_dict
-	if _requested_function(frappe.local.request.path, args) != FLOW_CALLBACK:
+	method, _doc_method, functions = dispatch.resolve_request()
+	names = (method, *(dispatch.qualified_name(fn) for fn in functions))
+	if method != dispatch.UNRESOLVED and FLOW_CALLBACK not in names:
 		return
 	session = args.get("session_id")
 	owner = frappe.db.get_value("Flow Session", session, "owner") if isinstance(session, str) else None
@@ -308,17 +305,17 @@ def is_agent_interface_request() -> bool:
 	if any(path == p or path.startswith(p + "/") for p in AGENT_PATHS):
 		return True
 	args = frappe.local.form_dict
+	method, doc_method, functions = dispatch.resolve_request()
+	if dispatch.runs_from(method, functions, AGENT_PACKAGES):  # UNRESOLVED included
+		return True
+	# a Flow DocType's records and document methods
+	doctypes = [args.get("dt"), args.get("doctype")]
+	if doc_method:
+		doctypes.append(doc_method.rsplit(".", 1)[0])
 	parts = [p for p in path.split("/") if p]
 	if parts[1:2] in (["v1"], ["v2"]):
 		parts = parts[:1] + parts[2:]
-	method = _requested_function(path, args)
-	if method and method.startswith(AGENT_MODULES):
-		return True
-	# a Flow DocType's module functions (/api/v2/method/<doctype>/<m>) and document methods
-	doctypes = [args.get("dt"), args.get("doctype")]
 	if parts[:2] in (["api", "resource"], ["api", "document"]) and len(parts) >= 3:
-		doctypes.append(parts[2])
-	if parts[:2] == ["api", "method"] and len(parts) >= 4:  # v2 /method/<doctype>/<method>
 		doctypes.append(parts[2])
 	for key in ("docs", "document"):
 		value = args.get(key)

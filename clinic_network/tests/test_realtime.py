@@ -87,7 +87,9 @@ class TestDocTypeRooms(IntegrationTestCase):
 		frappe.share.add(doctype, name, member, read=1, notify=0)
 		frappe.set_user(member)
 		self.assertFalse(subscribe(doctype))
-		self.assertTrue(subscribe(doctype, name))  # the shared record's own room is fine
+		# nor the record's own room: a shared (not `direct`) record's room carries every clinic's new
+		# comments and emails on it in full (specs/021)
+		self.assertFalse(subscribe(doctype, name))
 
 
 class TestListUpdates(IntegrationTestCase):

@@ -6,8 +6,10 @@ Contact), so on a shared site that room tells every clinic about every other cli
 
 - `has_permission` (override of the realtime server's room check) keeps everyone who isn't site-wide
   out of a DocType room whenever their list of that DocType is filtered in any way: by clinic, owner,
-  user permission or any app's query hook. Record rooms (`doc:...`) are unchanged: upstream checks
-  those row by row, and `tenancy.check_arguments` refuses other clinics' records.
+  user permission or any app's query hook. Record rooms (`doc:...`) are checked row by row upstream,
+  and `tenancy.check_arguments` refuses other clinics' records. A clinic user never joins the room of
+  a shared record (not `direct`): Frappe publishes each new comment and email on a record to its room
+  in full (`docinfo_update`), whichever clinic wrote it, so clinic users get no live updates there.
 - `queue_list_update` (doc_events "*" on_change) notes clinic records changed in the transaction.
   After commit, `_send` delivers each update to the personal room of every enabled member of the
   record's clinic who may read it; above BULK_THRESHOLD records of one DocType in one clinic, it sends
@@ -40,7 +42,10 @@ BULK_THRESHOLD = 10  # records of one DocType in one clinic per transaction
 @frappe.whitelist(allow_guest=True)  # nosemgrep
 def has_permission(doctype: str, name: str, ptype: str = "read") -> bool:
 	allowed = upstream_has_permission(doctype, name, ptype)  # throws without read
-	if name or tenancy.access()[0] == tenancy.ALL:
+	kind = tenancy.access()[0]
+	if name:
+		return allowed and not (kind == tenancy.CLINIC and scope.scope_of(doctype) != scope.DIRECT)
+	if kind == tenancy.ALL:
 		return allowed
 	query = DatabaseQuery(doctype, user=frappe.session.user)
 	match = query.build_match_conditions()
