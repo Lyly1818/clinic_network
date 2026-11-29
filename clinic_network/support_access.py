@@ -19,7 +19,6 @@ import frappe
 from frappe import _
 from frappe.permissions import ALL_USER_ROLE, GUEST_ROLE, SYSTEM_USER_ROLE
 from frappe.rate_limiter import rate_limit
-from frappe.sessions import clear_sessions
 from frappe.utils import add_to_date, cint, get_datetime, now_datetime
 from werkzeug.exceptions import HTTPException
 
@@ -387,7 +386,7 @@ def approve(grant: str) -> str:
 	_write(doc)
 	# A sign-in that passed its grant check just before that grant ended survives the end's
 	# clear-out: no session from before this approval carries into it.
-	clear_sessions(doc.platform_user, force=True)
+	_end_sessions(doc.platform_user)
 	_log_step(doc, f"Support access approved: for {doc.platform_user} until {_ts(doc.expires_on)}")
 	return doc.status
 
@@ -438,11 +437,31 @@ def _end(doc, status: str, by: str | None = None) -> None:
 
 def _end_sign_ins(user: str) -> None:
 	"""A grant's sessions and API key end with it, so none is valid again under a later grant. The
-	platform issues a new key for the next one."""
-	clear_sessions(user, force=True)
+	platform issues a new key for the next one. All in the caller's transaction."""
+	_end_sessions(user)
 	if frappe.db.get_value("User", user, "api_key"):
 		frappe.db.set_value("User", user, "api_key", None, update_modified=False)
 		frappe.clear_document_cache("User", user)
+
+
+def _end_sessions(user: str) -> None:
+	"""The user's sessions end with the caller's transaction. Not frappe.sessions.clear_sessions:
+	its delete_session commits after each session, which would make half of an approval or an end
+	permanent. The rows are deleted here; the cached sessions are dropped now (a rollback leaves the
+	rows, and a session is then read from the database again) and once more after the commit, in case
+	a request in between wrote one back to the cache."""
+	table = frappe.qb.DocType("Sessions")
+	stored = frappe.qb.from_(table).select(table.sid).where(table.user == user).run(pluck=True)
+	if not stored:
+		return
+	frappe.qb.from_(table).delete().where(table.user == user).run()
+
+	def drop_cached() -> None:
+		for sid_hash in stored:
+			frappe.cache.hdel("session", sid_hash)
+
+	drop_cached()
+	frappe.db.after_commit.add(drop_cached)
 
 
 @frappe.whitelist(methods=["GET"])

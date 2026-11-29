@@ -85,6 +85,14 @@ description: "Task list for Support Access Grants (Wave 2, batch B3)"
   `run_method` and `zip` checked against the print/export filter; the permission hook tested on
   its own; `frappe.flags.read_only` kept to the end of the request (commented)
 
+## Phase 10: Sign-ins end in one transaction (review after merge)
+
+- [X] T028 Tests first: a failure after the sign-ins end, in `approve` and in `revoke`, leaves the
+  grant, sessions and API key as they were (failed on main: the approval and the Revoked status
+  were committed by `delete_session`); the cache is dropped again after the commit
+- [X] T029 `_end_sessions`: delete the Sessions rows in the transaction, drop the cache now and in
+  `after_commit`; used by `approve` and `_end_sign_ins`
+
 ## Phase 9: Fourth independent review (head 0f24118)
 
 - [X] T026 R-A: the print/export filter checks what Frappe will dispatch (its API URL map, the
