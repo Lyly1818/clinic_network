@@ -15,6 +15,7 @@ import frappe
 from frappe.model.document import get_controller
 from frappe.modules.utils import load_doctype_module
 from frappe.tests.classes.context_managers import patch_hooks, set_user
+from werkzeug.test import EnvironBuilder
 
 from clinic_network import support_access, tenancy
 from clinic_network.tests.test_suspension import SuspensionCase, _db_insert
@@ -46,7 +47,8 @@ def on_controller(name: str, target: str):
 @contextmanager
 def request(path: str, method: str = "POST", **form):
 	saved = getattr(frappe.local, "request", None), frappe.local.form_dict
-	frappe.local.request = frappe._dict(path=path, method=method, host="platform.test")
+	environ = EnvironBuilder(path=path, method=method).get_environ()
+	frappe.local.request = frappe._dict(path=path, method=method, host="platform.test", environ=environ)
 	frappe.local.form_dict = frappe._dict(form)
 	try:
 		yield
