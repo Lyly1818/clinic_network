@@ -1,0 +1,51 @@
+{% extends "templates/web.html" %}
+
+{# Every published value is escaped: Frappe's Jinja environment doesn't auto-escape. #}
+{% block title %}{{ _("Find a clinic") }}{% endblock %}
+
+{% macro details(item) %}
+	{% if item.specialty %}<div class="directory-specialty">{{ item.specialty|e }}</div>{% endif %}
+	<div class="directory-where">
+		{% if item.location %}<span>{{ item.location|e }}</span>{% endif %}
+		{% if item.virtual %}<span class="directory-virtual">{{ _("Virtual") }}</span>{% endif %}
+	</div>
+	{% if item.languages %}
+	<div class="directory-languages">{{ _("Languages") }}: {{ item.languages|join(", ")|e }}</div>
+	{% endif %}
+	{% if item.booking_link %}
+	<a class="btn btn-sm btn-primary" href="{{ item.booking_link|e }}" rel="noopener noreferrer nofollow" target="_blank">{{ _("Book") }}</a>
+	{% endif %}
+{% endmacro %}
+
+{% block page_content %}
+<div class="clinic-directory">
+	<h1>{{ _("Find a clinic") }}</h1>
+	<form class="directory-search" method="get" action="/directory">
+		<input type="search" name="q" value="{{ q|e }}" maxlength="100" placeholder="{{ _('Name, specialty, place or language') }}" aria-label="{{ _('Search') }}">
+		<label><input type="checkbox" name="virtual" value="1" {% if virtual %}checked{% endif %}> {{ _("Virtual") }}</label>
+		<button class="btn btn-default btn-sm" type="submit">{{ _("Search") }}</button>
+	</form>
+	{% if entries %}
+	<ul class="list-unstyled directory-clinics">
+		{% for clinic in entries %}
+		<li class="directory-clinic">
+			<h2>{{ clinic.name|e }}</h2>
+			{{ details(clinic) }}
+			{% if clinic.providers %}
+			<ul class="list-unstyled directory-providers">
+				{% for provider in clinic.providers %}
+				<li class="directory-provider">
+					<h3>{{ provider.name|e }}</h3>
+					{{ details(provider) }}
+				</li>
+				{% endfor %}
+			</ul>
+			{% endif %}
+		</li>
+		{% endfor %}
+	</ul>
+	{% else %}
+	<p>{{ _("No clinics match your search.") if q or virtual else _("No clinics are listed yet.") }}</p>
+	{% endif %}
+</div>
+{% endblock %}

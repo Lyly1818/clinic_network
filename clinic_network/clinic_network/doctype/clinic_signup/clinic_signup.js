@@ -6,7 +6,7 @@ frappe.ui.form.on("Clinic Signup", {
 		if (!frappe.user.has_role(["Platform Admin", "System Manager"])) return;
 		const call = (method) =>
 			frappe.xcall(`clinic_network.provisioning.${method}`, { signup: frm.doc.name }).then(() => frm.reload_doc());
-		if (frm.doc.status === "Provisioned" && !frm.doc.activated_on) {
+		if (frm.doc.__onload && frm.doc.__onload.awaits_activation) {
 			frm.add_custom_button(__("Resend Activation Link"), () => call("resend_activation"));
 		}
 		if (!["Failed", "Held"].includes(frm.doc.status)) return;
