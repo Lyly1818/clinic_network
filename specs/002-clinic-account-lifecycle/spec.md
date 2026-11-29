@@ -210,7 +210,19 @@ Each is listed under "Decisions for you" in the PR.
 - **D10. Archived accounts from before the lifecycle.** The patch turns an existing Archived
   account that hasn't been purged into Cancelled, with a 90-day export window counted from the
   patch day, and then the usual notices: under D1 Archived is the state after the export window,
-  and these accounts never had one. An Archived account already purged stays Archived.
+  and these accounts never had one. An Archived account already purged stays Archived and only
+  gets `status_since` (no purge date or notice: its data is gone).
+
+- **D11. Backfill events.** An existing account whose status the patch doesn't change gets a
+  `Backfill` event (source `Migration`), not a `Transition` from a status to itself, so listeners
+  reacting to transitions (billing, the contract's example) don't fire. The Archived → Cancelled
+  change of D10 is a real `Transition`.
+
+- **D12. Undone transitions send nothing.** A transition that is rolled back to its savepoint
+  also drops the work queued inside it to run after commit (jobs, emails, realtime messages):
+  Frappe keeps those queues on a savepoint rollback, and the caller (or the daily job) may still
+  commit. The helper is `clinic_network.transaction.atomic()`, for any feature that rolls back to
+  a savepoint and carries on.
 
 ### Open questions for a person (not implemented)
 
@@ -223,6 +235,10 @@ Each is listed under "Decisions for you" in the PR.
   suspended clinic also can't cancel existing appointments, record risk information or update a
   safety plan. The suspension-and-banners task should get a decision on which writes stay open
   (for example cancelling appointments, risk and safety records) before enforcing.
+- **Q3. Sealing lifecycle events.** Clinic Lifecycle Events are append-only (no edit or delete,
+  inserts only from the lifecycle) but aren't in the audit log's hash chain, so a direct database
+  change wouldn't be detected. The spec treats them as the evidence in a suspension dispute.
+  Should they be sealed like the audit log? (Independent review, 2026-11-29.)
 
 ## Assumptions
 

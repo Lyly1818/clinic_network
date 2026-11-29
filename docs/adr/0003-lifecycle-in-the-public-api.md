@@ -2,7 +2,8 @@
 
 - **Status**: Proposed, not implemented. `clinic_network.api` is unchanged by
   `002-clinic-account-lifecycle`; adding to it is a person's decision (CLAUDE.md rule 3).
-- **Date**: 2026-11-28
+- **Date**: 2026-11-28; revised 2026-11-29 (independent review: the functions take no `company`
+  argument, so a clinical app can't ask about another clinic)
 - **Context documents**: [spec](../spec.md) section 3.6;
   [lifecycle contract](../../specs/002-clinic-account-lifecycle/contracts/lifecycle.md);
   [ADR-002](0002-clinic-network-api-v1-and-access-classes.md)
@@ -25,17 +26,21 @@ generic block refuse them. Clinical apps may import only `clinic_network.api`.
 Add two functions to `clinic_network.api`, a minor version (v1.1, additive):
 
 ```python
-def clinic_can(capability: str, company: str | None = None) -> bool:
-	"""Whether the clinic (default: current_clinic()) may do `capability` in its current
-	lifecycle status. Capabilities: sign_in, read, write, create_appointments, export,
-	sign_started_notes. True for a Company that isn't a clinic. Unknown capability: ValueError."""
+def clinic_can(capability: str) -> bool:
+	"""Whether the current clinic (current_clinic()) may do `capability` in its current lifecycle
+	status. Capabilities: sign_in, read, write, create_appointments, export, sign_started_notes.
+	True when the request has no clinic (a platform user). Unknown capability: ValueError."""
 
-def clinic_status(company: str | None = None) -> str | None:
-	"""Lifecycle status of the clinic (default: current_clinic()); None if not a clinic."""
+def clinic_status() -> str | None:
+	"""Lifecycle status of the current clinic (current_clinic()); None if the request has none."""
 ```
 
-Both delegate to `clinic_network.lifecycle.can` / `status_of`. Capability names become part of
-the public contract: renaming or removing one is a major version; adding one is minor.
+Both delegate to `clinic_network.lifecycle.can` / `status_of` with `current_clinic()`. They take
+no `company` argument: a clinical app must not learn another clinic's status (whether it is
+suspended, cancelled or behind on payment) by naming it, and the request's own clinic is the only
+one it acts for. A platform feature that needs another clinic's status uses
+`clinic_network.lifecycle` directly. Capability names become part of the public contract:
+renaming or removing one is a major version; adding one is minor.
 
 Not proposed: transitions or the event DocType in the public API. Clinical apps don't change a
 clinic's subscription.

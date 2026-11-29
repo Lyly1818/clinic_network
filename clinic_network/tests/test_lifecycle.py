@@ -414,12 +414,20 @@ class TestConcurrency(IntegrationTestCase):
 			frappe.db.commit()  # nosemgrep: frappe-manual-commit -- the concurrent request
 		frappe.clear_document_cache("Clinic Account", self.company)
 		with self.primary_connection():
-			# Trial -> Past due is allowed; Cancelled -> Past due isn't: the row lock reads the latest
-			# committed status, so the stale snapshot can't decide.
-			with self.assertRaises(lifecycle.IllegalTransition):
+			# Trial -> Past due is allowed; Cancelled -> Past due isn't. The row lock reads the latest
+			# committed status (IllegalTransition), or, with MariaDB's snapshot isolation (on by
+			# default since 11.6), refuses to read a row changed since this transaction's snapshot
+			# (QueryDeadlockError, error 1020). Either way the stale Trial can't decide.
+			with self.assertRaises((lifecycle.IllegalTransition, frappe.QueryDeadlockError)):
 				lifecycle.transition(self.company, "Past due", "synthetic", "Billing")
+			frappe.db.rollback()
+			frappe.clear_document_cache("Clinic Account", self.company)
 			self.assertIsNone(
 				lifecycle.transition(self.company, "Active", "synthetic", "Billing", expected_from="Trial")
+			)
+			self.assertEqual(lifecycle.status_of(self.company), "Cancelled")
+			self.assertFalse(
+				frappe.db.exists("Clinic Lifecycle Event", {"company": self.company, "to_status": "Past due"})
 			)
 
 	@timeout(20, "the lifecycle's row lock wasn't released")

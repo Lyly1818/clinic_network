@@ -62,3 +62,13 @@ fail before the implementation.
 - [X] T027 `expected_from` validated against `STATUSES`; no fresh notice cycle without `cancelled_on`
 - [X] T028 Patch: Archived and not purged → Cancelled with a fresh export window (D10); tests
 - [X] T029 Contract: `deadlines()` wrappers take the company from `api.current_clinic()`; `daily()` is scheduler-only
+
+## Phase 7: Independent review fixes (after merge, branch `002-lifecycle-review-fixes`)
+
+- [X] T030 Tests first: a rolled-back transition (and a failed daily-job account) drops its after-commit work and realtime messages; work queued before it is kept
+- [X] T031 `clinic_network.transaction.atomic()`: savepoint that restores `before_commit`, `after_commit` and the realtime log on rollback; `_atomic` and `_isolated` use it
+- [X] T032 Patch: `Backfill` events for unchanged statuses (D11); purged Archived accounts get only `status_since`; Suspended accounts get their Past due dates; tests
+- [X] T033 Tests that couldn't fail: second-connection concurrency test, exact commits per account, Error Log filtered to the account and the run
+- [X] T034 `change_status(..., expected_from)` raises `StaleStatus` for a stale form; the form sends its status; test
+- [X] T035 Semgrep rule: `setattr` / `setdefault` / new `flags` dicts, Clinic Lifecycle Event inserts, `db_insert()`; rule tests; known limits updated
+- [X] T036 ADR-003: proposed `clinic_can()` / `clinic_status()` take no `company`; spec Q3 (sealing events) for a person

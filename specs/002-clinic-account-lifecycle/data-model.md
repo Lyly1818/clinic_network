@@ -28,7 +28,7 @@ status keeps; the others are cleared on a transition.
 | Field | Type | Rules |
 | --- | --- | --- |
 | company | Link Company | required (= the Clinic Account's name) |
-| event | Select: Transition, Purge notice, Purged | required |
+| event | Select: Transition, Purge notice, Purged, Backfill | required (Backfill: the patch only) |
 | from_status | Data | empty for a new account |
 | to_status | Data | status after the event |
 | reason | Small Text | required |
@@ -57,7 +57,9 @@ Permissions: Platform Admin and System Manager read/write.
 Clinic Account created before the lifecycle (no `status_since`), set `status_since` (now) and the
 dates its status needs, counting from the patch day so no deadline lands in the past: Trial →
 trial end = today + `trial_days`; Past due → since today, grace end = today + `grace_days`;
-Suspended → those plus suspended today; Cancelled → cancelled today, purge due today + 90.
-An Archived account not yet purged becomes **Cancelled** the same way (spec D10); an Archived
-account already purged stays Archived. Records a `Migration` event per account it changed (and the
-90-day purge notice for Cancelled ones).
+Suspended → suspended today, past due since today − `grace_days`, grace end today (as if its
+grace period had just ended); Cancelled → cancelled today, purge due today + 90. An Archived
+account not yet purged becomes **Cancelled** the same way (spec D10); an Archived account already
+purged stays Archived and only gets `status_since`. Each account it changed gets an event with
+source `Migration`: `Backfill` when its status is unchanged (spec D11), `Transition` for Archived →
+Cancelled; Cancelled ones also get the 90-day purge notice.
