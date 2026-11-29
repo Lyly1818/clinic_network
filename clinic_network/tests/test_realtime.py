@@ -112,3 +112,39 @@ class TestRealtimeEndToEnd(EndToEndCase):
 			headers={"Cookie": f"sid={sid}"},
 		)
 		self.assertFalse(check.json.get("message"))
+
+
+class TestPointOfSaleIsClosedToClinics(IntegrationTestCase):
+	"""ERPNext publishes POS opening and closing events with a docname but no doctype, so they go to
+	the site-wide "all" room every desk user joins; closing sends the whole POS Closing Entry
+	(customers, totals). Until that is fixed upstream, clinics can't use POS."""
+
+	POS_DOCTYPES = (
+		"POS Profile",
+		"POS Opening Entry",
+		"POS Invoice",
+		"POS Closing Entry",
+		"POS Invoice Merge Log",
+	)
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.f = make_two_clinics()
+
+	def test_clinic_members_cannot_list_or_create_pos_records(self):
+		from clinic_network import scope
+
+		for doctype in self.POS_DOCTYPES:
+			with self.subTest(doctype=doctype):
+				self.assertEqual(scope.query_conditions(self.f.A.staff, doctype), "1=0")
+				new = frappe.new_doc(doctype)
+				new.company = self.f.A.company
+				self.assertFalse(scope.has_permission(new, "create", user=self.f.A.staff))
+
+	def test_site_wide_users_keep_pos(self):
+		from clinic_network import scope
+
+		for doctype in self.POS_DOCTYPES:
+			with self.subTest(doctype=doctype):
+				self.assertEqual(scope.query_conditions("Administrator", doctype), "")
