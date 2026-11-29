@@ -24,7 +24,7 @@ drives a third test clinic (Clinic S) through every status with real lifecycle t
 password, API key, OAuth bearer, session cookie, private file, REST, `/printview`, `/desk`)
 
 **Constraints**: `lifecycle.py`, `scope.py`, `classification.py` and `clinic_network.api`
-unchanged; `tenancy.py` changed narrowly (MCP refusal); no clinical app named
+unchanged; `tenancy.py` changed narrowly (MCP and Flow refusal); no clinical app named
 
 ## Constitution Check
 
@@ -41,10 +41,10 @@ unchanged; `tenancy.py` changed narrowly (MCP refusal); no clinical app named
 
 - **Own hooks, not edits to `tenancy.py`**: Frappe runs every `auth_hooks` / `on_login` entry and
   ANDs every permission hook, so enforcement adds a check without touching Wave 1's code.
-- **One narrow `tenancy.py` change: MCP.** Frappe's `/api/v2/mcp` (on by default) runs its tools
-  after `auth_hooks`, past both this gate and Wave 1's argument guard. `tenancy.check_request`
-  refuses it to clinic members and closed-out users, which closes both (independent review of
-  PR #3). Frappe's route table and `frappe.app` dispatch are pinned by `TestDispatchRoutes`.
+- **One narrow `tenancy.py` change: agent interfaces.** Frappe's `/api/v2/mcp` (on by default)
+  and Frappe Flow run their tools after `auth_hooks`, past both this gate and Wave 1's argument
+  guard. `tenancy.check_request` refuses them to clinic members and closed-out users, which closes
+  both (independent reviews of PR #3; Flow by the user's decision). Frappe's route table and `frappe.app` dispatch are pinned by `TestDispatchRoutes`.
 - **Writes are refused in `has_permission` and in document hooks.** `has_permission` denying
   write ptypes is the root check: Marley's and ERPNext's whitelisted writers (including those that
   then write with `db.set_value`) check permission first, so they are refused whatever route or

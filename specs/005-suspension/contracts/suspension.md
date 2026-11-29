@@ -44,7 +44,7 @@ Exports that read records (print, report export, Data Export) need `read` **and*
 export task's own download (`clinic_export_methods`) needs `export` only, so a Cancelled clinic
 can still fetch its export.
 
-## MCP (`/api/v2/mcp`)
+## MCP (`/api/v2/mcp`) and Frappe Flow
 
 Frappe 16 serves an MCP endpoint, on by default (`System Settings.enable_mcp`). Its tools
 (`call_method`, `call_document_method`) swap in their own method and arguments only after
@@ -54,6 +54,15 @@ Frappe 16 serves an MCP endpoint, on by default (`System Settings.enable_mcp`). 
 (access classes `clinic` and `nobody`), in every status. Platform staff and Administrator keep
 it. This also closes the same gap in Wave 1 isolation on `main`. `TestDispatchRoutes` pins
 Frappe's API routes and `frappe.app` dispatch, so a new route fails CI until it is reviewed.
+
+Frappe Flow is the same kind of interface: its agent tools (`frappe.flow.tools.builtins._call_api`
+/ `_run_action`) call any whitelisted method or document action the model picks, with arguments
+it chooses, after `auth_hooks`. It is closed the same way, in every status (the user's decision):
+the `/flow` pages, every `frappe.flow.*` method (v1, v2, `cmd`), and the module functions and
+document methods of Flow's DocTypes (`tenancy.AGENT_PATHS`, `AGENT_MODULES`,
+`is_agent_interface_request()`). Guests on a clinic's address aren't covered (`check_request`
+skips Guest; Flow's guest endpoints are a follow-up), and whether Flow Session transcripts are
+clinic data is a classification question for Wave 1.
 
 ## Cancelled and Archived
 
@@ -124,9 +133,11 @@ platform users and anyone on the platform address get `None`.
   `set_status(update=True)` or `.update_status(...)`, and SQL `update` / `delete` / `insert`). A
   method that writes through some other helper isn't found and isn't gated. Server-side calls
   inside other upstream code (not a request) aren't covered either.
-- Prepared (background) reports don't complete for a Suspended clinic: the job runs as the
-  member, and saving the report's status and attaching its result File are writes. Reports run
-  directly work.
+- Prepared (background) reports: the job runs as the member who queued it. Inside that job only
+  (`frappe.local.job.method` is Frappe's `generate_report`, set by the worker, never by a request)
+  its Prepared Report row, the result File attached to it and the "Attachment" comment Frappe
+  adds for that File may be written; a member still can't
+  change or delete a Prepared Report otherwise.
 - A Suspended member can't change their profile photo (it's a File, which is clinic data).
 - Document hooks don't run for `frappe.delete_doc(..., ignore_on_trash=True)` or a `db_update()`
   called directly; no member-reachable upstream path does either today.

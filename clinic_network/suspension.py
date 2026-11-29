@@ -188,8 +188,8 @@ DISPATCHER_ARGS = {
 	"frappe.desk.search.search_widget": "query",
 	"frappe.desk.search.search_link": "query",
 }
-# Frappe Flow's tools call any whitelisted method or document action the model picks, after the
-# request checks: closed unless the clinic may write (it can do anything the member can).
+# Frappe Flow's tools call any whitelisted method the model picks, after the request checks.
+# tenancy.check_request closes Flow to clinic members in every status; this is defence in depth.
 DISPATCHER_PREFIXES = ("frappe.flow.",)
 # Flagged by the scan but reviewed: they change only the acting user's own state, not clinic data.
 REVIEWED_NOT_CLINIC_WRITES = frozenset(
@@ -266,8 +266,33 @@ def _own_contact(doc) -> bool:
 	return doc.doctype == "Contact" and bool(doc.get("user")) and doc.get("user") == frappe.session.user
 
 
+PREPARED_REPORT_JOB = "frappe.core.doctype.prepared_report.prepared_report.generate_report"
+
+
+def _prepared_report_job_write(doc, ptype: str) -> bool:
+	"""What Frappe's prepared-report job writes while it runs as the member who queued it: the
+	Prepared Report's status, the result File attached to it, and the "Attachment" comment Frappe
+	adds for that File. `frappe.local.job` is set by the worker
+	(frappe.utils.background_jobs.execute_job) and can't come from a request."""
+	job = getattr(frappe.local, "job", None)
+	if ptype not in ("create", "write") or not job or job.get("method") != PREPARED_REPORT_JOB:
+		return False
+	if doc.doctype == "Prepared Report":
+		return True
+	if doc.doctype == "File":
+		return doc.get("attached_to_doctype") == "Prepared Report"
+	return (
+		doc.doctype == "Comment"
+		and ptype == "create"
+		and doc.get("comment_type") == "Attachment"
+		and doc.get("reference_doctype") == "Prepared Report"
+	)
+
+
 def required_capability(doc, ptype: str) -> str | None:
 	"""The one capability a write of `doc` needs (contracts/suspension.md); None if exempt."""
+	if _prepared_report_job_write(doc, ptype):
+		return None  # reading a report is allowed while Suspended; its background run must finish
 	if ptype == "create" and doc.doctype in READ_SIDE_EFFECTS:
 		return None  # inserting the row a read leaves behind; changing or deleting one isn't
 	if ptype == "write" and _own_contact(doc):

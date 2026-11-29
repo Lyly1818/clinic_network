@@ -189,8 +189,8 @@ def check_request():
 	if reason := _refusal(user, request_clinic()):
 		frappe.throw(reason, frappe.PermissionError)
 	kind, clinic = access(user)
-	if kind in (CLINIC, NOBODY) and is_mcp_request():
-		frappe.throw(_("This address doesn't offer the MCP interface."), frappe.PermissionError)
+	if kind in (CLINIC, NOBODY) and is_agent_interface_request():
+		frappe.throw(_("This address doesn't offer this interface."), frappe.PermissionError)
 	if kind == CLINIC:
 		check_arguments(clinic)
 	if kind != ALL:
@@ -199,14 +199,53 @@ def check_request():
 		replace_unsafe_query(frappe.local.form_dict)
 
 
-# Frappe's MCP endpoint (on by default) dispatches its tools after auth_hooks have run, with their
-# own arguments and method: neither check_arguments below nor the lifecycle gate sees them. Clinic
-# members and closed-out users never get it; platform staff and Administrator keep it.
-MCP_PATHS = ("/api/v2/mcp",)
+# Interfaces that call whitelisted methods chosen inside the request, after auth_hooks have run,
+# with their own arguments: neither check_arguments below nor the lifecycle gate sees what they
+# call. Frappe's MCP endpoint (on by default) and Frappe Flow (its agent tools call any whitelisted
+# method or document action the model picks). Clinic members and closed-out users never get them;
+# platform staff and Administrator keep them.
+AGENT_PATHS = ("/api/v2/mcp", "/flow")  # and everything below them
+AGENT_MODULES = ("frappe.flow.",)
 
 
-def is_mcp_request() -> bool:
-	return "/" + frappe.local.request.path.strip("/") in MCP_PATHS
+def _flow_doctype(doctype) -> bool:
+	if not isinstance(doctype, str) or not doctype:
+		return False
+	from frappe.modules.utils import load_doctype_module
+
+	try:
+		return load_doctype_module(doctype).__name__.startswith(AGENT_MODULES)
+	except Exception:
+		return False
+
+
+def is_agent_interface_request() -> bool:
+	path = "/" + frappe.local.request.path.strip("/")
+	if any(path == p or path.startswith(p + "/") for p in AGENT_PATHS):
+		return True
+	args = frappe.local.form_dict
+	parts = [p for p in path.split("/") if p]
+	if parts[1:2] in (["v1"], ["v2"]):
+		parts = parts[:1] + parts[2:]
+	method = args.get("cmd") or (parts[2] if parts[:2] == ["api", "method"] and len(parts) >= 3 else None)
+	if isinstance(method, str) and method.startswith(AGENT_MODULES):
+		return True
+	# a Flow DocType's module functions (/api/v2/method/<doctype>/<m>) and document methods
+	doctypes = [args.get("dt"), args.get("doctype")]
+	if parts[:2] in (["api", "resource"], ["api", "document"]) and len(parts) >= 3:
+		doctypes.append(parts[2])
+	if parts[:2] == ["api", "method"] and len(parts) >= 4:  # v2 /method/<doctype>/<method>
+		doctypes.append(parts[2])
+	for key in ("docs", "document"):
+		value = args.get(key)
+		if isinstance(value, str):
+			try:
+				value = json.loads(value)
+			except ValueError:
+				value = None
+		if isinstance(value, dict):
+			doctypes.append(value.get("doctype"))
+	return any(_flow_doctype(dt) for dt in doctypes)
 
 
 # Request arguments that name a clinic record. Upstream API methods sometimes read the named

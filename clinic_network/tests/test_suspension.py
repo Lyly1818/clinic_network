@@ -412,6 +412,49 @@ class TestWrites(SuspensionCase):
 			contact.user = self.f.A.staff  # someone else's contact
 			self.assertEqual(suspension.required_capability(contact, "write"), "write")
 
+	def test_prepared_report_completes_while_suspended(self):
+		"""Reading reports is allowed while Suspended, so a prepared report's background run must
+		finish. Frappe's worker runs it as the member who queued it, with frappe.local.job set."""
+		from frappe.core.doctype.prepared_report.prepared_report import generate_report
+
+		report = frappe.get_doc(
+			{
+				"doctype": "Report",
+				"report_name": "Suspension Prepared Probe",
+				"ref_doctype": "Patient",
+				"report_type": "Query Report",
+				"is_standard": "No",
+				"query": "select 1 as one",
+			}
+		).insert(ignore_if_duplicate=True)
+		put_in(self.s.company, "Suspended")
+		with as_user(self.s.staff):
+			prepared = frappe.get_doc(
+				{"doctype": "Prepared Report", "report_name": report.name, "filters": "{}"}
+			).insert(ignore_permissions=True)
+		saved_job = getattr(frappe.local, "job", None)
+		frappe.local.job = frappe._dict(method=suspension.PREPARED_REPORT_JOB)  # as execute_job sets it
+		try:
+			with as_user(self.s.staff):
+				generate_report(prepared.name)
+		finally:
+			frappe.local.job = saved_job
+		row = frappe.db.get_value("Prepared Report", prepared.name, ["status", "error_message"], as_dict=True)
+		self.assertEqual(row.status, "Completed", row.error_message)
+		self.assertTrue(
+			frappe.get_all(
+				"File", filters={"attached_to_doctype": "Prepared Report", "attached_to_name": prepared.name}
+			)
+		)
+		# outside that job the member still can't change or delete it
+		with as_user(self.s.staff):
+			doc = frappe.get_doc("Prepared Report", prepared.name)
+			doc.status = "Queued"
+			with self.assertRaises(frappe.PermissionError):
+				doc.save(ignore_permissions=True)
+			with self.assertRaises(frappe.PermissionError):
+				frappe.delete_doc("Prepared Report", prepared.name, ignore_permissions=True)
+
 	def test_framework_records_stay_writable(self):
 		"""The member's own settings aren't clinic data (spec gap 4)."""
 		put_in(self.s.company, "Suspended")
@@ -551,6 +594,52 @@ class TestRequestGate(SuspensionCase):
 		self.assertEqual(staff["banner"]["kind"], "cancelled")
 		self.assertIsNone(client["download_url"])
 		self.assertEqual(client["banner"]["kind"], "notice")
+
+
+class TestAgentInterfaces(SuspensionCase):
+	"""MCP and Frappe Flow call whitelisted methods after the request checks (tenancy.check_request
+	closes them to clinic members and closed-out users)."""
+
+	def closed(self, path, **form):
+		saved = getattr(frappe.local, "request", None), frappe.local.form_dict
+		frappe.local.request = frappe._dict(path=path, method="POST")
+		frappe.local.form_dict = frappe._dict(form)
+		try:
+			return tenancy.is_agent_interface_request()
+		finally:
+			frappe.local.request, frappe.local.form_dict = saved
+
+	def test_every_route_form_is_recognised(self):
+		closed = [
+			("/api/v2/mcp", {}),
+			("/api/v2/mcp/", {}),
+			("/flow", {}),
+			("/flow/session/abc", {}),
+			("/api/method/frappe.flow.api.api.run", {}),
+			("/api/v1/method/frappe.flow.api.api.run", {}),
+			("/api/v2/method/frappe.flow.api.api.run", {}),
+			("/api/method/frappe.flow.api.api.run/x", {}),
+			("/api/method/logout", {"cmd": "frappe.flow.api.api.run"}),
+			("/api/v2/method/Flow Session/anything", {}),
+			("/api/resource/Flow Session/x", {"run_method": "anything"}),
+			("/api/v2/document/Flow Session/x/method/anything", {}),
+			("/api/method/run_doc_method", {"dt": "Flow Session", "dn": "x", "method": "anything"}),
+			(
+				"/api/v2/method/run_doc_method",
+				{"document": {"doctype": "Flow Session"}, "method": "anything"},
+			),
+		]
+		for path, form in closed:
+			with self.subTest(path=path, form=form):
+				self.assertTrue(self.closed(path, **form))
+		for path, form in [
+			("/api/method/frappe.auth.get_logged_user", {}),
+			("/api/resource/Patient", {}),
+			("/api/v2/method/Patient Appointment/update_status", {}),
+			("/flowers", {}),
+		]:
+			with self.subTest(path=path):
+				self.assertFalse(self.closed(path, **form))
 
 
 # --- banners --------------------------------------------------------------------------------------
@@ -830,6 +919,39 @@ class TestEndToEnd(EndToEndCase):
 					"get", "/api/v2/mcp/", self.s.domain, headers={**self.key(), "Accept": "application/json"}
 				)
 				self.assertEqual(batch.status_code, 403)
+
+	def test_flow_is_closed_to_clinic_members_in_every_status(self):
+		json_errors = {**self.key(), "Accept": "application/json"}
+		for status in ("Active", "Suspended"):
+			with self.subTest(status=status):
+				self.set_status(status)
+				run = self.request(
+					"post",
+					"/api/method/frappe.flow.api.api.run",
+					self.s.domain,
+					headers=self.key(),
+					json={"session": "x", "message": "synthetic"},
+				)
+				self.assertEqual(run.status_code, 403)
+				self.assertEqual(
+					self.request("get", "/flow", self.s.domain, headers=json_errors).status_code, 403
+				)
+
+	def test_flow_stays_open_to_platform_staff(self):
+		from frappe.core.doctype.user.user import generate_keys
+
+		secret = generate_keys(self.f.platform)["api_secret"]
+		key = frappe.db.get_value("User", self.f.platform, "api_key")
+		frappe.db.commit()
+		response = self.request(
+			"post",
+			"/api/method/frappe.flow.api.api.run",
+			"platform.test",
+			headers={"Authorization": f"token {key}:{secret}"},
+			json={"session": "does-not-exist", "message": "synthetic"},
+		)
+		# refused by Flow itself (no such session) at most, never by clinic_network
+		self.assertNotIn("doesn't offer this interface", response.get_data(as_text=True))
 
 	def test_mcp_stays_open_to_platform_staff(self):
 		from frappe.core.doctype.user.user import generate_keys
