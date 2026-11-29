@@ -1,0 +1,127 @@
+# Contract: clinic staff invites (`clinic_network.staff`)
+
+Internal to `clinic_network` (not part of `clinic_network.api`). Source spec: 3.1, 3.2, 3.4, 4.2,
+7; ADR-002 §3-4. Feature spec: [../spec.md](../spec.md).
+
+## Endpoints (clinic admin, on their clinic's host)
+
+All take the clinic from `api.current_clinic()` and require the `Clinic Admin` role and
+membership of exactly that clinic (`tenancy.user_clinics(user) == {clinic}`); anyone else gets
+`frappe.PermissionError` ("Only the clinic's administrator can manage its staff."). Another
+clinic's member or invite, a portal patient, or a name that doesn't exist is "not found"
+(`frappe.DoesNotExistError`, one text per kind of record).
+
+| Method | HTTP | Needs `write` | Returns |
+| --- | --- | --- | --- |
+| `clinic_network.staff.assignable_roles()` | GET | | `list[str]` |
+| `clinic_network.staff.list_staff()` | GET | | `{"staff": [...], "invites": [...]}` |
+| `clinic_network.staff.invite(email, first_name, roles, last_name=None)` | POST | ✓ | invite row |
+| `clinic_network.staff.resend_invite(invite)` | POST | ✓ | invite row |
+| `clinic_network.staff.revoke_invite(invite)` | POST | | `None` |
+| `clinic_network.staff.set_roles(user, roles)` | POST | ✓ | `list[str]` (the member's assignable roles) |
+| `clinic_network.staff.deactivate(user)` | POST | | `None` |
+
+- `roles`: a list or a JSON list of role names; at least one; each must be assignable (below),
+  else `frappe.ValidationError` naming the role.
+- **Needs `write`**: `lifecycle.can(clinic, "write")`, else `frappe.PermissionError` ("The clinic
+  can't change its staff in its current status."). Deactivation and revocation only remove
+  access, so a Suspended clinic can still do them (the suspension gate lets them through: they
+  need `read`). A Cancelled clinic reaches neither (the gate allows only the export).
+- **Invite row**: `{"name", "email", "first_name", "last_name", "roles", "status", "expires_on",
+  "invited_by"}`. The same shape and values whatever the email's state.
+- **Staff row**: `{"user", "full_name", "enabled", "roles"}`: users with a Company User Permission
+  for the clinic; `roles` are their roles other than automatic ones.
+
+### `invite`
+
+1. Email lower-cased and validated (`frappe.ValidationError` for a malformed one).
+2. Rate limit: 20 per clinic per hour (`frappe.RateLimitExceededError`, HTTP 429).
+3. A pending invite of this clinic for this email is updated (new roles and names, new token, new
+   expiry; the old link stops working); otherwise a new one is inserted.
+4. If the email has **no account** (no User whose name or email it is): an activation link is
+   emailed. If it **has one** (any clinic's staff or patient, a platform user, Administrator's
+   address, this clinic's own staff): no token is stored and the address gets a notice saying it
+   already has an account and the clinic should invite another address. Either way the response
+   and the listed invite are the same.
+5. At most 3 invite emails (links or notices) per address per day, whatever the clinic; past that
+   nothing is sent, with the same response.
+
+### `set_roles(user, roles)`
+
+Replaces the member's assignable roles with `roles`; roles outside the assignable set that they
+hold are kept. Refused if it would leave the clinic without an active Clinic Admin.
+
+### `deactivate(user)`
+
+Sets `enabled = 0` and ends every session of the user (`frappe.sessions.clear_sessions(force=True)`).
+The User Permission and roles stay (the account remains the clinic's former staff). Refused for
+oneself and for the clinic's last active Clinic Admin. Already disabled: no-op (no audit row).
+
+## Assignable roles
+
+`staff.assignable_roles()` = (`ASSIGNABLE_ROLES` ∪ roles named by the `clinic_staff_roles` hook)
+minus every role that:
+
+- doesn't exist or is disabled;
+- is automatic (`Guest`, `All`, `Desk User`, `Administrator`), superuser (`System Manager`), a
+  platform role (`tenancy.PLATFORM_ROLES`) or Flow's role;
+- has any DocPerm or Custom DocPerm row on a `PROTECTED_DOCTYPES` DocType: `User`,
+  `User Permission`, `Role`, `Role Profile`, `Module Profile`, `Has Role`, `DocPerm`,
+  `Custom DocPerm`, `Custom Role`, `User Group`, `User Type`.
+
+`ASSIGNABLE_ROLES` = `Clinic Admin`, `Healthcare Administrator`, `Physician`, `Nursing User`,
+`Laboratory User`, `LabTest Approver`, `Accounts User`, `Clinic Auditor`.
+
+```python
+# hooks of a clinical app: roles its clinic admins may give through this endpoint
+clinic_staff_roles = ["Some Clinical Role"]
+```
+
+The check runs at every invite, role change and acceptance, so a permission added to a role later
+(a Custom DocPerm) stops it being assignable from then on.
+
+## Accepting (guest, the clinic's own host): provisioning's activation link
+
+The emailed link is `<scheme>://<clinic's platform subdomain>/clinic-activate?token=<token>`, the
+page provisioning serves. Its button posts to `clinic_network.provisioning.activate` (rate limit
+10 per hour per IP or IPv6 /64, shared with clinic activations). A token that matches no signup is
+handed to `staff.accept(token)`:
+
+- Token: `secrets.token_urlsafe(32)`, only its SHA-256 stored (`Clinic Staff Invite.token_hash`),
+  valid `activation_days` (Clinic Provisioning Settings, default 7), single use.
+- Refused, with "This link is invalid or has expired." and without burning the token: unknown,
+  used, revoked, superseded or expired token; a request host that isn't the invite's clinic; a
+  clinic that can't `write`; an email that has an account by now; a role no longer assignable.
+- On success, in one transaction: the User (System User, the invited roles, no welcome email), its
+  Company User Permission (`apply_to_all_doctypes`, `is_default`) and default Company; the invite
+  is `Accepted` (token cleared, `user`, `accepted_on`); an audit row. Returns
+  `/update-password?key=<key>` (a fresh Frappe reset key, so Frappe's 20-minute window starts at
+  the click).
+
+## Audit
+
+One Clinic Audit Log row per change, written in the change's transaction (it commits or rolls
+back with it): `action = "staff"`, `company` = the clinic, `user` = the actor (Guest for an
+acceptance), `reference_doctype` / `reference_name` = the User or the Clinic Staff Invite, `reason`
+= what changed:
+
+| Change | reference | reason |
+| --- | --- | --- |
+| invite / resend | Clinic Staff Invite | `Invited <email> as <roles>` / `Invite to <email> sent again as <roles>` |
+| accept | User | `Invitation accepted by <email> as <roles>` |
+| revoke | Clinic Staff Invite | `Invite to <email> revoked` |
+| role change | User | `Roles of <user>: <old> -> <new>` |
+| deactivate | User | `Deactivated <user>` |
+
+## Requests of disabled members (`auth_hooks`)
+
+`staff.check_request`: an authenticated request (cookie, API key, OAuth) by a clinic member whose
+User is disabled is refused (`frappe.AuthenticationError`). Frappe already refuses a disabled
+user's API key and OAuth token and ends their sessions when they are disabled in a request; this
+closes what that leaves (a session started while the deactivation was committing, a deactivation
+outside a request).
+
+## Daily job: `staff.expire_invites`
+
+Pending invites past `expires_on` → `Expired` (token cleared). Expired and Revoked invites are
+deleted 30 days after they last changed.
