@@ -70,12 +70,16 @@ directory.withdraw_consent() -> {"withdrawn": n}           # ends the caller's o
 ```
 
 `proposal_for` (and so `give_consent`) returns something only when all hold: the user's access class
-is `clinic`; in a request, the request's clinic is theirs; they hold a Company User Permission for
+is `clinic` and they are a member of that one clinic (`tenancy.user_clinics(user) == {clinic}`: a
+support grant gives the access class, never membership); in a request, the request's clinic is theirs; they hold a Company User Permission for
 it (staff, not a portal patient); exactly one Healthcare Practitioner has `user_id` = them, it is
 Active and belongs to their clinic; and the clinic's listing has a proposed row for it. One generic
 refusal for every other case. A new consent supersedes the practitioner's earlier Given ones.
 `withdraw_consent` runs its write inside `api.cross_clinic` so it works in every clinic status (a
-Suspended clinic can't write otherwise).
+Suspended clinic can't write otherwise). It is refused (the same generic refusal, before the
+`cross_clinic` block) while the caller's request runs under a support grant
+(`support_access.active_grant`, specs/008-support-access): support access only reads, and a consent
+is the practitioner's own to end.
 
 **Consent notice.** When the consenting account holds Clinic Admin, or was linked to the
 practitioner less than `LINK_NOTICE_DAYS` (30) days ago, `give_consent` emails (Email Queue, sent on

@@ -13,6 +13,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.utils import set_request
 
 from clinic_network import tenancy
+from clinic_network.tests import test_support_access as support_tests
 from clinic_network.tests.fixtures import _get_or_insert, grant_clinic, make_two_clinics, make_user
 from clinic_network.tests.harness import reachable_paths, visible_names
 from clinic_network.tests.suspension_harness import STATUSES, as_user, make_clinic_s, put_in
@@ -829,6 +830,68 @@ class TestConsent(DirectoryCase):
 		self.assertIn("Withdraw my consent", render(self.f.A.domain, "/directory-consent", user)[1])
 
 
+class TestSupportAccessNeverConsents(support_tests.SupportAccessCase):
+	"""A support account under a grant (card B3) has access class `clinic` on the clinic's platform
+	subdomain, but it is no member and only reads: it never gives or withdraws a practitioner's
+	consent, even when a clinic admin links a practitioner record to it. Real requests."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.linked = practitioner("Directory Support Linked A", cls.f.A.company, status="Active")
+		set_listing(
+			cls.f.A.company, "Support Clinic", [(cls.f.A.practitioner, 1), (cls.linked, 1)], consent=False
+		)
+		cls.staff_user = give_consent(cls.f.A.practitioner, cls.f.A.company)
+		# a clinic admin could link a practitioner record to the support account
+		frappe.db.set_value("Healthcare Practitioner", cls.linked, "user_id", cls.support)
+		frappe.clear_document_cache("Healthcare Practitioner", cls.linked)
+		frappe.db.commit()  # the test client runs on its own connection
+
+	@classmethod
+	def tearDownClass(cls):
+		frappe.db.set_value("Healthcare Practitioner", cls.linked, "user_id", None)
+		drop_listing(cls.f.A.company)
+		support_tests.tearDownModule()  # grants, their audit rows, the subdomains (that module's own)
+		super().tearDownClass()
+
+	def setUp(self):
+		super().setUp()
+		self.live_grant("A")
+		self.host = support_tests.SUBDOMAIN["A"]
+		self.assertEqual(self.support_on(self.host), 200)  # the grant is live on this address
+
+	def consents(self) -> list:
+		frappe.db.commit()  # see what the requests committed
+		return frappe.get_all(
+			CONSENT,
+			filters={"company": self.f.A.company},
+			fields=["name", "practitioner", "user", "status"],
+			order_by="name",
+		)
+
+	def test_a_support_account_cant_consent(self):
+		before = self.consents()
+		response = self.as_(
+			self.support, "post", "/api/method/clinic_network.directory.give_consent", self.host
+		)
+		self.assertEqual(response.status_code, 403, response.data)
+		self.assertEqual(self.consents(), before)
+		self.assertNotIn(self.support, [c.user for c in self.consents()])
+		with without_built_assets():
+			page = self.as_(self.support, "get", "/directory-consent", self.host)
+		self.assertNotIn("I agree", page.get_data(as_text=True))
+		self.assertNotIn("Directory Support Linked A", page.get_data(as_text=True))
+
+	def test_a_support_account_cant_withdraw_consent(self):
+		before = self.consents()
+		self.assertIn((self.staff_user, "Given"), [(c.user, c.status) for c in before])
+		path = "/api/method/clinic_network.directory.withdraw_consent"
+		response = self.as_(self.support, "post", path, self.host)
+		self.assertEqual(response.status_code, 403, response.data)
+		self.assertEqual(self.consents(), before)
+
+
 # --- who may publish a clinic -------------------------------------------------------------------------
 
 
@@ -983,6 +1046,20 @@ class TestConsentNotice(DirectoryCase):
 	def consent(self):
 		return frappe.get_all(CONSENT, filters={"practitioner": self.a2, "status": "Given"}, fields=["*"])[0]
 
+	def admins_of_a(self, besides: str | None = None) -> list[str]:
+		"""Clinic A's enabled Clinic Admins (other test modules commit admins of their own), less one."""
+		members = frappe.get_all(
+			"User Permission", filters={"allow": "Company", "for_value": self.f.A.company}, pluck="user"
+		)
+		admins = frappe.get_all(
+			"Has Role",
+			filters={"role": ADMIN_ROLE, "parenttype": "User", "parent": ["in", members]},
+			pluck="parent",
+		)
+		enabled = frappe.get_all("User", filters={"name": ["in", admins], "enabled": 1}, pluck="name")
+		self.assertIn(self.other_admin_a, enabled)
+		return sorted(set(enabled) - {besides})
+
 	def test_an_admin_who_relinks_a_practitioner_to_themselves_is_notified(self):
 		doc = frappe.get_doc("Healthcare Practitioner", self.a2)
 		doc.user_id = self.admin_a  # a normal save: leaves a Version
@@ -994,7 +1071,9 @@ class TestConsentNotice(DirectoryCase):
 		self.assertEqual((consent.user, consent.by_clinic_admin), (self.admin_a, 1))
 		self.assertTrue(consent.user_linked_on)
 		[mail] = self.sent
-		self.assertEqual(sorted(mail["recipients"]), sorted([self.OWN_EMAIL, self.other_admin_a]))
+		self.assertEqual(
+			sorted(mail["recipients"]), sorted([self.OWN_EMAIL, *self.admins_of_a(self.admin_a)])
+		)
 		self.assertNotIn(self.admin_b, mail["recipients"])  # another clinic's admin is never told
 		self.assertIn(self.admin_a, mail["message"])
 		self.assertEqual(consent.notified.splitlines(), mail["recipients"])
@@ -1032,9 +1111,8 @@ class TestConsentNotice(DirectoryCase):
 		self.assertEqual(consent.by_clinic_admin, 0)
 		self.assertGreater(consent.user_linked_on, frappe.utils.add_days(frappe.utils.now_datetime(), -1))
 		[mail] = self.sent
-		self.assertEqual(
-			sorted(mail["recipients"]), sorted([self.OWN_EMAIL, self.other_admin_a, self.admin_a])
-		)
+		self.assertEqual(sorted(mail["recipients"]), sorted([self.OWN_EMAIL, *self.admins_of_a()]))
+		self.assertNotIn(self.admin_b, mail["recipients"])
 
 	def test_an_account_linked_long_ago_is_not_notified(self):
 		frappe.db.delete("Version", {"ref_doctype": "Healthcare Practitioner", "docname": self.a2})

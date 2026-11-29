@@ -57,3 +57,5 @@ lifecycle tests were written first and failed before `directory.py` existed.
   clinic's consents (test)
 - [X] T020 Re-check of #18: the notice also goes to the previously linked account's own address;
   no rollback while commit callbacks are queued (tests)
+- [X] T021 Merge of main with support access (#13): a support account under a grant can't give or
+  withdraw a consent, even when a practitioner record is linked to it (real requests; tests)

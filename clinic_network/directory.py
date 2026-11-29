@@ -18,7 +18,7 @@ import redis
 from frappe import _
 from frappe.utils import add_days, escape_html, format_datetime, get_datetime, now_datetime
 
-from clinic_network import api, domains, lifecycle, tenancy
+from clinic_network import api, domains, lifecycle, support_access, tenancy
 
 LISTING = "Clinic Directory Listing"
 PROVIDER = "Clinic Directory Provider"
@@ -381,10 +381,11 @@ def _refuse():
 def proposal_for(user: str | None = None) -> frappe._dict | None:
 	"""What the clinic proposes to publish about `user` (default: the session user), or None.
 	Only for the practitioner's own linked user, staff of that one clinic, on that clinic's address;
-	never for a platform user, System Manager or Administrator (their access class isn't `clinic`)."""
+	never for a platform user, System Manager or Administrator (their access class isn't `clinic`), nor
+	for a support account under a grant (its access class is `clinic`, but it is no member)."""
 	user = user or frappe.session.user
 	kind, clinic = tenancy.access(user)
-	if kind != tenancy.CLINIC:
+	if kind != tenancy.CLINIC or tenancy.user_clinics(user) != {clinic}:
 		return None
 	if tenancy.in_request() and tenancy.request_clinic() != clinic:
 		return None
@@ -655,9 +656,10 @@ def _send_notice(doc, recipients: list[str], reason: str) -> bool:
 def withdraw_consent() -> dict:
 	"""The session user withdraws every consent they gave. Works whatever the clinic's status (a
 	Suspended clinic can't write, but a withdrawal must always be possible), so the write runs in a
-	logged cross_clinic block; it only ever ends the caller's own consents."""
+	logged cross_clinic block; it only ever ends the caller's own consents. Refused under a support
+	grant: support access only reads, and a consent is the practitioner's own to end."""
 	user = frappe.session.user
-	if user in (None, "", "Guest"):
+	if user in (None, "", "Guest") or support_access.active_grant(user, tenancy.request_clinic()):
 		_refuse()
 	with api.cross_clinic("Directory: a practitioner withdraws their own consent"):
 		names = frappe.get_all(CONSENT, filters={"user": user, "status": GIVEN}, pluck="name")

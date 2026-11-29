@@ -226,7 +226,8 @@ on the next view.
   practitioner, enabled, staff (a Company User Permission) of that clinic and of no other, acting on
   that clinic's address. It records the user, the time, the consent text shown, and the public name
   and specialty consented to. No role may create or change a consent record any other way
-  (Administrator included); the clinic's admin, platform users and System Manager can't consent.
+  (Administrator included); the clinic's admin, platform users and System Manager can't consent, nor
+  can a support account under a grant (specs/008-support-access), which can't withdraw one either.
 - **FR-009**: The practitioner can withdraw at any time, in any clinic status, with
   `directory.withdraw_consent()`; the consent is marked Withdrawn with who and when, and the
   provider leaves the public view on the next page view (FR-007).
@@ -260,7 +261,8 @@ on the next view.
   harness; Guests are refused every directory and clinic DocType through REST.
 - **SC-004**: No consent, not listed; consent, listed; withdrawal with a warm cache, gone on the
   next view; the clinic admin, a platform System Manager and Administrator can't consent, and the
-  latter two can't turn `listed` on.
+  latter two can't turn `listed` on; a support account under a grant can neither give nor withdraw
+  a consent, even when a practitioner record is linked to it.
 
 ## Assumptions (gaps in the spec filled here; listed under "Decisions for you" in the PR)
 
