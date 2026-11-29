@@ -80,9 +80,9 @@ clinic_staff_roles = ["Some Clinical Role"]
 The check runs at every invite, role change and acceptance, so a permission added to a role later
 (a Custom DocPerm) stops it being assignable from then on.
 
-## Accepting (guest, the clinic's own host): provisioning's activation link
+## Accepting (guest, the clinic's platform subdomain): provisioning's activation link
 
-The emailed link is `<scheme>://<clinic's platform subdomain>/clinic-activate?token=<token>`, the
+The emailed link is `<scheme>://<clinic's platform subdomain>/clinic-activate?token=<token>` (host from `provisioning._activation_host`), the
 page provisioning serves. Its button posts to `clinic_network.provisioning.activate` (rate limit
 10 per hour per IP or IPv6 /64, shared with clinic activations). A token that matches no signup is
 handed to `staff.accept(token)`:
@@ -90,7 +90,7 @@ handed to `staff.accept(token)`:
 - Token: `secrets.token_urlsafe(32)`, only its SHA-256 stored (`Clinic Staff Invite.token_hash`),
   valid `activation_days` (Clinic Provisioning Settings, default 7), single use.
 - Refused, with "This link is invalid or has expired." and without burning the token: unknown,
-  used, revoked, superseded or expired token; a request host that isn't the invite's clinic; a
+  used, revoked, superseded or expired token; a request host that isn't the clinic's verified platform subdomain (`provisioning._on_platform_subdomain`: not another clinic's, the platform's, or the clinic's own domain); a
   clinic that can't `write`; an email that has an account by now; a role no longer assignable.
 - On success, in one transaction: the User (System User, the invited roles, no welcome email), its
   Company User Permission (`apply_to_all_doctypes`, `is_default`) and default Company; the invite

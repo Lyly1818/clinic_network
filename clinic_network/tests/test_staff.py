@@ -8,6 +8,7 @@ this module that have platform subdomains (as provisioned clinics do).
 
 import re
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
@@ -106,16 +107,22 @@ class Mailbox:
 		return self.links_to(recipient)[-1][1]
 
 
+SUBDOMAINS = {spec["company"]: spec["domain"] for spec in CLINICS.values()}
+
+
 @contextmanager
-def on_host(company: str | None):
-	"""A request on `company`'s address (None: the platform host)."""
-	previous = getattr(frappe.local, "clinic_company", None)
+def on_host(company: str | None, host: str | None = None):
+	"""A request on `host`, which belongs to `company` (None: the platform host); by default the
+	clinic's platform subdomain."""
+	host = host or SUBDOMAINS.get(company) or PLATFORM_DOMAIN
+	previous = getattr(frappe.local, "clinic_company", None), getattr(frappe.local, "request", None)
 	frappe.local.clinic_company = company
+	frappe.local.request = SimpleNamespace(host=host, path="/api/method/test", headers={}, method="POST")
 	try:
 		with patch.object(tenancy, "in_request", return_value=True):
 			yield
 	finally:
-		frappe.local.clinic_company = previous
+		frappe.local.clinic_company, frappe.local.request = previous
 
 
 def clear_limits():
@@ -149,13 +156,13 @@ class StaffCase(IntegrationTestCase):
 		with set_user(admin or self.S.admin):
 			return staff.invite(email, kwargs.pop("first_name", "Ina"), list(roles), **kwargs)
 
-	def accept(self, token, company=None):
-		with on_host(company or self.S.company), set_user("Guest"):
+	def accept(self, token, company=None, host=None):
+		with on_host(company or self.S.company, host), set_user("Guest"):
 			return provisioning.activate(token)
 
-	def assert_refused_link(self, token, company=None):
+	def assert_refused_link(self, token, company=None, host=None):
 		with self.assertRaises(frappe.ValidationError) as caught:
-			self.accept(token, company)
+			self.accept(token, company, host)
 		self.assertEqual(str(caught.exception), INVALID)
 		frappe.clear_messages()
 
@@ -449,6 +456,11 @@ class TestAccept(StaffCase):
 		stored = frappe.db.get_value(INVITE, {"email": email}, "token_hash")
 		self.assert_refused_link("x" * 43)  # unknown
 		self.assert_refused_link(token, company=self.T.company)  # another clinic's address
+		own = f"own-{frappe.generate_hash(length=6).lower()}.example"
+		frappe.get_doc(
+			{"doctype": "Clinic Domain", "domain": own, "company": self.S.company, "dns_verified": 1}
+		).insert()
+		self.assert_refused_link(token, host=own)  # the clinic's own domain: its DNS is in other hands
 		with on_host(None), set_user("Guest"), self.assertRaises(frappe.ValidationError):
 			provisioning.activate(token)  # the platform host
 		frappe.clear_messages()

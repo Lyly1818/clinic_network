@@ -42,13 +42,13 @@ and is refused on another clinic's host and on the platform host.
 1. **Given** a clinic admin on their clinic's host, **When** they invite a new email with roles
    from the allowlist, **Then** a pending invite of their clinic is recorded, an activation link on
    the clinic's platform subdomain is emailed, and no user exists yet.
-2. **Given** the link, **When** the invitee uses it on the clinic's address, **Then** the token is
+2. **Given** the link, **When** the invitee uses it on the clinic's platform subdomain, **Then** the token is
    burned, a user is created with exactly the invited roles and exactly one Company User
    Permission (the clinic), and the invitee lands on Frappe's set-password page; setting the
    password signs them in on that clinic.
 3. **Given** the new member, **When** they sign in on another clinic's host or the platform host,
    **Then** they are refused (Wave 1 rule, unchanged).
-4. **Given** a used, expired, revoked or superseded link, one used on another host, one whose
+4. **Given** a used, expired, revoked or superseded link, one used on any other host (another clinic's, the platform's, or the clinic's own domain), one whose
    email got an account meanwhile, or one of a clinic that can't `write` any more, **When** it is
    used, **Then** it is refused with provisioning's one answer ("This link is invalid or has
    expired.") and nothing changes.

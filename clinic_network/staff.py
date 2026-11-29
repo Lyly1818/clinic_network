@@ -9,6 +9,7 @@ admin whether an address has an account somewhere on the platform. Every change 
 Audit Log row in the change's own transaction.
 """
 
+import hmac
 import json
 import secrets
 
@@ -26,7 +27,7 @@ from frappe.utils import (
 	validate_email_address,
 )
 
-from clinic_network import api, audit, domains, lifecycle, passwords, provisioning, tenancy
+from clinic_network import api, audit, domains, lifecycle, provisioning, tenancy
 
 INVITE = "Clinic Staff Invite"
 PENDING, ACCEPTED, REVOKED, EXPIRED = "Pending", "Accepted", "Revoked", "Expired"
@@ -207,12 +208,9 @@ def _has_account(email: str) -> bool:
 
 
 def _invite_host(company: str) -> str:
-	"""The clinic's platform subdomain. Never its own domain: whoever controls that domain's DNS
-	would receive the token (as provisioning's activation link)."""
-	host = passwords.platform_subdomain(company)
-	if not host:
-		frappe.throw(_("This clinic can't send invitations yet: it has no platform address."))
-	return host
+	"""Provisioning's activation host: the clinic's verified platform subdomain, never its own
+	domain (whoever controls that domain's DNS would receive the token). None: nothing is sent."""
+	return provisioning._activation_host(company)
 
 
 def _roles_of(doc) -> list[str]:
@@ -400,13 +398,13 @@ def accept(token: str) -> str:
 		provisioning._invalid_link()
 	doc = frappe.get_doc(INVITE, name, for_update=True)
 	roles = _roles_of(doc)
-	clinic = tenancy.request_clinic() if tenancy.in_request() else None
 	if (
 		doc.status != PENDING
-		or not doc.token_hash
+		# compared again under the row lock: a resend may have replaced the token since the lookup
+		or not hmac.compare_digest(doc.token_hash or "", provisioning._hash(token))
 		or not doc.expires_on
 		or get_datetime(doc.expires_on) < now_datetime()
-		or clinic != doc.company  # only on that clinic's address
+		or not provisioning._on_platform_subdomain(doc)  # the only address the link is sent to
 		or not lifecycle.can(doc.company, "write")
 		or _has_account(doc.email)  # one account per clinic: never adopt an existing user
 		or not roles
