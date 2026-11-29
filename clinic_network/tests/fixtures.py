@@ -7,8 +7,22 @@ platform operator. Records are returned by clinic so isolation tests can try eve
 
 import base64
 import os
+from contextlib import contextmanager
+from unittest.mock import patch
 
 import frappe
+
+
+@contextmanager
+def whitelisted_for_test(fn, methods=("GET", "POST")):
+	"""Whitelist `fn` only while a test runs: a test module is importable in production, so a
+	`@frappe.whitelist()` there would be a live endpoint (Semgrep: clinic-whitelist-in-tests)."""
+	with (
+		patch.object(frappe, "whitelisted", frappe.whitelisted | {fn}),
+		patch.dict(frappe.allowed_http_methods_for_whitelisted_func, {fn: list(methods)}),
+	):
+		yield
+
 
 CLINICS = {
 	"A": {"company": "Clinic A (Test)", "abbr": "CAT", "domain": "clinic-a.test"},

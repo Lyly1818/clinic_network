@@ -20,7 +20,7 @@ from frappe.utils import add_to_date, get_test_client, now_datetime
 from frappe.utils.password import check_password, update_password
 
 from clinic_network import audit, support_access, tenancy
-from clinic_network.tests.fixtures import grant_clinic, make_two_clinics, make_user
+from clinic_network.tests.fixtures import grant_clinic, make_two_clinics, make_user, whitelisted_for_test
 from clinic_network.tests.suspension_harness import make_clinic_s, put_in
 
 PASSWORD = "Synthetic-Pass-4-Tests!"
@@ -223,7 +223,7 @@ class TestApprovedGrant(SupportAccessCase):
 	def test_the_test_write_route_is_no_endpoint(self):
 		"""The read-only tests' write route is whitelisted only while they run."""
 		path = "/api/method/clinic_network.tests.test_support_access.write_without_checks"
-		body = {"patient": self.f.A.patient}
+		body = {"patient": "Synthetic Missing Patient"}  # nothing to change, even if it ran
 		response = self.as_(self.f.platform, "post", path, PLATFORM_HOST, json=body)
 		self.assertEqual(response.status_code, 403, response.data)
 		self.assertNotIn(write_without_checks, frappe.whitelisted)
@@ -694,17 +694,6 @@ class TestWhatAGrantNeverGives(SupportAccessCase):
 		finally:
 			put_in(self.s.company, "Active")
 			frappe.db.commit()
-
-
-@contextmanager
-def whitelisted_for_test(fn, methods=("GET", "POST")):
-	"""Whitelist `fn` only while a test runs: a test module is importable in production, so a
-	`@frappe.whitelist()` here would be a live endpoint."""
-	with (
-		patch.object(frappe, "whitelisted", frappe.whitelisted | {fn}),
-		patch.dict(frappe.allowed_http_methods_for_whitelisted_func, {fn: list(methods)}),
-	):
-		yield
 
 
 def write_without_checks(patient: str):
