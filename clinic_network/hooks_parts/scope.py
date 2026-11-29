@@ -24,4 +24,7 @@ override_whitelisted_methods = {
 	"healthcare.healthcare.doctype.inpatient_record.inpatient_record.get_leave_from": (
 		"clinic_network.search.get_leave_from"
 	),
+	# the same replacement for a search request that reaches them after the auth hook (MCP)
+	"frappe.desk.search.search_link": "clinic_network.search.search_link",
+	"frappe.desk.search.search_widget": "clinic_network.search.search_widget",
 }

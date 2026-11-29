@@ -23,7 +23,6 @@ doc_events = {
 	}
 }
 
-boot_session = ["clinic_network.suspension.boot_session"]
 app_include_js = ["/assets/clinic_network/js/clinic_banner.js"]
 app_include_css = ["/assets/clinic_network/css/clinic_banner.css"]
 web_include_js = ["/assets/clinic_network/js/clinic_notice.js"]
