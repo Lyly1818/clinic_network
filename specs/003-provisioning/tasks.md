@@ -46,3 +46,4 @@ Companies and domains. Tests first, failing before the implementation.
 - [X] T022 Review of the follow-up: control lookup before counting a domain unreachable; a clinic's only domain is kept and reported; the notice says the DNS no longer answers; `release_held` needs a filter or `all=1`
 - [X] T023 Token pages: `Referrer-Policy: no-referrer` and the token removed from the address bar (activation and confirmation pages)
 - [X] T024 Review of #16: a clinic's only domain is withdrawn after 7 more days (with a platform subdomain in its place); bulk release as a background job in chunks; `ip` filter validated; control lookup also asks a name outside the platform
+- [X] T025 Bulk release and the domain jobs use `transaction.atomic()` (D12) instead of bare savepoints; a lost transaction costs one chunk or one domain

@@ -18,7 +18,10 @@ Internal to `clinic_network` (not part of `clinic_network.api`). Source spec: 3.
   only with an explicit `all=1` (no filter and no `all` is refused). It only queues
   `provisioning.release_held_job` (queue `long`), which releases them 50 per transaction. A signup
   that is no longer Held by then (retried, released, deleted), or whose release fails, is left alone
-  and counted; it never undoes the others. The caller gets a notification with both counts.
+  and counted; it never undoes the others. The caller gets a notification with both counts. Each
+  signup runs in `transaction.atomic()` (specs/002, D12), so a failed one also loses what it queued
+  for the commit. A deadlock costs the chunk it happened in (logged; those signups stay Held) and
+  the job goes on; if the transaction can't even be rolled back, the job ends.
 - A released signer is emailed that the sign-up wasn't completed and to sign up again (best effort:
   the release doesn't depend on outgoing mail).
 - **Off by default**: `signup_enabled` is 0 until a person switches it on.
@@ -157,6 +160,8 @@ clinic; pending claims expire after `domain_claim_days` (7).
   HMAC-SHA256(`crypto.derived_key("clinic-domain-verification")`, company + "\n" + domain).
 - Hourly job `domains.verify_pending`: checks pending claims, least recently checked first, within
   a 240-second budget; removes claims older than `domain_claim_days`.
+  Both jobs run each domain in `transaction.atomic()` and commit it on its own: a check that fails
+  is logged and undone together with what it queued for the commit (a certificate request).
 - Daily job `domains.recheck_verified`: a verified custom domain whose record is missing on 3
   re-checks spanning at least 72 hours is withdrawn: its Clinic Domain is deleted, the platform
   subdomain becomes primary again, and the clinic's admins and the Platform Admins (nginx entry,

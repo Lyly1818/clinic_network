@@ -19,7 +19,7 @@ from frappe import _
 from frappe.rate_limiter import rate_limit
 from frappe.utils import add_days, add_to_date, cint, get_datetime, now_datetime
 
-from clinic_network import api, crypto, lifecycle, tenancy
+from clinic_network import api, crypto, lifecycle, tenancy, transaction
 
 SETTINGS = "Clinic Provisioning Settings"
 CLAIM = "Clinic Domain Claim"
@@ -657,16 +657,27 @@ def _primary_after_withdrawal(company: str) -> str | None:
 
 
 def _isolated(name: str, fn, *args) -> None:
-	savepoint = f"clinic_domain_{frappe.generate_hash(length=10)}"
-	frappe.db.savepoint(savepoint)
+	"""Run one domain's check: a failure is logged and undone, with what it queued for the commit
+	(a certificate request, say), without touching the other domains; each is committed on its own."""
 	try:
-		fn(*args)
+		with transaction.atomic("clinic_domain"):
+			fn(*args)
+	except transaction.TransactionLost as lost:
+		# Rolled back in full, the transaction held only this domain's check (the previous one was
+		# committed), so the job may go on; otherwise nothing more can be committed on it.
+		if not lost.rolled_back:
+			raise
+		_log_failure(name)
 	except Exception:
-		frappe.db.rollback(save_point=savepoint)
-		frappe.log_error(
-			title=f"Clinic domain: check failed for {name}", reference_doctype=CLAIM, reference_name=name
-		)
+		_log_failure(name)
 	_commit()
+
+
+def _log_failure(name: str) -> None:
+	frappe.clear_messages()
+	frappe.log_error(
+		title=f"Clinic domain: check failed for {name}", reference_doctype=CLAIM, reference_name=name
+	)
 
 
 # --- internals -------------------------------------------------------------------------------------

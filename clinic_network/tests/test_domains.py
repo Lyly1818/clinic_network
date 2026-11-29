@@ -227,6 +227,19 @@ class TestVerification(DomainCase):
 			domains.verify_pending()
 		verify.assert_not_called()
 
+	def test_a_check_that_fails_queues_nothing_for_the_commit(self):
+		# e.g. the certificate request that a verification queues for after the commit
+		def after_commit():
+			raise AssertionError("ran for a check that was undone")
+
+		def queue_then_fail():
+			frappe.db.after_commit.add(after_commit)
+			raise RuntimeError("synthetic failure")
+
+		domains._isolated("synthetic", queue_then_fail)
+		self.assertNotIn(after_commit, frappe.db.after_commit._functions)
+		self.assertTrue(frappe.db.exists("Error Log", {"reference_name": "synthetic"}))
+
 	def test_unverified_claims_expire(self):
 		old, recent = own_domain("old"), own_domain("recent")
 		self.add(self.admin_b, old)

@@ -15,7 +15,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
 from frappe.utils import add_to_date, now_datetime
 
-from clinic_network import api, crypto, lifecycle, provisioning, tenancy
+from clinic_network import api, crypto, lifecycle, provisioning, tenancy, transaction
 from clinic_network.tests.fixtures import make_two_clinics
 from clinic_network.tests.provisioning_helpers import (
 	PLATFORM_DOMAIN,
@@ -762,6 +762,68 @@ class TestProvisioning(ProvisioningCase):
 			frappe.db.exists("Error Log", {"reference_doctype": "Clinic Signup", "reference_name": bad})
 		)
 		self.assertIn("2 released", self.bulk_notices()[0])
+
+	def test_a_row_that_fails_queues_nothing_for_the_commit(self):
+		# Frappe's own rollback to a savepoint keeps what the row queued (an after-commit job, say):
+		# it would run at the chunk's commit for a release that was undone.
+		with mailbox() as box:
+			bad = self.held(box, email=f"x-{unique_slug()}@queued.example")
+
+		def after_commit():
+			raise AssertionError("ran for a release that was undone")
+
+		def queue_then_fail(doc):
+			frappe.db.after_commit.add(after_commit)
+			raise RuntimeError("synthetic failure")
+
+		failing = patch.object(provisioning, "_release", side_effect=queue_then_fail)
+		with mailbox(), set_user(self.f.platform), failing:
+			bulk_release(email_domain="queued.example")
+		self.assertEqual(self.status(bad), "Held")
+		self.assertNotIn(after_commit, frappe.db.after_commit._functions)
+
+	def test_a_lost_transaction_costs_one_chunk_and_the_job_goes_on(self):
+		# A deadlock undoes the whole transaction: the chunk so far. The earlier chunks are
+		# committed and the later ones still run. (The loss is simulated: a real one would end the
+		# test's own transaction.)
+		with mailbox() as box:
+			_first, lost, third, fourth = (
+				self.held(box, email=f"{i}-{unique_slug()}@lost.example") for i in range(4)
+			)
+		release = provisioning._release
+
+		def deadlock_on_one(doc):
+			if doc.name == lost:
+				raise transaction.TransactionLost(rolled_back=True)
+			return release(doc)
+
+		before = len(self.bulk_notices())
+		with mailbox(), set_user(self.f.platform), patch.object(provisioning, "RELEASE_CHUNK", 2):
+			with patch.object(provisioning, "_release", side_effect=deadlock_on_one):
+				bulk_release(email_domain="lost.example")
+		self.assertEqual((self.status(third), self.status(fourth)), ("Released", "Released"))
+		self.assertEqual(self.status(lost), "Held")
+		notices = self.bulk_notices()
+		self.assertEqual(len(notices), before + 1)
+		self.assertIn("2 released, 2 left alone", notices[0])  # the lost chunk's first row isn't counted
+
+	def test_a_transaction_that_cannot_be_rolled_back_ends_the_job(self):
+		# The connection is gone: the transaction is lost and even the rollback fails. Nothing more
+		# can be committed on it, so the job must end rather than go on to the next chunk.
+		with mailbox() as box:
+			lost, later = (self.held(box, email=f"{i}-{unique_slug()}@gone.example") for i in range(2))
+
+		def lose_the_transaction(doc):
+			raise transaction.TransactionLost(rolled_back=False)
+
+		with mailbox(), set_user(self.f.platform), patch.object(provisioning, "RELEASE_CHUNK", 1):
+			with (
+				patch.object(provisioning, "_release", side_effect=lose_the_transaction),
+				patch.object(frappe.db, "rollback", side_effect=RuntimeError("connection gone")),
+				self.assertRaises(transaction.TransactionLost),
+			):
+				bulk_release(email_domain="gone.example")
+		self.assertEqual((self.status(lost), self.status(later)), ("Held", "Held"))
 
 	def test_bulk_release_refuses_an_invalid_ip(self):
 		# "unknown" is what a signup without an address is counted under: as a filter it would match

@@ -21,7 +21,7 @@ from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.utils import add_to_date, cint, escape_html, get_datetime, now_datetime, validate_email_address
 
-from clinic_network import domains, passwords, tenancy, user_links
+from clinic_network import domains, passwords, tenancy, transaction, user_links
 
 SIGNUP = "Clinic Signup"
 PENDING, VERIFIED, PROVISIONED, FAILED, EXPIRED = "Pending", "Verified", "Provisioned", "Failed", "Expired"
@@ -396,9 +396,7 @@ def release_held_job(names: list[str], requested_by: str) -> None:
 	never undoes the others."""
 	released = 0
 	for start in range(0, len(names), RELEASE_CHUNK):
-		for name in names[start : start + RELEASE_CHUNK]:
-			released += _release_if_held(name)
-		_commit()
+		released += _release_chunk(names[start : start + RELEASE_CHUNK])
 	domains.notify_users(
 		[requested_by],
 		_(
@@ -411,18 +409,39 @@ def release_held_job(names: list[str], requested_by: str) -> None:
 	_commit()
 
 
-def _release_if_held(name: str) -> int:
-	savepoint = f"clinic_release_{frappe.generate_hash(length=10)}"
-	frappe.db.savepoint(savepoint)
+def _release_chunk(names: list[str]) -> int:
+	"""Release these signups in one transaction and commit it. Returns how many were released."""
+	released = 0
 	try:
-		if not frappe.db.exists(SIGNUP, name):
-			return 0
-		doc = frappe.get_doc(SIGNUP, name, for_update=True)
-		if doc.status != HELD:
-			return 0
-		_release(doc)
+		for name in names:
+			released += _release_if_held(name)
+	except transaction.TransactionLost as lost:
+		# A deadlock or a lost connection undid the whole transaction: this chunk so far (the
+		# earlier chunks are committed). Rolled back in full, the job may go on with the next chunk;
+		# otherwise nothing more can be committed on this connection.
+		if not lost.rolled_back:
+			raise
+		released = 0
+		frappe.clear_messages()
+		frappe.log_error(title=f"Clinic signups: bulk release lost a chunk ({names[0]} to {names[-1]})")
+	_commit()
+	return released
+
+
+def _release_if_held(name: str) -> int:
+	try:
+		# atomic(), not a bare savepoint: a row that fails also loses what it queued for the commit
+		with transaction.atomic("clinic_release"):
+			if not frappe.db.exists(SIGNUP, name):
+				return 0
+			doc = frappe.get_doc(SIGNUP, name, for_update=True)
+			if doc.status != HELD:
+				return 0
+			_release(doc)
+	except transaction.TransactionLost:
+		raise
 	except Exception:
-		frappe.db.rollback(save_point=savepoint)
+		frappe.clear_messages()
 		frappe.log_error(
 			title=f"Clinic signup {name}: bulk release failed", reference_doctype=SIGNUP, reference_name=name
 		)
