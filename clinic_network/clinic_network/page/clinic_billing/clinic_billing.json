@@ -1,0 +1,19 @@
+{
+ "content": null,
+ "creation": "2026-11-28 20:00:00.000000",
+ "docstatus": 0,
+ "doctype": "Page",
+ "idx": 0,
+ "modified": "2026-11-28 20:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "clinic-billing",
+ "owner": "Administrator",
+ "page_name": "clinic-billing",
+ "roles": [],
+ "script": null,
+ "standard": "Yes",
+ "style": null,
+ "system_page": 0,
+ "title": "Clinic Billing"
+}
