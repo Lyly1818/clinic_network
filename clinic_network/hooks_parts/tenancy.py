@@ -11,6 +11,11 @@ _MEMBERSHIP_CHANGED = {
 }
 
 doc_events = {
+	# Frappe Flow's records: only unrestricted users, on every route (tenancy.refuse_agent_records)
+	"*": {
+		"before_insert": "clinic_network.tenancy.refuse_agent_records",
+		"validate": "clinic_network.tenancy.refuse_agent_records",
+	},
 	"Clinic Domain": {
 		"on_update": "clinic_network.tenancy.clear_domain_cache",
 		"on_trash": "clinic_network.tenancy.clear_domain_cache",
