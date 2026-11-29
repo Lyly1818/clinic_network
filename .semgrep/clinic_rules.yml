@@ -43,6 +43,27 @@ rules:
           with cross_clinic(...):
             ...
 
+  - id: clinic-whitelist-in-tests
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A test module is importable in production, so a whitelisted function here is a live endpoint
+      for any signed-in user. Whitelist a test stand-in only while its test runs (patch
+      frappe.whitelisted, as test_support_access.whitelisted_for_test does).
+    paths:
+      include: ["**/tests/**", "**/test_*.py", "**/clinic_rules.py"]
+    pattern-either:
+      - pattern: |
+          @frappe.whitelist(...)
+          def $F(...):
+            ...
+      - pattern: |
+          @whitelist(...)
+          def $F(...):
+            ...
+      - pattern: frappe.whitelist(...)($FN)
+      - pattern: whitelist(...)($FN)
+
   - id: clinic-network-names-mental-health
     languages: [generic]
     severity: ERROR
