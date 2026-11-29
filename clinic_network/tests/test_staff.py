@@ -858,6 +858,52 @@ class TestPlatformRolesAreNotStaff(StaffCase):
 				staff.set_roles(self.S.admin, ["Physician"])  # odd doesn't count as a remaining admin
 
 
+class TestPlatformSupportAccounts(StaffCase):
+	"""A Platform Support account (specs/008) is never staff, never an admin, never invitable, and
+	its role is never assignable; a live grant (simulated here at support_access.granted_clinic, the
+	one place tenancy asks) doesn't let it manage staff."""
+
+	def setUp(self):
+		super().setUp()
+		from clinic_network import support_access
+
+		support_access.ensure_role()
+		self.support = make_user(new_email("support"), [support_access.SUPPORT_ROLE])
+
+	def test_its_role_is_never_assignable(self):
+		with patch.object(staff, "_hooked_roles", return_value=["Platform Support"]), set_user(self.S.admin):
+			self.assertNotIn("Platform Support", staff.assignable_roles())
+			with self.assertRaises(frappe.ValidationError):
+				staff.invite(new_email(), "Ina", ["Platform Support"])
+
+	def test_it_isnt_invitable_or_staff(self):
+		result = self.invite(self.support)
+		self.assertFalse(frappe.db.get_value(INVITE, result["name"], "token_hash"))  # a notice, no link
+		self.assertEqual(self.box.links_to(self.support), [])
+		self.assertTrue(staff._platform_or_superuser(self.support))
+		with set_user(self.S.admin), self.assertRaises(frappe.DoesNotExistError):
+			staff.deactivate(self.support)
+
+	def test_a_live_grant_doesnt_let_it_manage_staff(self):
+		with (
+			patch("clinic_network.support_access.granted_clinic", return_value=self.S.company),
+			on_host(self.S.company),
+			set_user(self.support),
+		):
+			self.assertEqual(tenancy.access(self.support), (tenancy.CLINIC, self.S.company))  # the grant
+			for call in (
+				lambda: staff.list_staff(),
+				lambda: staff.invite(new_email(), "Ina", ["Physician"]),
+				lambda: staff.deactivate(self.S.member),
+			):
+				with self.assertRaises(frappe.PermissionError):
+					call()
+			member = self.S.member
+			with self.assertRaises(frappe.PermissionError):
+				frappe.share.add("User", member, self.support, write=1)
+		self.assertTrue(frappe.db.get_value("User", self.S.member, "enabled"))
+
+
 class TestInviteEmails(StaffCase):
 	def test_an_unusual_inviter_name_isnt_put_in_the_email(self):
 		frappe.db.set_value(
