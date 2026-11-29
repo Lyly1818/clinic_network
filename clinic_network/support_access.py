@@ -69,7 +69,9 @@ READ_RIGHTS = frozenset({"read", "select", "report"})
 # Frappe lets whoever may read a record print it, and exports check only the role table, so print
 # and export are refused by route: the print pages, and any method whose name says so.
 NO_FILE_PAGES = frozenset({"printview", "printpreview"})
-NO_FILE_METHODS = re.compile(r"print|pdf|export|download", re.IGNORECASE)
+NO_FILE_METHODS = re.compile(r"print|pdf|export|download|zip", re.IGNORECASE)
+# Dispatchers that run a document method named in the request: the method's name is checked too.
+DOC_METHOD_DISPATCHERS = frozenset({"run_doc_method", "frappe.handler.run_doc_method", "runserverobj"})
 # The only requests under a grant that write: signing in and out (the session) and the support
 # user ending their own grant. Every other request runs in a read-only database transaction.
 MAY_WRITE = frozenset(
@@ -288,9 +290,10 @@ def _other_live_grants(doc) -> list[str]:
 	return [row[0] for row in frappe.db.get_values(GRANT, filters, "name", for_update=True)]
 
 
-def _log_step(doc, reason: str) -> None:
-	"""A step of the grant (requested, approved, ended), in the clinic's audit log once it commits."""
-	_queue_audit(doc.name, doc.company, frappe.session.user, reason, after_commit=True)
+def _log_step(doc, reason: str, user: str | None = None) -> None:
+	"""A step of the grant (requested, approved, ended), in the clinic's audit log once it commits,
+	by the user who took it (an expiry is the system's)."""
+	_queue_audit(doc.name, doc.company, user or frappe.session.user, reason, after_commit=True)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -369,12 +372,19 @@ def approve(grant: str) -> str:
 		frappe.throw(_("This person's roles have changed since the request; ask for a new one."))
 	if not lifecycle.can(doc.company, "sign_in"):
 		frappe.throw(_("Nobody can sign in to this clinic in its current status."))
-	_expire_due(doc.platform_user)  # an earlier grant's sign-ins end before a new one begins
+	if _overdue_grants(doc.platform_user):
+		# an earlier grant ran out but the hourly job hasn't marked it yet: its sign-ins (sessions,
+		# API key) end before this one begins. The job marks it Expired, as the system, in its own
+		# clinic's log (this admin's clinic may be another).
+		_end_sign_ins(doc.platform_user)
 	if _other_live_grants(doc):
 		frappe.throw(_("This person already has support access to a clinic."))
 	doc.status, doc.approved_by, doc.approved_on = APPROVED, frappe.session.user, now
 	doc.signature = _sign(doc)
 	_write(doc)
+	# A sign-in that passed its grant check just before that grant ended survives the end's
+	# clear-out: no session from before this approval carries into it.
+	clear_sessions(doc.platform_user, force=True)
 	_log_step(doc, f"Support access approved: for {doc.platform_user} until {_ts(doc.expires_on)}")
 	return doc.status
 
@@ -416,9 +426,11 @@ def _end(doc, status: str, by: str | None = None) -> None:
 	doc.status, doc.ended_on = status, now_datetime().replace(microsecond=0)
 	doc.ended_by = frappe.session.user if by is None else by or None
 	_write(doc)
-	_log_step(doc, f"{ENDED_ROW}{status}")
-	if was_live:
-		_end_sign_ins(doc.platform_user)
+	# An expiry is the system's, whoever's request noticed it: approving at one clinic expires the
+	# account's overdue grants at others, and that clinic's admin must not appear in their logs.
+	_log_step(doc, f"{ENDED_ROW}{status}", user="Administrator" if status == EXPIRED else None)
+	if was_live and not _other_live_grants(doc):
+		_end_sign_ins(doc.platform_user)  # unless a later grant now uses them
 
 
 def _end_sign_ins(user: str) -> None:
@@ -467,11 +479,17 @@ def expire_grants() -> None:
 	_expire_due()
 
 
-def _expire_due(user: str | None = None) -> None:
-	filters = {"status": ["in", (PENDING, APPROVED)], "expires_on": ["<=", now_datetime()]}
-	if user:
-		filters["platform_user"] = user
-	due = frappe.get_all(GRANT, filters=filters, pluck="name")
+def _overdue_grants(user: str) -> list[str]:
+	filters = {"platform_user": user, "status": APPROVED, "expires_on": ["<=", now_datetime()]}
+	return frappe.get_all(GRANT, filters=filters, pluck="name")
+
+
+def _expire_due() -> None:
+	due = frappe.get_all(
+		GRANT,
+		filters={"status": ["in", (PENDING, APPROVED)], "expires_on": ["<=", now_datetime()]},
+		pluck="name",
+	)
 	for name in due:
 		doc = frappe.get_doc(GRANT, name)
 		_end(doc, EXPIRED, by="")
@@ -593,12 +611,28 @@ def log_request():
 	if function and function.startswith("frappe.realtime."):
 		frappe.throw(_("Realtime updates aren't available under support access."), frappe.PermissionError)
 	page = [p for p in request.path.split("/") if p][:1]
-	if (page and page[0] in NO_FILE_PAGES) or (function and NO_FILE_METHODS.search(function)):
+	if (page and page[0] in NO_FILE_PAGES) or any(
+		NO_FILE_METHODS.search(n) for n in _called(request.path, args)
+	):
 		frappe.throw(
 			_("Printing and exporting aren't available under support access."), frappe.PermissionError
 		)
 	if function not in MAY_WRITE:
 		_begin_read_only(user)
+
+
+def _called(path: str, form_dict) -> list[str]:
+	"""The names of what a request runs: the method, and a document method a dispatcher, a v2
+	`/document/<doctype>/<name>/method/<method>` route or a v1 `run_method` names."""
+	function = tenancy._requested_function(path, form_dict)
+	names = [function] if function else []
+	if function in DOC_METHOD_DISPATCHERS:
+		names.append(form_dict.get("method"))
+	names.append(form_dict.get("run_method"))
+	parts = [p for p in path.split("/") if p]
+	if parts[:3] == ["api", "v2", "document"] and len(parts) >= 6 and parts[5] == "method":
+		names.append("/".join(parts[6:]))
+	return [n for n in names if isinstance(n, str) and n]
 
 
 def _begin_read_only(user: str) -> None:
@@ -615,7 +649,10 @@ def _begin_read_only(user: str) -> None:
 
 
 def end_read_only(response=None, request=None):
-	"""after_request: the connection leaves the read-only state with the request."""
+	"""after_request: the connection leaves the read-only state with the request.
+	`frappe.flags.read_only` stays set on purpose: the session update Frappe runs after the response
+	checks it, and would otherwise write to the database after the read-only transaction ended. So a
+	support session isn't extended by activity; it ends a fixed time after sign-in."""
 	user_state = getattr(frappe.local, "support_access_read_only", None)
 	if user_state:
 		frappe.local.support_access_read_only = None

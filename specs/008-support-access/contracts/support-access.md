@@ -41,7 +41,8 @@ Errors are `frappe.PermissionError` (403) or `frappe.ValidationError` (417).
 
 - `request_grant` refuses a second pending request for the same clinic and person.
 - `approve` refuses a grant whose support account's roles differ from those recorded at the
-  request. It first expires the support account's past-due grants (ending their sign-ins, below).
+  request. It clears the account's sessions, and when the account holds a grant that ran out but
+  isn't marked yet, also its API key (below).
 - `approve` refuses a grant that isn't Pending, has expired, whose clinic can't sign in
   (`lifecycle.can(company, "sign_in")`), or whose platform user already holds a live grant
   (Approved, not expired) for any clinic. It re-checks the platform user's eligibility.
@@ -142,7 +143,9 @@ Under a grant the support user only reads. After the request's row is queued, `l
 - refuses **print and export** by route: the `/printview` and `/printpreview` pages, and any
   method whose name contains `print`, `pdf`, `export` or `download` (Frappe lets whoever may read
   a record print it, and exports check only the role table, so neither is a permission check a
-  hook can refuse). 403.
+  hook can refuse). The names checked are the method's, and a document method's that a dispatcher
+  (`run_doc_method`, `runserverobj`), a v2 `/document/<doctype>/<name>/method/<method>` route or
+  a v1 `run_method` names; `zip` (file archives) counts as export. 403.
 - runs the rest of the request in a **read-only transaction** (`frappe.db.read_only()`, with
   `frappe.flags.read_only`, as Frappe's maintenance mode does); `end_read_only` (`after_request`)
   ends it. The database refuses every write, including writes made with `ignore_permissions`,
@@ -159,15 +162,22 @@ checks). Either way nothing is written. Reads work, including the desk's POST re
 
 When an Approved grant ends (revoked, or expired by the hourly job), the support account's
 sessions are cleared (`frappe.sessions.clear_sessions(force=True)`) and its API key is removed, so
-neither is valid again under a later grant; the platform issues a new key for the next one.
-`approve` expires the account's past-due grants first, so a new approval never revives a sign-in
-from before the hourly job ran.
+neither is valid again under a later grant; the platform issues a new key for the next one. An
+ending grant leaves them alone when the account already holds a later live grant.
+
+`approve` clears the account's sessions (a sign-in that passed its check just before the last
+grant ended survives that clear-out), and, when the account holds a grant that ran out but isn't
+marked yet, also removes its API key. It doesn't mark that grant: the hourly job does, logged as
+the system (`Administrator`) in that grant's own clinic's log, so one clinic's admin never appears
+in another clinic's log.
 
 ## Known limits
 
 - **Background jobs** the support user queues (prepared reports, bulk actions) run outside a
   request, where no grant applies, so they fail closed.
 - **No realtime** under a grant: forms and lists don't refresh live; the support user reloads.
+- **Session length**: Frappe skips its session update under read-only, so a support session isn't
+  extended by activity; it ends a fixed time after sign-in (the site's session expiry).
 - **Read-only**: writes Frappe defers past the request (`deferred_insert`, such as error logs) still
   land; they are Frappe's own records, not the clinic's. Reading many records through the API is
   still reading: every request is logged. Attachments (`/private/files/`) can be opened, as a read.

@@ -12,6 +12,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import frappe
+from frappe import _
 from frappe.core.doctype.user.user import generate_keys
 from frappe.tests.classes.context_managers import freeze_time, set_user
 from frappe.tests.test_api import FrappeAPITestCase, make_request
@@ -219,6 +220,14 @@ class TestNoStandingAccess(SupportAccessCase):
 
 
 class TestApprovedGrant(SupportAccessCase):
+	def test_the_test_write_route_is_no_endpoint(self):
+		"""The read-only tests' write route is whitelisted only while they run."""
+		path = "/api/method/clinic_network.tests.test_support_access.write_without_checks"
+		body = {"patient": self.f.A.patient}
+		response = self.as_(self.f.platform, "post", path, PLATFORM_HOST, json=body)
+		self.assertEqual(response.status_code, 403, response.data)
+		self.assertNotIn(write_without_checks, frappe.whitelisted)
+
 	def test_approved_grant_opens_that_clinic_and_only_its_records(self):
 		grant = self.live_grant("A")
 		self.assertEqual(self.status_of(grant), "Approved")
@@ -393,6 +402,15 @@ class TestNoPlatformPowers(SupportAccessCase):
 
 
 class TestEndOfGrant(SupportAccessCase):
+	def test_a_sign_in_that_outlived_its_grant_ends_at_the_next_approval(self):
+		grant = self.live_grant("A")
+		cookie = self.session(self.support, SUBDOMAIN["A"])
+		# the race: a sign-in made just before the revocation survives its clear-out
+		with patch.object(support_access, "_end_sign_ins"):
+			self.as_(self.admin["A"], "post", M + "revoke", self.own["A"], json={"grant": grant})
+		self.live_grant("A")
+		self.assertFalse(self.is_support(self.whoami(SUBDOMAIN["A"], headers=cookie)))
+
 	def test_expired(self):
 		grant = self.live_grant("A", hours=1)
 		cookie = self.session(self.support, SUBDOMAIN["A"])
@@ -418,7 +436,7 @@ class TestEndOfGrant(SupportAccessCase):
 			self.approve(self.request_grant(self.f.A.company, hours=1))
 			self.assertFalse(self.is_support(self.whoami(SUBDOMAIN["A"], headers=cookie)))
 			self.assertIn(self.support_on(SUBDOMAIN["A"]), (401, 403))
-		self.assertEqual(self.status_of(grant), "Expired")
+		self.assertEqual(self.status_of(grant), "Approved")  # until the hourly job marks it
 
 	def test_approval_after_the_end_time_is_refused(self):
 		grant = self.request_grant(self.f.A.company, hours=1)
@@ -678,10 +696,23 @@ class TestWhatAGrantNeverGives(SupportAccessCase):
 			frappe.db.commit()
 
 
-@frappe.whitelist()
+@contextmanager
+def whitelisted_for_test(fn, methods=("GET", "POST")):
+	"""Whitelist `fn` only while a test runs: a test module is importable in production, so a
+	`@frappe.whitelist()` here would be a live endpoint."""
+	with (
+		patch.object(frappe, "whitelisted", frappe.whitelisted | {fn}),
+		patch.dict(frappe.allowed_http_methods_for_whitelisted_func, {fn: list(methods)}),
+	):
+		yield
+
+
 def write_without_checks(patient: str):
-	"""Test-only route (called by TestReadOnly as the support user): a write that skips every
-	permission check and commits, as some upstream methods do. Only the database can stop it."""
+	"""Test-only route (whitelisted by TestReadOnly while it runs, and refused outside tests): a write
+	that skips every permission check and commits, as some upstream methods do. Only the database can
+	stop it."""
+	if not frappe.flags.in_test:
+		frappe.throw(_("Not available."), frappe.PermissionError)
 	frappe.db.set_value("Patient", patient, "first_name", "Written without checks")
 	frappe.db.commit()
 
@@ -698,6 +729,7 @@ class TestReadOnly(SupportAccessCase):
 
 	def setUp(self):
 		super().setUp()
+		self.enterContext(whitelisted_for_test(write_without_checks))
 		self.grant = self.live_grant("A")
 		self.patient = self.f.A.patient
 		self.first_name = frappe.db.get_value("Patient", self.patient, "first_name")
@@ -754,6 +786,32 @@ class TestReadOnly(SupportAccessCase):
 		self.assertEqual(staff.status_code, 200, staff.data)
 		frappe.db.commit()
 		self.assertEqual(frappe.db.get_value("Patient", self.patient, "first_name"), "Written without checks")
+
+	def test_the_permission_check_alone_leaves_only_reading(self):
+		doc = frappe.get_doc("Patient", self.patient)
+		frappe.local.support_access_read_only = (self.support, None)
+		try:
+			for ptype in ("read", "select", "report", None):
+				self.assertTrue(support_access.has_permission(doc, ptype, self.support), ptype)
+			others = ("write", "create", "delete", "submit", "cancel", "amend", "share", "email", "print")
+			for ptype in (*others, "export", "import"):
+				self.assertFalse(support_access.has_permission(doc, ptype, self.support), ptype)
+			self.assertTrue(support_access.has_permission(doc, "write", self.f.A.staff))  # only them
+		finally:
+			frappe.local.support_access_read_only = None
+
+	def test_document_methods_and_zips_are_checked_too(self):
+		name = self.patient
+		for method, path, args in (
+			("get", "/api/method/run_doc_method", {"dt": "Patient", "dn": name, "method": "make_pdf"}),
+			("post", f"/api/v2/document/Patient/{name}/method/download_record", {}),
+			("post", f"/api/resource/Patient/{name}", {"run_method": "print_record"}),
+			("post", "/api/method/frappe.core.api.file.zip_files", {"files": "[]"}),
+		):
+			kwargs = {"query_string": args} if method == "get" else {"json": args}
+			response = self.as_(self.support, method, path, SUBDOMAIN["A"], **kwargs)
+			self.assertEqual(response.status_code, 403, (path, response.data))
+			self.assertIn(b"Printing and exporting", response.data, path)
 
 	def test_no_print_export_or_email(self):
 		host, name = SUBDOMAIN["A"], self.patient
@@ -896,6 +954,24 @@ class TestAudit(SupportAccessCase):
 		self.assertIn("Synthetic ticket", rows[0].reason)
 		self.assertIn("Revoked", rows[2].reason)
 		self.assertEqual({r.company for r in rows}, {self.f.A.company})
+
+	def test_an_overdue_grant_at_another_clinic_stays_out_of_this_approval(self):
+		"""Approving at A while a grant at B has run out (the hourly job not run yet): A's admin
+		writes nothing to B's log; the job expires B's grant as the system and leaves A's grant its
+		sign-ins."""
+		old = self.live_grant("B", hours=1)
+		with freeze_time(add_to_date(now_datetime(), hours=2)):
+			self.approve(self.request_grant(self.f.A.company, hours=1))
+			self.new_support_token()  # the approval ended the old grant's key
+			self.assertEqual(self.support_on(SUBDOMAIN["A"]), 200)
+			support_access.expire_grants()
+			frappe.db.commit()  # the job commits
+			self.assertEqual(self.support_on(SUBDOMAIN["A"]), 200)
+		self.assertEqual(self.status_of(old), "Expired")
+		ended = self.rows(old, prefix="Support access ended")
+		self.assertEqual([(r.company, r.user) for r in ended], [(self.f.B.company, "Administrator")])
+		logged = frappe.get_all("Clinic Audit Log", filters={"company": self.f.B.company}, pluck="user")
+		self.assertNotIn(self.admin["A"], logged)
 
 	def test_the_clinic_admin_reads_the_activity_of_its_grants(self):
 		grant = self.live_grant("A")

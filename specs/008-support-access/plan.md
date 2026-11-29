@@ -79,7 +79,13 @@ Frappe v16.61.0, ERPNext v16.61.0, Marley v16.9.0, Python 3.14, MariaDB 11.8 (pi
     a deny-list. The account's roles are recorded on the grant, listed in `clinic_grants()`,
     included in the signature, compared at approval and checked as a subset on every request.
 15. **Sign-ins end with the grant** (second review): ending an Approved grant clears the account's
-    sessions and removes its API key; `approve` expires past-due grants of the account first.
+    sessions and removes its API key, unless a later grant is live. `approve` clears the sessions,
+    and the API key too when a grant ran out unmarked; it never marks another clinic's grant (the
+    hourly job does, as the system), so no admin writes to another clinic's log (third review).
+17. **No test endpoints** (third review): a test module is importable in production, so test
+    stand-ins are whitelisted only while their test runs; Semgrep rule
+    `clinic-whitelist-in-tests`, run on the test files by name in CI (Semgrep skips `tests/` by
+    default).
 16. **List calls name what they read** (second review): the DocType and the argument names, not
     their values.
 

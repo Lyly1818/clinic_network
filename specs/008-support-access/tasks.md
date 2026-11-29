@@ -73,3 +73,14 @@ description: "Task list for Support Access Grants (Wave 2, batch B3)"
   list-call rows name the DocType and argument names only
 - [X] T022 Role allow-list, `roles` field (recorded, listed, signed, subset check); sign-ins ended
   in `_end`; `approve` expires past-due grants first; `_listing`; `_other_live_grants` locking read
+
+## Phase 8: Third independent review (head 9d2ab4f)
+
+- [X] T023 N1: the read-only tests' write route is whitelisted only while they run, and refuses
+  outside tests; `test_suspension`'s stand-in is no longer whitelisted; Semgrep rule
+  `clinic-whitelist-in-tests` (with its rule test) and a CI scan of the test files
+- [X] T024 N2: `approve` no longer expires other clinics' grants; it ends the sign-ins itself, and
+  the hourly job expires as the system; an ending grant leaves a later live grant's sign-ins
+- [X] T025 Suggested: approval clears sessions; dispatched document methods, v2 method routes,
+  `run_method` and `zip` checked against the print/export filter; the permission hook tested on
+  its own; `frappe.flags.read_only` kept to the end of the request (commented)

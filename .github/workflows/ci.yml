@@ -38,6 +38,8 @@ jobs:
         run: |
           semgrep --test --config .semgrep/clinic_rules.yml .semgrep/clinic_rules.py
           semgrep scan --metrics=off --error --config .semgrep/clinic_rules.yml clinic_network/
+          # Semgrep skips tests/ by default; named files are scanned (clinic-whitelist-in-tests).
+          semgrep scan --metrics=off --error --config .semgrep/clinic_rules.yml clinic_network/tests/*.py
 
       - name: Frappe Semgrep rules
         run: |

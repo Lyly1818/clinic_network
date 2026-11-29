@@ -44,9 +44,9 @@ def bad_capability(doc, ptype):
 	return "read"
 
 
-@frappe.whitelist(methods=["GET"])
 def synthetic_export_download():
-	"""Stands in for the export task's download (B1)."""
+	"""Stands in for the export task's download (B1). Not whitelisted: a test module is importable in
+	production, so a whitelisted function here would be a live endpoint (only its path is used)."""
 	return "synthetic export"
 
 

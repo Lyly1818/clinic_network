@@ -106,3 +106,14 @@ def lifecycle_fields(doc, account):
 	doc.db_set("status", "Closed")
 	# ok: clinic-lifecycle-fields-outside-lifecycle
 	frappe.db.set_value("Patient", "P-1", "status", "Active")
+
+
+# ruleid: clinic-whitelist-in-tests
+@frappe.whitelist()
+def test_stand_in(patient):
+	return patient
+
+
+# ok: clinic-whitelist-in-tests
+def test_stand_in_not_whitelisted(patient):
+	return patient
