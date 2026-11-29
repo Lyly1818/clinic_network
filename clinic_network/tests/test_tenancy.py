@@ -352,51 +352,158 @@ class TestDeskAndSignOutEndToEnd(EndToEndCase):
 		self.assertIn("Synthetic note for A", comments)
 		self.assertEqual(self.getdoc("Patient", self.f.B.patient, cookie).status_code, 403)
 
-	def test_a_shared_record_shows_each_clinic_only_its_own_rows(self):
-		"""A record every clinic reads (`global`): comments, files and assignments from both clinics
-		on it. Clinic A's staff see A's and none of B's, nor B's people."""
-		shared = self.SHARED
-		self.comment("A", "Synthetic shared note by A", shared)
-		self.comment("B", "Synthetic shared note by B", shared)
+	def rows_on(self, reference, key, values=None):
+		"""Carrier rows of clinic `key` (None: no company) on `reference`: a comment, a file, an
+		assignment and an email, each with a recognisable text."""
+		doctype, name = reference
+		company = getattr(self.f, key).company if key else None
+		tag = key or "none"
+		self.carrier(
+			{
+				"doctype": "Comment",
+				"comment_type": "Comment",
+				"content": f"Synthetic note by {tag}",
+				"reference_doctype": doctype,
+				"reference_name": name,
+				"company": company,
+			}
+		)
 		self.carrier(
 			{
 				"doctype": "File",
-				"file_name": "synthetic-claims-b.txt",
+				"file_name": f"synthetic-file-{tag}.txt",
 				"content": b"synthetic",
 				"is_private": 1,
-				"attached_to_doctype": shared[0],
-				"attached_to_name": shared[1],
-				"company": self.f.B.company,
+				"attached_to_doctype": doctype,
+				"attached_to_name": name,
+				"company": company,
 			}
 		)
 		self.carrier(
 			{
 				"doctype": "ToDo",
-				"allocated_to": self.f.B.staff,
-				"description": "Synthetic task for B",
-				"reference_type": shared[0],
-				"reference_name": shared[1],
-				"company": self.f.B.company,
+				"allocated_to": (getattr(self.f, key) if key else self.f.A).staff,
+				"description": f"Synthetic task by {tag}",
+				"reference_type": doctype,
+				"reference_name": name,
+				"company": company,
 			}
 		)
+		self.carrier(
+			{
+				"doctype": "Communication",
+				"communication_type": "Communication",
+				"communication_medium": "Email",
+				"sent_or_received": "Sent",
+				"subject": f"Synthetic email by {tag}",
+				"content": f"Synthetic email body by {tag}",
+				"sender": "synthetic-sender@clinic.test",
+				"recipients": "synthetic-payer@insurer.test",
+				"reference_doctype": doctype,
+				"reference_name": name,
+				"company": company,
+			}
+		)
+
+	def call(self, method, cookie, **args):
+		path = f"/api/method/{method}"
+		response = self.request("get", path, self.f.A.domain, headers=cookie, query_string=args)
+		self.assertEqual(response.status_code, 200, (method, response.data[:2000]))
+		return response
+
+	def test_a_shared_record_shows_each_clinic_only_its_own_rows(self):
+		"""A record every clinic reads (`global`): comments, files, assignments and emails from both
+		clinics and from none. Clinic A's staff see A's comment and none of B's rows or people, nor
+		rows with no company, on every route the desk uses."""
+		shared = self.SHARED
+		for key in ("A", "B", None):
+			self.rows_on(shared, key)
+		from frappe.desk.doctype.tag.tag import add_tag
+
+		add_tag("synthetic-tag-b", *shared)
+		frappe.db.commit()
 		cookie = self.session(self.f.A.staff, self.f.A.domain)
-		response = self.getdoc(*shared, cookie)
-		self.assertEqual(response.status_code, 200, response.data[:2000])
-		docinfo = response.json["docinfo"]
-		comments = " ".join(c["content"] for c in docinfo["comments"])
-		self.assertIn("Synthetic shared note by A", comments)
-		self.assertNotIn("Synthetic shared note by B", comments)
-		self.assertEqual([f["file_name"] for f in docinfo["attachments"]], [])
-		self.assertEqual(docinfo["assignments"], [])
+		docinfo = self.getdoc(*shared, cookie).json["docinfo"]
+		self.assertIn("Synthetic note by A", " ".join(c["content"] for c in docinfo["comments"]))
+		for key in ("attachments", "assignments", "communications", "versions", "views", "shared"):
+			self.assertEqual(
+				[r for r in docinfo[key] if "by A" not in str(r) and "-A." not in str(r)], [], key
+			)
+		self.assertEqual(docinfo["tags"], "")
 		self.assertNotIn(self.f.B.staff, docinfo["user_info"])
-		self.assertNotIn("synthetic-claims-b", response.data.decode())
-		# the same through the other desk routes
-		docinfo_path = "/api/method/frappe.desk.form.load.get_docinfo"
 		args = {"doctype": shared[0], "name": shared[1]}
-		again = self.request("get", docinfo_path, self.f.A.domain, headers=cookie, query_string=args)
-		self.assertEqual(again.status_code, 200, again.data[:2000])
-		self.assertNotIn("Synthetic shared note by B", again.data.decode())
-		self.assertNotIn("synthetic-claims-b", again.data.decode())
+		routes = {
+			"frappe.desk.form.load.getdoc": args,
+			"frappe.desk.form.load.get_docinfo": args,
+			"frappe.desk.form.load.get_communications": args,
+			"frappe.desk.form.load.get_filtered_attachments": {
+				"dt": shared[0],
+				"dn": shared[1],
+				"filters": '[["File", "is_private", "=", "1"]]',
+			},
+			"frappe.desk.form.activity.get_activity_timeline": args,
+			"frappe.desk.form.activity.get_more_email_activities": args | {"start": 0},
+		}
+		for method, method_args in routes.items():
+			with self.subTest(method=method):
+				body = self.call(method, cookie, **method_args).data.decode()
+				for text in ("by B", "by none", "file-B", "file-none", "synthetic-tag-b"):
+					self.assertNotIn(text, body)
+		# v2 dispatch takes the same override
+		path = "/api/v2/method/frappe.desk.form.load.get_docinfo"
+		v2 = self.request("get", path, self.f.A.domain, headers=cookie, query_string=args)
+		self.assertEqual(v2.status_code, 200, v2.data[:2000])
+		self.assertNotIn("by B", v2.data.decode())
+
+	def test_a_clinics_own_record_keeps_all_its_rows(self):
+		"""A guard: the overrides leave a clinic record's docinfo as upstream builds it."""
+		own = ("Patient", self.f.A.patient)
+		self.rows_on(own, "A")
+		cookie = self.session(self.f.A.staff, self.f.A.domain)
+		docinfo = self.getdoc(*own, cookie).json["docinfo"]
+		self.assertIn("synthetic-file-A.txt", [f["file_name"] for f in docinfo["attachments"]])
+		self.assertIn("Synthetic task by A", [t["description"] for t in docinfo["assignments"]])
+		self.assertIn("Synthetic email by A", [c["subject"] for c in docinfo["communications"]])
+
+	def test_a_save_sends_back_filtered_docinfo(self):
+		"""savedocs, cancel and discard send docinfo back through `send_updated_docs`, which calls
+		get_docinfo directly (no override applies there): the wrappers filter what they put in the
+		response."""
+		from unittest.mock import patch
+
+		from frappe.desk.form import load, save
+		from frappe.tests.classes.context_managers import set_user
+
+		from clinic_network import desk_load
+
+		self.rows_on(self.SHARED, "B")
+
+		def upstream_save(*args, **kwargs):  # what send_updated_docs leaves in the response
+			doc = frappe.get_doc(*self.SHARED)
+			load.get_docinfo(doc)
+			frappe.response.docs.append(doc.as_dict())
+
+		for method, args in (("savedocs", ("{}", "Save")), ("cancel", self.SHARED), ("discard", self.SHARED)):
+			with self.subTest(method=method), set_user(self.f.A.staff):
+				frappe.local.response = frappe._dict(docs=[])
+				with patch.object(save, method, side_effect=upstream_save):
+					getattr(desk_load, method)(*args)
+				body = frappe.as_json(frappe.response.docinfo)
+				for text in ("by B", "file-B"):
+					self.assertNotIn(text, body)
+				self.assertNotIn(self.f.B.staff, frappe.response.docinfo.user_info)
+		frappe.local.response = frappe._dict(docs=[])
+
+	def test_no_live_updates_from_a_shared_records_room(self):
+		"""Frappe publishes each new comment and email on a record to its room, whichever clinic wrote
+		it: a clinic user doesn't join a shared record's room, only their own clinic's records'."""
+		from frappe.tests.classes.context_managers import set_user
+
+		from clinic_network import list_updates
+
+		with set_user(self.f.A.staff):
+			self.assertFalse(list_updates.has_permission(*self.SHARED))
+			self.assertTrue(list_updates.has_permission("Patient", self.f.A.patient))
 
 	def test_comment_probe_follows_the_record_it_asks_about(self):
 		from clinic_network import scope

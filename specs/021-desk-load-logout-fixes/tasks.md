@@ -17,3 +17,13 @@
 - [X] T006 R1: the probe fails closed (only a Comment probe on this clinic's `direct` record)
 - [X] T007 R2: `desk_load` overrides for the form load on shared records
 - [X] T008 S1: `Document` from `frappe.model.document`
+
+## Second review of #21 (head 68513d7)
+
+- [X] T009 Tests: the shared record also carries an email and rows with no company, a tag from
+  another clinic, through every overridden route (getdoc, get_docinfo, get_communications,
+  get_filtered_attachments, the activity timeline and more emails, v2); the save wrappers filter
+  what `send_updated_docs` leaves; a clinic record keeps its rows; no shared record's room
+- [X] T010 R3: save and activity overrides; R4: versions, milestones, tags left out; F1: shared
+  records' realtime rooms refused to clinic users; S7: `_add_own_comments` notes it skips per-type
+  Comment hooks

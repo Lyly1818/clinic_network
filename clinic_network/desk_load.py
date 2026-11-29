@@ -1,17 +1,18 @@
 """The desk's form load on records shared between clinics (spec 3.4; specs/021).
 
-Frappe's `getdoc` and `get_docinfo` return, with a record, its comments, attachments, assignments,
-communications, shares and view logs, all read with `frappe.get_all` or raw SQL, which nothing
-filters by company. On a clinic's own record those rows are the clinic's (their reference is). On a
+Frappe's `getdoc` and `get_docinfo` (also sent back by `savedocs`, `cancel` and `discard`) and the
+activity timeline return, with a record, its comments, attachments, assignments, communications,
+shares, view logs, versions, milestones and tags, all read with `frappe.get_all` or raw SQL, which
+nothing filters by company. On a clinic's own record those rows are the clinic's (their reference is). On a
 record shared between clinics (`global` reference data, framework records) they can be any
 clinic's. For a clinic user on such a record each list keeps only rows stamped with the user's
-clinic; shares, view logs and hook-supplied timeline content are left out; the users shown are
-rebuilt from what is left. Comments come from the clinic's own rows: Frappe's comment probe
+clinic; anything with no company to check (shares, view logs, versions, milestones, tags,
+hook-supplied timeline content) is left out; the users shown are rebuilt from what is left. Comments come from the clinic's own rows: Frappe's comment probe
 refuses shared records (`scope._probe_allowed`), since its rows aren't filtered by company.
 """
 
 import frappe
-from frappe.desk.form import load
+from frappe.desk.form import activity, load, save
 from frappe.model.document import Document
 
 from clinic_network import scope, tenancy
@@ -29,8 +30,23 @@ CARRIER_LISTS = {
 	"automated_messages": "Communication",
 	"assignments": "ToDo",
 }
-# lists left out on shared records: their rows carry no company to check
-LEFT_OUT = ("shared", "views", "additional_timeline_content")
+# left out on shared records: their rows carry no company to check (Version and Milestone have
+# none; tags are read from Tag Link with get_all)
+LEFT_OUT = {
+	"shared": [],
+	"views": [],
+	"versions": [],
+	"milestones": [],
+	"additional_timeline_content": [],
+	"tags": "",
+}
+# activity timeline items kept on shared records: the record's own creation and last edit, and
+# carrier rows of the caller's clinic (key "<prefix>:<name>")
+OWN_ACTIVITY_KEYS = ("creation", "edited")
+# a record's own fields that name users and tags of whoever touched it, cleared on shared records
+# in getdoc (frappe.client.get and list views still return them: a follow-up)
+USER_FIELDS = ("_assign", "_liked_by", "_seen", "_user_tags", "_comments")
+ACTIVITY_CARRIERS = {"email": "Communication", "comment": "Comment", "log": "Comment"}
 # where add_comments puts each comment type (frappe.desk.form.load)
 COMMENT_LISTS = {
 	"Comment": "comments",
@@ -66,7 +82,10 @@ def _own_rows(rows, doctype: str, clinic: str) -> list:
 
 
 def _add_own_comments(docinfo, clinic: str) -> None:
-	"""The clinic's own comments on the shared record, sorted into docinfo as add_comments does."""
+	"""The clinic's own comments on the shared record, sorted into docinfo as add_comments does.
+	Read with get_all, so any per-type `has_permission` hook on Comment is not asked here (as
+	`get_document_comments` would): today Frappe's own defers to the record, suspension refuses at
+	the request, and support access is read-only. A new such hook must be applied here too."""
 	rows = frappe.get_all(
 		"Comment",
 		filters={
@@ -98,9 +117,9 @@ def filter_docinfo(docinfo, doc=None) -> None:
 		if key in docinfo:
 			docinfo[key] = _own_rows(docinfo[key], carrier, clinic)
 	_add_own_comments(docinfo, clinic)
-	for key in LEFT_OUT:
+	for key, empty in LEFT_OUT.items():
 		if key in docinfo:
-			docinfo[key] = []
+			docinfo[key] = type(empty)()
 	docinfo.user_info = {}
 	load.update_user_info(docinfo, doc)
 
@@ -111,6 +130,9 @@ def getdoc(doctype: str, name: str | int):
 	docs = frappe.response.get("docs") or []
 	doc = next((d for d in reversed(docs) if d.doctype == doctype and str(d.name) == str(name)), None)
 	filter_docinfo(frappe.response.get("docinfo"), doc)
+	if doc is not None and _shared_for(doctype):
+		for fieldname in USER_FIELDS:
+			doc.set(fieldname, None)
 
 
 @frappe.whitelist()
@@ -121,6 +143,84 @@ def get_docinfo(
 	docinfo = frappe.response.get("docinfo")
 	if docinfo:
 		filter_docinfo(docinfo, frappe.get_lazy_doc(docinfo.doctype, docinfo.name))
+
+
+def _filter_saved() -> None:
+	"""After savedocs, cancel or discard: the docinfo `send_updated_docs` put in the response."""
+	docinfo = frappe.response.get("docinfo")
+	if not docinfo:
+		return
+	docs = frappe.response.get("docs") or []
+	doc = next((d for d in reversed(docs) if d.get("doctype") == docinfo.get("doctype")), None)
+	filter_docinfo(docinfo, doc)
+
+
+@frappe.whitelist(methods=["POST", "PUT"])
+def savedocs(doc: str, action: str):
+	save.savedocs(doc, action)
+	_filter_saved()
+
+
+@frappe.whitelist(methods=["POST", "PUT"])
+def cancel(
+	doctype: str | None = None,
+	name: str | int | None = None,
+	workflow_state_fieldname: str | None = None,
+	workflow_state: str | None = None,
+):
+	save.cancel(doctype, name, workflow_state_fieldname, workflow_state)
+	_filter_saved()
+
+
+@frappe.whitelist(methods=["POST", "PUT"])
+def discard(doctype: str, name: str | int):
+	save.discard(doctype, name)
+	_filter_saved()
+
+
+def _own_activities(activities, clinic: str) -> list:
+	own, by_carrier = [], {}
+	for item in activities or []:
+		key = str(item.get("key") or "")
+		if key in OWN_ACTIVITY_KEYS:
+			own.append(item)
+			continue
+		prefix, _sep, name = key.partition(":")
+		if prefix in ACTIVITY_CARRIERS and name:
+			by_carrier.setdefault(ACTIVITY_CARRIERS[prefix], []).append((name, item))
+	for doctype, pairs in by_carrier.items():
+		kept = {row["name"] for row in _own_rows([{"name": n} for n, _ in pairs], doctype, clinic)}
+		own.extend(item for name, item in pairs if name in kept)
+	return sorted(own, key=lambda a: (a.get("timestamp") or "", a["key"]))
+
+
+@frappe.whitelist()
+def get_activity_timeline(
+	doctype: str,
+	name: str | int,
+	visible_types: list[str | dict[str, list[str]]] | str | None = None,
+) -> dict:
+	result = activity.get_activity_timeline(doctype, name, visible_types)
+	if clinic := _shared_for(doctype):
+		result["activities"] = _own_activities(result.get("activities"), clinic)
+		result["has_more_milestones"] = False
+	return result
+
+
+@frappe.whitelist()
+def get_more_email_activities(doctype: str, name: str | int, start: int) -> dict:
+	result = activity.get_more_email_activities(doctype, name, start)
+	if clinic := _shared_for(doctype):
+		result["activities"] = _own_activities(result.get("activities"), clinic)
+	return result
+
+
+@frappe.whitelist()
+def get_more_milestone_activities(doctype: str, name: str | int, start: int) -> dict:
+	result = activity.get_more_milestone_activities(doctype, name, start)
+	if _shared_for(doctype):  # milestones carry no company
+		result.update(activities=[], has_more_milestones=False)
+	return result
 
 
 @frappe.whitelist()

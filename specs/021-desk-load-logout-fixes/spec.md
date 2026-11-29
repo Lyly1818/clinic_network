@@ -63,10 +63,13 @@ which runs `on_login`; `tenancy.check_login` refused Guest as a non-member.
   reads the comment rows with `frappe.get_all`, which nothing filters by company. Saved documents are
   answered as before.
 - **FR-003**: On a record that isn't a clinic record, the desk's form load (`getdoc`,
-  `get_docinfo`, `get_communications`, `get_filtered_attachments`) MUST give a clinic user only rows
-  stamped with their clinic (comments and comment logs, files, communications, assignments) and
-  leave out shares, view logs and hook-supplied timeline content; the people shown come only from
-  what is left.
+  `get_docinfo`, `get_communications`, `get_filtered_attachments`, the docinfo `savedocs`, `cancel`
+  and `discard` send back, and the activity timeline) MUST give a clinic user only rows stamped with
+  their clinic (comments and comment logs, files, communications, assignments) and leave out
+  everything with no company to check (shares, view logs, versions, milestones, tags, hook-supplied
+  timeline content); the people shown come only from what is left.
+- **FR-004**: A clinic user MUST NOT join the realtime room of a record that isn't a clinic record:
+  Frappe publishes every new comment and email on a record there in full, whichever clinic wrote it.
 - **FR-002**: `tenancy.check_login` MUST not refuse Guest (the sign-in Frappe makes while signing
   out); every other sign-in is checked as before.
 
