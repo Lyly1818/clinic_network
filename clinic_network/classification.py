@@ -115,6 +115,15 @@ ERPNEXT_DIRECT = [
 
 ERPNEXT_PLATFORM = [
 	"Bisect Nodes",  # accounting debug tool across the whole ledger
+	# Point of sale, closed to clinics: POS Opening Entry.on_cancel and POS Closing Entry.on_submit
+	# publish realtime with a docname but no doctype, which lands in the site-wide "all" room every
+	# desk user joins; closing sends the whole entry (customers, totals). Reopen once upstream sends
+	# them to the record's room. Clinics bill through Sales Invoice.
+	"POS Profile",
+	"POS Opening Entry",
+	"POS Invoice",
+	"POS Closing Entry",
+	"POS Invoice Merge Log",
 ]
 
 ERPNEXT_GLOBAL = [
