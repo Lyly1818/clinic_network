@@ -515,7 +515,9 @@ class TestProvisioning(ProvisioningCase):
 		with mailbox() as box:
 			name = confirmed_signup(box)
 			claimed = frappe.db.get_value("Clinic Signup", name, "company")
-			make_company(claimed, "ADOPT")  # created by someone else after the claim
+			make_company(
+				claimed, frappe.generate_hash(length=6).upper()
+			)  # created by someone else after the claim
 			run_job(name)
 		self.assertEqual(frappe.db.get_value("Clinic Signup", name, "status"), "Failed")
 		self.assertFalse(frappe.db.exists("Clinic Account", claimed))
@@ -608,6 +610,28 @@ class TestProvisioning(ProvisioningCase):
 		self.assertEqual(signup.status, "Failed")
 		self.assertIn("CommitDuringBuild", signup.error)
 
+	def test_a_tree_rebuild_that_would_commit_fails_the_build_cleanly(self):
+		# ERPNext rebuilds the whole Account tree for every new Company with Frappe's
+		# commit-on-many-writes switched on: past max_writes_per_transaction it commits.
+		original = provisioning._create_company
+
+		def rebuilding(doc):
+			company = original(doc)
+			frappe.db.auto_commit_on_many_writes = 1  # as frappe.utils.nestedset.rebuild_tree does
+			frappe.db.transaction_writes = frappe.db.MAX_WRITES_PER_TRANSACTION + 1
+			frappe.db.set_value("Company", company, "phone_no", "000")  # the write that tips it over
+			raise AssertionError("the commit went through")
+
+		with mailbox() as box:
+			name = confirmed_signup(box)
+			with patch.object(provisioning, "_create_company", side_effect=rebuilding):
+				run_job(name)
+		signup = frappe.get_doc("Clinic Signup", name)
+		self.assertEqual(signup.status, "Failed")
+		self.assertIn("CommitDuringBuild", signup.error)
+		self.assertFalse(frappe.db.auto_commit_on_many_writes)  # not left on for what follows
+		self.assertFalse(frappe.flags.clinic_provisioning_build)
+
 	def test_a_job_that_never_finishes_is_given_up_after_three_attempts(self):
 		with mailbox() as box:
 			name = confirmed_signup(box)
@@ -623,19 +647,76 @@ class TestProvisioning(ProvisioningCase):
 			provisioning.retry(name)  # a person looked: the count starts again
 		self.assertEqual(frappe.db.get_value("Clinic Signup", name, ["status", "attempts"]), ("Verified", 0))
 
+	def held(self, box, **values):
+		name = confirmed_signup(box, **values)
+		frappe.db.set_value("Clinic Signup", name, "status", "Held")
+		return name
+
 	def test_held_signups_can_be_released_together(self):
 		with mailbox() as box:
-			names = [confirmed_signup(box) for _ in range(2)]
-		for name in names:
-			frappe.db.set_value("Clinic Signup", name, "status", "Held")
+			names = [self.held(box) for _ in range(2)]
 		with set_user(self.f.A.staff), self.assertRaises(frappe.PermissionError):
 			provisioning.release_held()
-		with set_user(self.f.platform):
-			self.assertGreaterEqual(provisioning.release_held(), 2)
+		with mailbox() as box, set_user(self.f.platform):
+			with self.assertRaises(frappe.ValidationError):
+				provisioning.release_held()  # everything, by accident: refused
+			self.assertEqual(frappe.db.get_value("Clinic Signup", names[0], "status"), "Held")
+			self.assertGreaterEqual(provisioning.release_held(all=1), 2)
 		for name in names:
-			self.assertEqual(
-				frappe.db.get_value("Clinic Signup", name, ["status", "claimed_slug"]), ("Released", None)
+			status, slug, email = frappe.db.get_value(
+				"Clinic Signup", name, ["status", "claimed_slug", "email"]
 			)
+			self.assertEqual((status, slug), ("Released", None))
+			(notice,) = box.to(email)  # told to sign up again
+			self.assertIn("sign up again", notice["message"])
+
+	def test_held_signups_can_be_released_by_window_network_or_email_domain(self):
+		with mailbox() as box:
+			same_net = self.held(box, email=f"a-{unique_slug()}@flood.example")
+			same_domain = self.held(box, email=f"b-{unique_slug()}@flood.example")
+			same_net_too = self.held(box)
+			old = self.held(box)
+		frappe.db.set_value("Clinic Signup", same_net, "request_ip", "2001:db8:9:9::1")
+		frappe.db.set_value("Clinic Signup", same_net_too, "request_ip", "2001:db8:9:9::beef")
+		frappe.db.set_value("Clinic Signup", same_domain, "request_ip", "203.0.113.9")
+		frappe.db.set_value("Clinic Signup", old, "verified_on", add_to_date(now_datetime(), days=-3))
+		names = (same_net, same_net_too, same_domain, old)
+		statuses = lambda: tuple(frappe.db.get_value("Clinic Signup", n, "status") for n in names)  # noqa: E731
+		with mailbox(), set_user(self.f.platform):
+			provisioning.release_held(ip="2001:db8:9:9::77")  # one IPv6 /64
+			self.assertEqual(statuses(), ("Released", "Released", "Held", "Held"))
+			provisioning.release_held(email_domain="FLOOD.example")
+			self.assertEqual(statuses(), ("Released", "Released", "Released", "Held"))
+			provisioning.release_held(
+				since=str(add_to_date(now_datetime(), days=-1))
+			)  # nothing recent is left
+			self.assertEqual(statuses()[3], "Held")
+			provisioning.release_held(until=str(add_to_date(now_datetime(), days=-1)))
+			self.assertEqual(statuses()[3], "Released")
+
+	def test_resend_is_offered_until_the_admin_has_a_password(self):
+		signup, _box = self.provisioned()
+		doc = frappe.get_doc("Clinic Signup", signup.name)
+		doc.run_method("onload")
+		self.assertTrue(doc.get_onload("awaits_activation"))
+		# the link was used but the password never set (Frappe's 20 minutes ran out): still offered
+		frappe.db.set_value("Clinic Signup", signup.name, "activated_on", now_datetime())
+		doc = frappe.get_doc("Clinic Signup", signup.name)
+		doc.run_method("onload")
+		self.assertTrue(doc.get_onload("awaits_activation"))
+
+		from frappe.utils.password import update_password
+
+		update_password(signup.email, "Synthetic-Pass-4-Tests!")
+		doc = frappe.get_doc("Clinic Signup", signup.name)
+		doc.run_method("onload")
+		self.assertFalse(doc.get_onload("awaits_activation"))
+
+	def test_token_lookups_are_indexed(self):
+		meta = frappe.get_meta("Clinic Signup")
+		for field in ("token_hash", "activation_hash"):
+			with self.subTest(field=field):
+				self.assertTrue(meta.get_field(field).search_index)
 
 	def test_platform_admin_resends_the_activation_link(self):
 		signup, box = self.provisioned()
@@ -666,6 +747,13 @@ class TestProvisioning(ProvisioningCase):
 			signup.activation_hash, hashlib.sha256(second.encode()).hexdigest()
 		)  # the old link is dead
 
+		# without a verified platform subdomain nothing is sent (never a fallback to another domain)
+		frappe.db.set_value("Clinic Domain", subdomain, "dns_verified", 0)
+		with mailbox() as none, set_user(self.f.platform), self.assertRaises(frappe.ValidationError):
+			provisioning.resend_activation(signup.name)
+		self.assertEqual(none.sent, [])
+		frappe.db.set_value("Clinic Domain", subdomain, "dns_verified", 1)
+
 		from frappe.utils.password import update_password
 
 		update_password(signup.email, "Synthetic-Pass-4-Tests!")
@@ -673,20 +761,31 @@ class TestProvisioning(ProvisioningCase):
 			provisioning.resend_activation(signup.name)
 		self.assertEqual(none.sent, [])
 
+	def test_the_build_fails_rather_than_send_a_link_elsewhere(self):
+		with mailbox() as box:
+			name = confirmed_signup(box)
+			with patch("clinic_network.passwords.platform_subdomain", return_value=None):
+				run_job(name)
+		self.assertEqual(frappe.db.get_value("Clinic Signup", name, "status"), "Failed")
+		self.assertFalse([m for m in box.sent if "clinic-activate" in m["message"]])
+
 	def test_released_slug_can_be_signed_up_again_but_never_a_clinics(self):
 		from clinic_network.tests.fixtures import make_company
 
 		with mailbox() as box:
 			name = confirmed_signup(box)
-			make_company(frappe.db.get_value("Clinic Signup", name, "company"), "RELSE")
+			make_company(
+				frappe.db.get_value("Clinic Signup", name, "company"), frappe.generate_hash(length=6).upper()
+			)
 			run_job(name)  # fails: the Company appeared
 		slug = frappe.db.get_value("Clinic Signup", name, "slug")
 		with self.assertRaises(provisioning.SlugUnavailable):
 			provisioning.check_slug(slug)
 		with set_user(self.f.A.staff), self.assertRaises(frappe.PermissionError):
 			provisioning.release(name)
-		with set_user(self.f.platform):
+		with mailbox() as box, set_user(self.f.platform):
 			provisioning.release(name)
+		self.assertEqual(len(box.sent), 1)  # the signer is told to sign up again
 		self.assertEqual(
 			frappe.db.get_value("Clinic Signup", name, ["status", "claimed_slug", "company"]),
 			("Released", None, None),
@@ -701,7 +800,7 @@ class TestProvisioning(ProvisioningCase):
 			name = confirmed_signup(box)
 		frappe.db.set_value("Clinic Signup", name, "status", "Held")
 		with set_user(self.f.platform):
-			provisioning.release(name)
+			provisioning.release(name)  # no outgoing mail account here: the release still goes through
 		old = add_to_date(now_datetime(), days=-(provisioning.SIGNUP_RETENTION_DAYS + 1))
 		frappe.db.set_value("Clinic Signup", name, "creation", old, update_modified=False)
 		provisioning.expire_signups()
