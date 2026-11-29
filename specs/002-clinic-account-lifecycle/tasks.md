@@ -62,3 +62,21 @@ fail before the implementation.
 - [X] T027 `expected_from` validated against `STATUSES`; no fresh notice cycle without `cancelled_on`
 - [X] T028 Patch: Archived and not purged → Cancelled with a fresh export window (D10); tests
 - [X] T029 Contract: `deadlines()` wrappers take the company from `api.current_clinic()`; `daily()` is scheduler-only
+
+## Phase 7: Independent review fixes (after merge, branch `002-lifecycle-review-fixes`)
+
+- [X] T030 Tests first: a rolled-back transition (and a failed daily-job account) drops its after-commit work and realtime messages; work queued before it is kept
+- [X] T031 `clinic_network.transaction.atomic()`: savepoint that restores `before_commit`, `after_commit` and the realtime log on rollback; `_atomic` and `_isolated` use it
+- [X] T032 Patch: `Backfill` events for unchanged statuses (D11); purged Archived accounts get only `status_since`; Suspended accounts get their Past due dates; tests
+- [X] T033 Tests that couldn't fail: second-connection concurrency test, exact commits per account, Error Log filtered to the account and the run
+- [X] T034 `change_status(..., expected_from)` raises `StaleStatus` for a stale form; the form sends its status; test
+- [X] T035 Semgrep rule: `setattr` / `setdefault` / new `flags` dicts, Clinic Lifecycle Event inserts, `db_insert()`; rule tests; known limits updated
+- [X] T036 ADR-003: proposed `clinic_can()` / `clinic_status()` take no `company`; spec Q3 (sealing events) for a person
+
+## Phase 8: Review of PR #7
+
+- [X] T037 Tests first: webhooks, before_commit, rollback watchers, nesting, `Exception` only, the lost-savepoint path (in and outside a doc event, failing full rollback, failing release) in `clinic_network/tests/test_transaction.py`; daily job and `TransactionLost`
+- [X] T038 `transaction.atomic()` on Frappe's own discard logic (`truncate`/`cut`, webhook queue, rollback watchers); `TransactionLost` with manual queue resets when `rollback()` can't run; `_isolated` re-raises it unless rolled back
+- [X] T039 Semgrep rule flags `db_update()`; rule test
+- [X] T040 Patch `clinic_account_lifecycle_dates_corrections` for sites that ran the first patch; tests
+- [X] T041 ADR-003: the background-work gap, with options (no decision)

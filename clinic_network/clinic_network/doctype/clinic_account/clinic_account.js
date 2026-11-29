@@ -27,6 +27,8 @@ frappe.ui.form.on("Clinic Account", {
 							company: frm.doc.name,
 							status: values.status,
 							reason: values.reason,
+							// the status this form shows: refused if the clinic moved on since
+							expected_from: frm.doc.status,
 						})
 						.then(() => frm.reload_doc()),
 				__("Change Status"),
