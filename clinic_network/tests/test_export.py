@@ -280,18 +280,18 @@ class TestFilePaths(ExportTestCase):
 		# (a NUL in a new row's file_url makes upstream's own before_insert raise; nothing is stored)
 		nul = "/private/files/\x00/report.pdf"
 		self.assertIsNone(files.stored_path(nul))
-		with self.assertRaises(frappe.ValidationError):
-			frappe.get_doc(
-				{
-					"doctype": "File",
-					"file_name": "nul-thumb-A.txt",
-					"attached_to_doctype": "Patient",
-					"attached_to_name": self.f.A.patient,
-					"is_private": 1,
-					"content": b"synthetic nul A",
-					"thumbnail_url": nul,
-				}
-			).insert()
+		new = frappe.get_doc(
+			{
+				"doctype": "File",
+				"file_name": "nul-thumb-A.txt",
+				"attached_to_doctype": "Patient",
+				"attached_to_name": self.f.A.patient,
+				"is_private": 1,
+				"content": b"synthetic nul A",
+				"thumbnail_url": nul,
+			}
+		).insert()
+		self.assertFalse(frappe.db.get_value("File", new.name, "thumbnail_url"))  # dropped
 		doc = frappe.get_doc(
 			"File", attach_file("Patient", self.f.A.patient, "nul-url-A.txt", b"synthetic nul url A")
 		)
@@ -299,19 +299,50 @@ class TestFilePaths(ExportTestCase):
 		with self.assertRaises(frappe.ValidationError):
 			doc.save()
 
-	def test_a_new_file_cant_carry_a_thumbnail_outside_its_folder(self):
+	def test_a_new_file_never_keeps_a_local_thumbnail_from_the_client(self):
+		# dropped, not refused: upstream's create_attachment_copy copies the source's thumbnail
+		for thumb in ("/private/files/../../site_config.json", "/private/files/note-B.txt"):
+			with self.subTest(thumb=thumb):
+				doc = frappe.get_doc(
+					{
+						"doctype": "File",
+						"file_name": f"thumb-{frappe.generate_hash(length=6)}-A.txt",
+						"attached_to_doctype": "Patient",
+						"attached_to_name": self.f.A.patient,
+						"content": f"synthetic thumb {thumb}".encode(),
+						"is_private": 1,
+						"thumbnail_url": thumb,
+					}
+				).insert()
+				self.assertFalse(frappe.db.get_value("File", doc.name, "thumbnail_url"))
+
+	def test_a_client_cant_switch_a_file_to_the_public_file_of_the_same_name(self):
+		# an unattached private upload, switched in one save to /files/<same name> and public:
+		# deleting it would then delete whoever's public file has that name
+		doc = frappe.get_doc(
+			{"doctype": "File", "file_name": "logo-switch.png", "content": b"synthetic logo", "is_private": 1}
+		).insert()
+		public = frappe.get_site_path("public", "files", os.path.basename(doc.file_url))
+		with open(public, "wb") as f:
+			f.write(b"synthetic platform logo")
+		self.addCleanup(lambda: os.path.exists(public) and os.remove(public))
+		doc.file_url = "/files/" + os.path.basename(doc.file_url)
+		doc.is_private = 0
 		with self.assertRaises(frappe.ValidationError):
-			frappe.get_doc(
-				{
-					"doctype": "File",
-					"file_name": "thumb-A.txt",
-					"attached_to_doctype": "Patient",
-					"attached_to_name": self.f.A.patient,
-					"content": b"synthetic thumb A",
-					"is_private": 1,
-					"thumbnail_url": "/private/files/../../site_config.json",
-				}
-			).insert()
+			doc.save()
+		frappe.delete_doc("File", doc.name)
+		self.assertTrue(os.path.exists(public))
+
+	def test_case_and_accent_variants_are_other_files(self):
+		# the database matches names without case or accents, the disk doesn't
+		pairs = (("Scan-Case.txt", "scan-case.txt"), ("résumé-case.txt", "resume-case.txt"))
+		for a_name, b_name in pairs:
+			with self.subTest(name=a_name):
+				a = frappe.get_doc("File", attach_file("Patient", self.f.A.patient, a_name, a_name.encode()))
+				b = frappe.get_doc("File", attach_file("Patient", self.f.B.patient, b_name, b_name.encode()))
+				self.assertNotEqual(files.stored_path(a.file_url), files.stored_path(b.file_url))
+				usage = files.usage({files.stored_path(a.file_url)})
+				self.assertEqual([r["name"] for r in usage[files.stored_path(a.file_url)]], [a.name])
 
 	def test_a_symlink_out_of_the_folder_isnt_a_stored_file(self):
 		link = frappe.get_site_path("private", "files", "symlink-out-test.txt")
@@ -430,13 +461,35 @@ class TestStaleExports(ExportTestCase):
 			f.write("synthetic decrypted")
 		with open(os.path.join(folder, f"{name}.zip.part"), "wb") as f:
 			f.write(b"synthetic partial")
-		with open(os.path.join(folder, "kept.zip"), "wb") as f:
+		ready = export.queue_cancellation_export(c.company)
+		frappe.db.set_value("Clinic Data Export", ready, "status", "Ready")
+		with open(os.path.join(folder, f"{ready}.zip"), "wb") as f:
 			f.write(b"synthetic ready export")
 		self.addCleanup(export.remove_folder, c.company)
 		self.age(name, 8)
 		with patch("frappe.enqueue"):
 			export.check_exports()
-		self.assertEqual(sorted(os.listdir(folder)), ["kept.zip"])
+		self.assertEqual(sorted(os.listdir(folder)), [f"{ready}.zip"])
+
+	def test_daily_sweep_removes_exports_nothing_points_at(self):
+		c, name = self.closed_clinic("Sweep", "Cancelled")
+		folder = export.folder_path(c.company)
+		os.makedirs(folder, exist_ok=True)
+		self.addCleanup(export.remove_folder, c.company)
+		orphan = os.path.join(folder, "no-such-export.zip")
+		running = os.path.join(folder, f"{name}.zip")
+		for path in (orphan, running):
+			with open(path, "wb") as f:
+				f.write(b"synthetic decrypted export")
+		frappe.db.set_value("Clinic Data Export", name, {"status": "Running", "started_on": now_datetime()})
+		purged = throwaway_clinic("Swept", "Swept Clinic (Test)", "SWCT")
+		os.makedirs(export.folder_path(purged.company), exist_ok=True)
+		self.addCleanup(export.remove_folder, purged.company)
+		frappe.db.set_value("Clinic Account", purged.company, "purged_on", now_datetime())
+		export.sweep_folders()
+		self.assertFalse(os.path.exists(orphan))
+		self.assertTrue(os.path.exists(running))  # its job is still writing it
+		self.assertFalse(os.path.exists(export.folder_path(purged.company)))
 
 	def test_daily_requeues_a_lost_cancellation_export_and_alerts_the_platform(self):
 		c = throwaway_clinic("Lost", "Stale Clinic Lost (Test)", "SCLT")

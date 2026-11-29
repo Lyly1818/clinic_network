@@ -73,6 +73,8 @@ export.run_export(export: str)                    # the background job (queue "l
   Cancelled clinic has a cancellation export Ready or pending. Retries happen only while the
   clinic may export and stop after `MAX_ATTEMPTS` (3) failures of that export; enabled Platform
   Admins get an in-app alert for each failed cancellation export, and once when retries stop.
+  It then sweeps the export folders: a purged or unknown clinic's folder goes whole, and a ZIP
+  whose export isn't Ready or Running goes.
 - Deleting a Clinic Data Export removes its ZIP (`on_trash`).
 - **ZIP layout** (format 1):
 
@@ -169,7 +171,8 @@ doc_events = {
 	"Clinic Lifecycle Event": {"after_insert": "clinic_network.data.on_lifecycle_event"},
 	"Clinic Purge Log": {"on_trash": "clinic_network.audit.refuse_delete"},
 	"Clinic Data Export": {"on_trash": "clinic_network.data.export.on_trash"},
-	# before upstream's validate: no thumbnail_url through a save; a changed file_url keeps its name
+	# before upstream's validate: a new row's local thumbnail_url is dropped, and an existing row's
+	# local thumbnail_url or file_url can't be changed by a client
 	"File": {"before_validate": "clinic_network.data.files.validate"},
 }
 scheduler_events = {"daily": ["clinic_network.data.daily"]}  # expiry, lost jobs, purge (each on its own)

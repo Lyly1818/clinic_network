@@ -61,8 +61,10 @@ def usage(paths) -> dict[str, list[dict]]:
 	"""For each stored path, the File rows (name, company) whose file_url or thumbnail_url names it.
 	One exact-match query per field and chunk of paths, never one table scan per file. A row with
 	a non-canonical URL (planted by an update before the File check) isn't counted: its file is
-	never treated as that row's (stored_path refuses it). Query builder: the caller runs inside
-	`api.cross_clinic` and must see every clinic's rows."""
+	never treated as that row's (stored_path refuses it). The database compares without case or
+	accents (utf8mb4_unicode_ci) while the disk doesn't, so a row matched under another spelling
+	(`Scan.pdf` for `scan.pdf`) names another file and is left out. Query builder: the caller runs
+	inside `api.cross_clinic` and must see every clinic's rows."""
 	by_url = {url: path for path in paths for url in urls_for(path)}
 	found: dict[str, dict[str, dict]] = {path: {} for path in paths}
 	urls = sorted(by_url)
@@ -70,7 +72,8 @@ def usage(paths) -> dict[str, list[dict]]:
 		chunk = urls[start : start + CHUNK]
 		for field in ("file_url", "thumbnail_url"):
 			for row in _query_urls(field, chunk):
-				found[by_url[row[field]]][row["name"]] = row
+				if (path := by_url.get(row[field])) is not None:
+					found[path][row["name"]] = row
 	return {path: list(rows.values()) for path, rows in found.items()}
 
 
@@ -91,30 +94,33 @@ def content_hash(path: str) -> str:
 
 
 def validate(doc, method=None) -> None:
-	"""doc_events File before_validate (before upstream's own checks, so a bad URL is a
-	ValidationError, not a crash). Upstream deletes a File's `file_url` and `thumbnail_url` from disk
-	when the row is deleted, by base name and without asking whether another row uses them, so:
+	"""doc_events File before_validate, ahead of upstream's own checks (a bad URL is a ValidationError,
+	not a crash). Upstream deletes a File's `file_url` and `thumbnail_url` from disk when the row is
+	deleted, by base name and without asking whether another row uses them, so neither may be
+	pointed at a file through a save:
 
-	- `thumbnail_url` is never set through a save, on insert or update (upstream writes its own
-	  thumbnails with `db_set`); a remote URL or clearing it is fine;
-	- a changed local `file_url` must be one file directly in the files folder with the same name:
-	  upstream's own change, moving the file between the private and public folder;
+	- a local `thumbnail_url` on a new row is dropped (upstream makes thumbnails itself, with
+	  `db_set`; `create_attachment_copy` copies the source's, which the copy doesn't need), and a
+	  change to one on an existing row is refused;
+	- a change to a local `file_url` on an existing row is refused. Upstream's own changes (moving
+	  the file between the private and public folders) happen later, in validate, or with `db_set`;
 	- a local URL with a control character is refused."""
 	if doc.is_folder:
 		return
 	new = doc.is_new()
 	before = None if new else doc.get_doc_before_save()
 	thumb = doc.get("thumbnail_url")
-	if thumb and not thumb.startswith(REMOTE) and (new or (before and before.thumbnail_url != thumb)):
-		_refuse(doc, "thumbnail_url")
+	if thumb and not thumb.startswith(REMOTE):
+		if new:
+			doc.thumbnail_url = None
+		elif before and before.thumbnail_url != thumb:
+			_refuse(doc, "thumbnail_url")
 	url = doc.get("file_url")
 	if url and not url.startswith(REMOTE):
 		if any(ord(c) < 32 or ord(c) == 127 for c in url):
 			_refuse(doc, "file_url")
 		if before and before.file_url != url:
-			old = before.file_url or ""
-			if not stored_path(url) or os.path.basename(url) != os.path.basename(old):
-				_refuse(doc, "file_url")
+			_refuse(doc, "file_url")
 
 
 def _refuse(doc, field: str) -> None:

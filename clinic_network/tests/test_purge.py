@@ -306,8 +306,9 @@ class TestPurge(IntegrationTestCase):
 			self.crashes = [
 				lambda: frappe.db.exists("User", p.staff) and not frappe.db.exists("User", p.client)
 			]
-			with small[0], small[1]:
+			with small[0], small[1], patch.object(export, "fail_pending", wraps=export.fail_pending) as fail:
 				log = purge.run(p.company)
+			fail.assert_called_once_with(p.company)  # no export is built or retried from now on
 			self.assertEqual(frappe.db.get_value("Clinic Purge Log", log, "status"), "Failed")
 			self.assertEqual(frappe.db.get_value("User", p.admin, "enabled"), 0)  # batch 1 kept
 			self.assertTrue(frappe.db.exists("User", p.client))  # batch 2 rolled back

@@ -234,6 +234,38 @@ def check_exports() -> None:
 			queue_cancellation_export(company)  # a clinic cancelled before exports existed
 		elif latest[0].status in (FAILED, EXPIRED):
 			_retry(company, CLINIC, CANCELLATION)
+	sweep_folders()
+
+
+def sweep_folders() -> None:
+	"""Daily: decrypted exports nothing points at any more. A purged (or unknown) clinic's folder
+	goes whole; in another clinic's folder, a ZIP whose export isn't Ready or Running goes (a job
+	that ended after its row was deleted or failed)."""
+	root = frappe.get_site_path("private", "clinic_exports")
+	if not os.path.isdir(root):
+		return
+	accounts = frappe.get_all("Clinic Account", fields=["name", "purged_on"])
+	by_folder = {company_folder(a.name): a for a in accounts}
+	for entry in os.scandir(root):
+		if not entry.is_dir(follow_symlinks=False):
+			continue
+		account = by_folder.get(entry.name)
+		if not account or account.purged_on:
+			shutil.rmtree(entry.path, ignore_errors=True)
+			continue
+		kept = set(
+			frappe.get_all(
+				EXPORT, filters={"company": account.name, "status": ["in", (READY, RUNNING)]}, pluck="name"
+			)
+		)
+		for item in os.scandir(entry.path):
+			if (
+				item.is_file(follow_symlinks=False)
+				and item.name.endswith(".zip")
+				and item.name[:-4] not in kept
+			):
+				with contextlib.suppress(FileNotFoundError):
+					os.remove(item.path)
 
 
 def _retry(company, kind, source, requested_by=None, patient=None) -> None:
