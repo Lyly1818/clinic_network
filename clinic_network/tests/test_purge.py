@@ -157,7 +157,8 @@ class TestPurge(IntegrationTestCase):
 		os.makedirs(os.path.dirname(export.folder_path(p.company)), exist_ok=True)
 		os.makedirs(export.folder_path(p.company), exist_ok=True)
 		before = {c: snapshot(c) for c in (q.company, self.f.A.company, self.f.B.company)}
-		self.assertEqual(audit.verify_chain(q.company), [])
+		# (the anchor file is written after commit, which tests don't do: compare, don't expect [])
+		chain_before = audit.verify_chain(q.company)
 
 		with freeze_time(purge_due):
 			self.assertTrue(lifecycle.purge_allowed(p.company))
@@ -239,7 +240,7 @@ class TestPurge(IntegrationTestCase):
 		for company, snap in before.items():
 			with self.subTest(company=company):
 				self.assertEqual(snapshot(company), snap)
-		self.assertEqual(audit.verify_chain(q.company), [])
+		self.assertEqual(audit.verify_chain(q.company), chain_before)
 		self.assertEqual(
 			api.decrypt(frappe.db.get_value("Patient", q.patient, "patient_details"), q.company),
 			"synthetic secret Q",

@@ -149,20 +149,22 @@ class TestDownload(ExportTestCase):
 
 	def test_only_the_clinics_admins_on_its_address(self):
 		doc = self.export_as_admin("A")
-		refused = (
+		not_admins = (
 			(self.f.A.company, self.f.A.staff),  # staff without Clinic Admin
 			(self.f.A.company, self.f.A.client),  # a patient
 			(self.f.A.company, self.admin["B"]),  # another clinic's admin on A's address
-			(self.f.B.company, self.admin["B"]),  # ... and on its own address
 			(self.f.B.company, self.admin["A"]),  # A's admin on another clinic's address
 			(None, self.f.platform),  # a platform user
 			(self.f.A.company, "Guest"),
 		)
-		for company, user in refused:
+		for company, user in not_admins:
 			for call in (lambda: export.download(export=doc.name), export.request_export):
 				with self.subTest(user=user, company=company), on_host(company, user):
 					with self.assertRaises(frappe.PermissionError):
 						call()
+		# B's admin on B's own address may export B, never fetch A's export by name
+		with on_host(self.f.B.company, self.admin["B"]), self.assertRaises(frappe.PermissionError):
+			export.download(export=doc.name)
 
 	def test_primary_contact_counts_as_admin(self):
 		self.export_as_admin("A")
@@ -315,6 +317,18 @@ class TestPurgeNotices(ExportTestCase):
 		frappe.get_doc(
 			{"doctype": "Clinic Domain", "domain": "notice-n.test", "company": cls.n.company, "is_primary": 1}
 		).insert()
+		if not frappe.db.exists("Email Account", {"default_outgoing": 1}):
+			frappe.get_doc(
+				{
+					"doctype": "Email Account",
+					"email_account_name": "Platform Notices (Test)",
+					"email_id": "notices@platform.test",
+					"enable_outgoing": 1,
+					"default_outgoing": 1,
+					"no_smtp_authentication": 1,
+					"smtp_server": "smtp.platform.test",
+				}
+			).insert()
 		frappe.db.set_value("Clinic Account", cls.n.company, "primary_contact", cls.n.staff)
 		frappe.clear_document_cache("Clinic Account", cls.n.company)
 
