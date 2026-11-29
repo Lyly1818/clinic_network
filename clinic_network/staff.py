@@ -234,8 +234,20 @@ def _keep_primary_contact(company: str, user: str) -> None:
 def _tell_primary_contact(company: str, subject: str) -> None:
 	"""An in-app alert to the primary contact about a change of the clinic's administrators."""
 	contact = _primary_contact(company)
-	if contact and contact != frappe.session.user:
-		domains._notify([contact], subject, "Company", company)
+	if not contact or contact == frappe.session.user or not frappe.db.get_value("User", contact, "enabled"):
+		return
+	alert = frappe.get_doc(
+		{
+			"doctype": "Notification Log",
+			"for_user": contact,
+			"type": "Alert",
+			"document_type": "Company",
+			"document_name": company,
+			"subject": subject,
+		}
+	)
+	# Reviewed: an in-app alert to the clinic's own primary contact, from a checked admin's change.
+	alert.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
 
 
 def _masked(email: str) -> str:
@@ -729,16 +741,24 @@ def _limit_invites(company: str) -> None:
 
 def _mail_allowed(company: str, email: str) -> bool:
 	"""MAILS_PER_ADDRESS per clinic and address (another clinic can't use up this clinic's), and
-	MAILS_PER_ADDRESS_SITE per address across clinics, per day."""
-	return _count(
-		f"staff_mail:{provisioning._hash(company + chr(10) + email)}", MAILS_PER_ADDRESS
-	) and _count(f"staff_mail_site:{provisioning._hash(email)}", MAILS_PER_ADDRESS_SITE)
+	MAILS_PER_ADDRESS_SITE per address across clinics, per day. Both are checked before either is
+	counted, so a refused send uses up neither."""
+	keys = (
+		(_counter_key(f"staff_mail:{provisioning._hash(company + chr(10) + email)}"), MAILS_PER_ADDRESS),
+		(_counter_key(f"staff_mail_site:{provisioning._hash(email)}"), MAILS_PER_ADDRESS_SITE),
+	)
+	# the keys come from make_key (site-prefixed), as for the set and incrby calls below
+	used = [cint(frappe.cache.get(k)) for k, _ in keys]  # nosemgrep: frappe-cache-breaks-multitenancy
+	if any(count >= limit for count, (_key, limit) in zip(used, keys, strict=True)):
+		return False
+	for key, _limit in keys:
+		frappe.cache.set(key, 0, ex=24 * 60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
+		frappe.cache.incrby(key, 1)
+	return True
 
 
-def _count(name: str, limit: int) -> bool:
-	key = frappe.cache.make_key(f"clinic_network:{name}")
-	frappe.cache.set(key, 0, ex=24 * 60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
-	return frappe.cache.incrby(key, 1) <= limit
+def _counter_key(name: str) -> str:
+	return frappe.cache.make_key(f"clinic_network:{name}")
 
 
 def _send_mail(recipient: str, subject: str, message: str) -> None:
