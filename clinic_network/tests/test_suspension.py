@@ -15,7 +15,7 @@ from frappe.tests.classes.context_managers import patch_hooks, set_user
 from frappe.utils import getdate, today
 from frappe.utils.password import update_password
 
-from clinic_network import lifecycle, suspension, tenancy
+from clinic_network import dispatch, lifecycle, suspension, tenancy
 from clinic_network.tests.fixtures import make_two_clinics, make_user, whitelisted_for_test
 from clinic_network.tests.harness import reachable_paths, via_print
 from clinic_network.tests.suspension_harness import (
@@ -1247,7 +1247,7 @@ class TestEndToEnd(EndToEndCase):
 
 
 class TestDispatchRoutes(IntegrationTestCase):
-	"""Upstream contract: the request gate (suspension.requested_method) and Wave 1's argument
+	"""Upstream contract: the request resolver (dispatch.requested_method) and Wave 1's argument
 	guard rely on how Frappe dispatches a request. A new route must fail here until it is reviewed
 	(the MCP route was one: it dispatches its tools after auth_hooks)."""
 
@@ -1455,10 +1455,10 @@ class TestWritesWithoutHooks(IntegrationTestCase):
 		from frappe.modules.utils import load_doctype_module
 
 		self.assertEqual(
-			suspension._doctype_module("Patient Appointment"),
+			dispatch._doctype_module("Patient Appointment"),
 			load_doctype_module("Patient Appointment").__name__,
 		)
 		self.assertEqual(
-			suspension._doctype_module("Clinical Procedure"),
+			dispatch._doctype_module("Clinical Procedure"),
 			load_doctype_module("Clinical Procedure").__name__,
 		)
