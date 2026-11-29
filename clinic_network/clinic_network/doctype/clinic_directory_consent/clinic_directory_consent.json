@@ -1,0 +1,187 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-11-29 00:00:00.000000",
+ "description": "A practitioner's own consent to be listed in the public directory. Written only by the practitioner, from the Directory consent page; nobody else can create or change it.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "company",
+  "practitioner",
+  "user",
+  "status",
+  "column_break_1",
+  "consented_on",
+  "ended_on",
+  "ended_by",
+  "account_section",
+  "user_linked_on",
+  "by_clinic_admin",
+  "column_break_2",
+  "notified",
+  "published_section",
+  "clinic_name",
+  "published_name",
+  "published_specialty",
+  "consent_text"
+ ],
+ "fields": [
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Clinic",
+   "options": "Company",
+   "reqd": 1,
+   "read_only": 1,
+   "search_index": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "practitioner",
+   "fieldtype": "Link",
+   "label": "Provider",
+   "options": "Healthcare Practitioner",
+   "reqd": 1,
+   "read_only": 1,
+   "search_index": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "description": "The account that consented: the provider's own user.",
+   "fieldname": "user",
+   "fieldtype": "Link",
+   "label": "Consented By",
+   "options": "User",
+   "reqd": 1,
+   "read_only": 1,
+   "search_index": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "label": "Status",
+   "options": "Given\nWithdrawn\nSuperseded",
+   "reqd": 1,
+   "read_only": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "consented_on",
+   "fieldtype": "Datetime",
+   "label": "Consented On",
+   "reqd": 1,
+   "read_only": 1
+  },
+  {
+   "description": "When the consent was withdrawn, or replaced by a newer one.",
+   "fieldname": "ended_on",
+   "fieldtype": "Datetime",
+   "label": "Ended On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "ended_by",
+   "fieldtype": "Link",
+   "label": "Ended By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "account_section",
+   "fieldtype": "Section Break",
+   "label": "The consenting account"
+  },
+  {
+   "description": "When this account was linked to the provider (Healthcare Practitioner > User). A consent proves that the linked account agreed, not who the person is.",
+   "fieldname": "user_linked_on",
+   "fieldtype": "Datetime",
+   "label": "Account Linked On",
+   "read_only": 1,
+   "in_list_view": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "by_clinic_admin",
+   "fieldtype": "Check",
+   "label": "Account Is a Clinic Admin",
+   "read_only": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "column_break_2",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Who was emailed about this consent: given by a Clinic Admin account, or by an account linked in the last 30 days.",
+   "fieldname": "notified",
+   "fieldtype": "Small Text",
+   "label": "Notified",
+   "read_only": 1
+  },
+  {
+   "fieldname": "published_section",
+   "fieldtype": "Section Break",
+   "label": "What the provider agreed to"
+  },
+  {
+   "fieldname": "clinic_name",
+   "fieldtype": "Data",
+   "label": "Clinic's Public Name",
+   "read_only": 1
+  },
+  {
+   "fieldname": "published_name",
+   "fieldtype": "Data",
+   "label": "Public Name",
+   "reqd": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "published_specialty",
+   "fieldtype": "Data",
+   "label": "Public Specialty",
+   "read_only": 1
+  },
+  {
+   "description": "The exact text the provider was shown when they consented.",
+   "fieldname": "consent_text",
+   "fieldtype": "Long Text",
+   "label": "Consent Text",
+   "reqd": 1,
+   "read_only": 1
+  }
+ ],
+ "links": [],
+ "modified": "2026-11-29 18:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Clinic Directory Consent",
+ "naming_rule": "Random",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "Clinic Admin",
+   "read": 1,
+   "report": 1,
+   "print": 1
+  },
+  {
+   "role": "System Manager",
+   "read": 1,
+   "report": 1,
+   "print": 1
+  }
+ ],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "published_name",
+ "track_changes": 1
+}
