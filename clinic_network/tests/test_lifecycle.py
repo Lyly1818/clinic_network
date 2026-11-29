@@ -90,12 +90,17 @@ def forget_side_effects() -> None:
 	queue.clear()
 	queue.extend(kept)
 	if log := getattr(frappe.local, "_realtime_log", None):
-		log[:] = [p for p in log if p.get("event") != "clinic_lifecycle_test"]
+		log[:] = [params for params in log if params[0] != "clinic_lifecycle_test"]
 
 
 def realtime_for(company) -> int:
 	log = getattr(frappe.local, "_realtime_log", None) or []
-	return sum(1 for params in log if (params.get("message") or {}).get("company") == company)
+	# each entry is [event, message, room]
+	return sum(
+		1
+		for event, message, _room in log
+		if event == "clinic_lifecycle_test" and message["company"] == company
+	)
 
 
 @contextmanager
@@ -383,6 +388,7 @@ class TestConcurrency(IntegrationTestCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
+		ensure_master_key()
 		cls.company = make_company("Lifecycle Concurrency Clinic (Test)", "LCCT")
 
 	def setUp(self):
@@ -534,7 +540,7 @@ class TestChangeStatusEndpoint(LifecycleTestCase):
 		self.assertEqual(lifecycle.status_of(self.one), "Active")
 		self.assertEqual(events(self.one)[-1].source, "Platform Admin")
 		with self.assertRaises(lifecycle.IllegalTransition):
-			self.call(self.f.platform, "Archived")
+			self.call(self.f.platform, "Archived", expected_from="Active")
 
 	def test_endpoint_is_whitelisted(self):
 		self.assertIn(lifecycle.change_status, frappe.whitelisted)
@@ -814,14 +820,15 @@ class TestDailyJob(LifecycleTestCase):
 		for company in (self.one, self.two):
 			lifecycle.payment_failed(company, "synthetic")
 		FAIL_FOR.add(self.one)
-		logged_before = set(error_logs(self.one))
+		logged_before = {company: set(error_logs(company)) for company in (self.one, self.two)}
 		with listener("clinic_network.tests.test_lifecycle.failing_listener"):
 			with freeze_time(add_days(today(), 14)):
 				lifecycle.daily()
 		self.assertEqual(lifecycle.status_of(self.one), "Past due")
 		self.assertEqual(lifecycle.status_of(self.two), "Suspended")
-		self.assertEqual(len(set(error_logs(self.one)) - logged_before), 1, "one new Error Log for it")
-		self.assertFalse(error_logs(self.two))
+		new_logs = {company: set(error_logs(company)) - logged_before[company] for company in logged_before}
+		self.assertEqual(len(new_logs[self.one]), 1, "one new Error Log for the failing clinic")
+		self.assertFalse(new_logs[self.two], "none for the other one")
 
 	def test_failed_account_sends_nothing_and_the_others_still_do(self):
 		"""The daily job commits after a failed account: its undone transition must not send the
