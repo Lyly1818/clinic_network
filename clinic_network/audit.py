@@ -18,7 +18,7 @@ from frappe.utils.synchronization import filelock
 
 from clinic_network import crypto
 
-ACTIONS = ("read", "print", "export", "api_read", "cross_clinic")
+ACTIONS = ("read", "print", "export", "api_read", "cross_clinic", "staff")
 DIGEST_FIELDS = (
 	"name",
 	"company",
