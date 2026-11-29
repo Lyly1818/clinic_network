@@ -193,27 +193,47 @@ clinic; pending claims expire after `domain_claim_days` (7).
   are told the clinic has no address. A lookup that fails (timeout) never withdraws a domain in
   those days: only a definite "no record", or the 14 days without any answer.
 - **A domain that stops verifying may have changed hands, and its mail with it.** A
-  set-password link sent to a mailbox on it would work on any host where its user may sign in. So:
+  set-password or sign-in link sent to a mailbox on it would work on any host where its user may
+  sign in. So:
   - `domains.suspect_domains()` are the verified domains that have stopped verifying, from the
     first failed daily check (record missing, or no answer while the control lookup succeeds)
-    until they verify again, plus the domains withdrawn for it (**Clinic Reset Hold**, platform
-    scope, created at every withdrawal by the daily job). A Platform Admin deletes a hold once the
-    addresses are changed or confirmed; nothing else lifts it. A domain the clinic's admin removes
-    with `remove_domain` gets no hold.
-  - While a user's address is on a suspect domain or a subdomain of it (`passwords.held_domain`;
-    users of any clinic), no set-password link is made for them: Forgot Password answers as
-    always and sends nothing; a caller that needs the link (an invitation's welcome email,
-    `activate`) gets an error; `update_password` refuses a key issued earlier; and no activation
-    mail is sent (`resend_activation` is refused, a build fails). The Platform Admins are told on
-    the first failed check, with the number of users, to change those addresses if the domain has
+    until they verify again, plus the domains with a **Clinic Reset Hold** (platform scope). A
+    hold is created, and the Platform Admins told, when a domain's claim goes while it doesn't
+    verify (the daily job's withdrawal, the clinic admin's `remove_domain`, a deletion in the
+    desk: `Clinic Domain Claim.on_trash`), and when a domain verifies again after failing for more
+    than 72 hours or after its last days began (its record's value is public, so its
+    reappearance doesn't show who holds the domain). A Platform Admin deletes a hold once the
+    addresses are changed or confirmed; nothing else lifts it. A domain that verifies when it is
+    removed gets no hold.
+  - **No email at all** goes to an address on a suspect domain or a subdomain of it, whatever
+    sends it: `Email Queue.before_insert` (`domains.hold_mail`) drops those recipients, and an
+    email left without any is kept as an error. This covers set-password and sign-in links,
+    one-time codes, notifications and reports, for users of any clinic. Emails queued before the
+    domain became suspect are not recalled.
+  - On top of that, for such a user (`passwords.held_domain`) no set-password link is made:
+    Forgot Password answers as always and sends nothing; a caller that needs the link (an
+    invitation's welcome email, `activate`) gets an error; `update_password` refuses a key issued
+    earlier; no activation mail is sent (`resend_activation` is refused, a build fails); and
+    Frappe's "Login with email link" makes no key and refuses one issued earlier
+    (`passwords.send_login_link`, `passwords.login_via_key`). The Platform Admins are told on the
+    first failed check, with the number of users, to change those addresses if the domain has
     changed hands.
   - Emails about the domain never go to an admin whose own mailbox is on it; the Platform Admins
     are told how many were left out. A primary contact who is no longer a member of the clinic
     gets nothing.
-  - On the first of an **only** domain's last 7 days, and again at its withdrawal, every session
-    of the clinic's members (staff and portal clients) is ended and their API keys are removed:
-    neither is tied to a host, so a cookie or key sent to whoever holds the domain would work on
-    any address of the clinic. Members sign in again; integrations need new keys.
+  - On the first of an **only** domain's last 7 days, and at the withdrawal of an only or a
+    **primary** domain, every session of the clinic's members (staff and portal clients) is ended,
+    their API keys are removed, their OAuth bearer tokens are revoked and their unused OAuth
+    authorization codes invalidated: none is tied to a host, so one sent to whoever holds the
+    domain would work on any address of the clinic. Members sign in again; integrations need new
+    keys. Sessions are deleted inside the transaction (Frappe's `clear_sessions` commits), and
+    their cache entries are removed again after the commit, so a request in flight can't put one
+    back. The withdrawal of a second, non-primary domain signs nobody out.
+  - A support grant (specs/008) can't be approved for a clinic without a platform subdomain: it
+    could not be used, and would start working unasked when a withdrawal gives the clinic one.
+- **Resolver errors**: `txt_records` turns every error other than a definite "no such name" or
+  "no TXT record" into `DnsLookupFailed` (also an error raised by a `clinic_dns_resolver` hook), so
+  an unexpected error counts as "no answer" instead of leaving the domain trusted.
 - On verification, `domains.request_certificate(domain)` is queued after commit.
 
 ### TLS adapter (hook point)

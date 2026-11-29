@@ -788,28 +788,41 @@ class TestProvisioning(ProvisioningCase):
 
 	def test_a_lost_transaction_costs_one_chunk_and_the_job_goes_on(self):
 		# A deadlock undoes the whole transaction: the chunk so far. The earlier chunks are
-		# committed and the later ones still run. (The loss is simulated: a real one would end the
-		# test's own transaction.)
+		# committed and the later ones still run. Here a savepoint stands for each commit, and the
+		# "deadlock" rolls back to the last one, as the server would to the transaction's start.
 		with mailbox() as box:
-			_first, lost, third, fourth = (
+			done, undone, lost, later = (
 				self.held(box, email=f"{i}-{unique_slug()}@lost.example") for i in range(4)
 			)
-		release = provisioning._release
+		names, release, chunk_start = [done, undone, lost, later], provisioning._release, "chunk_start"
+
+		def commit():
+			frappe.db.savepoint(chunk_start)
 
 		def deadlock_on_one(doc):
 			if doc.name == lost:
+				frappe.db.rollback(save_point=chunk_start)
 				raise transaction.TransactionLost(rolled_back=True)
 			return release(doc)
 
 		before = len(self.bulk_notices())
-		with mailbox(), set_user(self.f.platform), patch.object(provisioning, "RELEASE_CHUNK", 2):
-			with patch.object(provisioning, "_release", side_effect=deadlock_on_one):
-				bulk_release(email_domain="lost.example")
-		self.assertEqual((self.status(third), self.status(fourth)), ("Released", "Released"))
-		self.assertEqual(self.status(lost), "Held")
+		with mailbox(), set_user(self.f.platform), patch.object(provisioning, "RELEASE_CHUNK", 1):
+			provisioning._release_chunk([done])  # an earlier chunk, committed for good
+		commit()
+		with (
+			mailbox(),
+			set_user(self.f.platform),
+			patch.object(provisioning, "RELEASE_CHUNK", 2),
+			patch.object(provisioning, "_commit", side_effect=commit),
+			patch.object(provisioning, "_release", side_effect=deadlock_on_one),
+		):
+			provisioning.release_held_job(names=names[1:], requested_by=self.f.platform)
+		self.assertEqual(self.status(done), "Released")  # committed before the loss
+		self.assertEqual((self.status(undone), self.status(lost)), ("Held", "Held"))  # the lost chunk
+		self.assertEqual(self.status(later), "Released")  # the job went on
 		notices = self.bulk_notices()
 		self.assertEqual(len(notices), before + 1)
-		self.assertIn("2 released, 2 left alone", notices[0])  # the lost chunk's first row isn't counted
+		self.assertIn("1 released, 2 left alone", notices[0])
 
 	def test_a_transaction_that_cannot_be_rolled_back_ends_the_job(self):
 		# The connection is gone: the transaction is lost and even the rollback fails. Nothing more

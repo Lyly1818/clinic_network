@@ -13,6 +13,8 @@ import ipaddress
 import re
 import time
 import unicodedata
+from email.utils import parseaddr
+from functools import partial
 
 import frappe
 from frappe import _
@@ -72,7 +74,7 @@ def normalise(domain: str | None) -> str:
 
 def on_domain(address: str | None, domain: str) -> bool:
 	"""Whether an email address's mailbox is on `domain` or on a subdomain of it."""
-	host = normalise((address or "").rsplit("@", 1)[-1])
+	host = normalise(parseaddr(address or "")[1].rsplit("@", 1)[-1])
 	return host == domain or host.endswith("." + domain)
 
 
@@ -154,19 +156,25 @@ def verification_token(company: str, domain: str) -> str:
 
 
 def txt_records(name: str) -> list[str]:
-	"""TXT values at `name`: the last `clinic_dns_resolver` hook, or dnspython."""
+	"""TXT values at `name`: the last `clinic_dns_resolver` hook, or dnspython. A definite "no such
+	name" or "no TXT record" is an empty list. Anything else that goes wrong, whatever the error,
+	is DnsLookupFailed: an error nobody expected must not leave a domain trusted for ever."""
 	if resolver := frappe.get_hooks("clinic_dns_resolver"):
-		return list(frappe.get_attr(resolver[-1])(name))
-	import dns.exception
+		try:
+			return list(frappe.get_attr(resolver[-1])(name))
+		except DnsLookupFailed:
+			raise
+		except Exception as e:
+			raise DnsLookupFailed(name) from e
 	import dns.resolver
 
 	try:
 		answers = dns.resolver.resolve(name, "TXT", lifetime=5)
+		return [b"".join(r.strings).decode(errors="replace") for r in answers]
 	except dns.resolver.NXDOMAIN, dns.resolver.NoAnswer:
 		return []
-	except (dns.resolver.NoNameservers, dns.exception.Timeout) as e:
+	except Exception as e:
 		raise DnsLookupFailed(name) from e
-	return [b"".join(r.strings).decode(errors="replace") for r in answers]
 
 
 def _record_published(company: str, domain: str) -> bool:
@@ -482,6 +490,10 @@ def _recheck(name: str, platform_dns_answers) -> None:
 	claim = frappe.get_doc(CLAIM, name)
 	was_failing = _failing(claim)
 	now = now_datetime()
+	long_ago = add_to_date(now, hours=-RECHECK_GRACE_HOURS)
+	failed_for_long = bool(claim.withdrawal_due_since) or any(
+		since and get_datetime(since) <= long_ago for since in (claim.failing_since, claim.unreachable_since)
+	)
 	claim.last_checked_on = now
 	try:
 		published = _record_published(claim.company, claim.domain)
@@ -507,6 +519,10 @@ def _recheck(name: str, platform_dns_answers) -> None:
 	if published:
 		claim.update({"failures": 0, "failing_since": None, "withdrawal_due_since": None})
 		_save(claim)
+		if failed_for_long:
+			# The record's value is public (passive DNS): after days of failing, its reappearance
+			# doesn't show who holds the domain. Its mail stays on hold until a person has looked.
+			_hold_set_password_links(claim.domain, claim.company, _RECOVERED)
 		return
 	claim.failures = cint(claim.failures) + 1
 	claim.failing_since = claim.failing_since or now
@@ -580,19 +596,19 @@ def _withdraw(claim, unreachable: bool = False) -> None:
 	only = bool(held and not others)
 	if only and not _last_days_over(claim, unreachable):
 		return
-	subdomain = None
+	subdomain, was_primary = None, False
 	if held:
-		was_primary = frappe.db.get_value("Clinic Domain", claim.domain, "is_primary")
+		was_primary = bool(frappe.db.get_value("Clinic Domain", claim.domain, "is_primary"))
 		if only:
 			subdomain = _assign_platform_subdomain(claim.company)
 		_delete("Clinic Domain", claim.domain)
 		primary = subdomain or (was_primary and _primary_after_withdrawal(claim.company))
 		if primary:
 			_make_primary(frappe.get_doc("Clinic Domain", primary))
-	_delete(CLAIM, claim.name)
-	on_hold = _hold_set_password_links(claim.domain, claim.company)
-	if only:
-		# again (as on the first of the last days), before anyone is told the clinic's new address
+	_delete(CLAIM, claim.name)  # its on_trash keeps the domain's mail on hold (hold_on_removal)
+	if only or was_primary:
+		# The clinic's sessions were on this host. For an only domain: again (as on the first of
+		# its last days), before anyone is told the clinic's new address.
 		_end_access(claim.company)
 	if unreachable:
 		reason = _("{0} was removed from your clinic: its DNS no longer answers.")
@@ -615,21 +631,12 @@ def _withdraw(claim, unreachable: bool = False) -> None:
 		claim.domain, claim.company
 	)
 	if only and subdomain:
-		withdrawn += " " + _(
-			"It was the clinic's only domain: the clinic is now at {0}; sessions and API keys were ended."
-		).format(subdomain)
+		withdrawn += " " + _("It was the clinic's only domain: the clinic is now at {0}.").format(subdomain)
 	elif only:
 		withdrawn += " " + _("It was the clinic's only domain: the clinic has no address now. Add one.")
+	if only or was_primary:
+		withdrawn += " " + _("Its members' sessions, API keys and OAuth tokens were ended.")
 	notify_platform_admins(withdrawn + _not_emailed(withheld, claim.domain), "Company", claim.company)
-	notify_platform_admins(
-		_(
-			"Set-password links, invitations and activation mail stay on hold for addresses on {0}"
-			" ({1} users today): its mail may be in other hands. Change those addresses, or delete its"
-			" Clinic Reset Hold once they are confirmed."
-		).format(claim.domain, on_hold),
-		RESET_HOLD,
-		claim.domain,
-	)
 
 
 def _not_emailed(withheld: int, domain: str) -> str:
@@ -640,20 +647,70 @@ def _not_emailed(withheld: int, domain: str) -> str:
 	)
 
 
-def _hold_set_password_links(domain: str, company: str) -> int:
-	"""Keep a withdrawn domain among suspect_domains() after its claim is gone, until a Platform
-	Admin deletes the Clinic Reset Hold. Returns how many enabled users that holds today."""
-	if not frappe.db.exists(RESET_HOLD, domain):
-		hold = {"doctype": RESET_HOLD, "domain": domain, "company": company, "withdrawn_on": now_datetime()}
-		frappe.get_doc(hold).insert()
-	return _users_on(domain)
+_WITHDRAWN, _RECOVERED = "withdrawn", "recovered"
+
+
+def _hold_set_password_links(domain: str, company: str, why: str = _WITHDRAWN) -> None:
+	"""Keep a domain among suspect_domains() although its claim is gone, or verifies again after
+	days of failing, until a Platform Admin deletes the Clinic Reset Hold. They are told once."""
+	if frappe.db.exists(RESET_HOLD, domain):
+		return
+	hold = {"doctype": RESET_HOLD, "domain": domain, "company": company, "withdrawn_on": now_datetime()}
+	hold = frappe.get_doc(hold)
+	# The scheduler, or the clinic admin whose removal of a failing domain must not lift the hold.
+	hold.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	if why == _RECOVERED:
+		told = _(
+			"{0} ({1}) verifies again after days of failing. Its record is public, so that doesn't show"
+			" who holds the domain: mail to addresses on it ({2} users today) stays on hold. Check the"
+			" domain with the clinic, then delete its Clinic Reset Hold."
+		)
+	else:
+		told = _(
+			"{0} was taken off {1} while it no longer verified: its mail may be in other hands. Mail to"
+			" addresses on it ({2} users today) stays on hold. Change those addresses, or delete its"
+			" Clinic Reset Hold once they are confirmed."
+		)
+	notify_platform_admins(told.format(domain, company, _users_on(domain)), RESET_HOLD, domain)
+
+
+def hold_on_removal(claim) -> None:
+	"""Clinic Domain Claim.on_trash: however a verified domain's claim goes (the daily job's
+	withdrawal, the clinic admin's `remove_domain`, a deletion in the desk), a domain that no longer
+	verifies stays among suspect_domains(). Otherwise tidying up a dead domain would reopen Forgot
+	Password for its mailboxes. A domain that verifies at that moment gets no hold."""
+	if claim.status != CLAIM_VERIFIED:
+		return
+	if not _failing(claim):
+		try:
+			if _record_published(claim.company, claim.domain):
+				return
+		except DnsLookupFailed:
+			pass  # no answer is no proof either
+	_hold_set_password_links(claim.domain, claim.company)
+
+
+def hold_mail(doc, method=None) -> None:
+	"""Email Queue.before_insert: no email at all goes to an address on a suspect domain, whatever
+	sends it (set-password and sign-in links, one-time codes, notifications, reports). If nobody is
+	left, the email is kept as an error instead of being sent to no one."""
+	suspect = suspect_domains()
+	if not suspect or not doc.recipients:
+		return
+	kept = [row for row in doc.recipients if not any(on_domain(row.recipient, domain) for domain in suspect)]
+	if len(kept) == len(doc.recipients):
+		return
+	doc.set("recipients", kept)
+	if not kept:
+		doc.status = "Error"
+		doc.error = "Not sent: every recipient's address is on a clinic domain that no longer verifies."
 
 
 def _end_access(company: str) -> None:
-	"""End every session and remove every API key of the clinic's members (staff and portal
-	clients). Neither is tied to a host: a cookie or key that a browser or an integration sent to
-	whoever now holds the clinic's only domain (an old bookmark, a configured URL) would work on
-	any address of the clinic. Members sign in again; integrations need new keys."""
+	"""End every session, API key and OAuth token of the clinic's members (staff and portal
+	clients). None of them is tied to a host: a cookie, key or token that a browser or an
+	integration sent to whoever now holds the clinic's domain (an old bookmark, a configured URL)
+	would work on any address of the clinic. Members sign in again; integrations need new keys."""
 	from frappe.utils.password import remove_encrypted_password
 
 	members = set(
@@ -665,12 +722,16 @@ def _end_access(company: str) -> None:
 		)
 	members = sorted(members)
 	for start in range(0, len(members), 500):
-		_end_sessions(members[start : start + 500])
-	for user in frappe.get_all(
-		"User", filters={"name": ["in", members or [""]], "api_key": ["is", "set"]}, pluck="name"
-	):
-		frappe.db.set_value("User", user, "api_key", None)
-		remove_encrypted_password("User", user, "api_secret")
+		chunk = members[start : start + 500]
+		_end_sessions(chunk)
+		tokens = {"user": ["in", chunk], "status": "Active"}
+		frappe.db.set_value("OAuth Bearer Token", tokens, "status", "Revoked")
+		codes = {"user": ["in", chunk], "validity": "Valid"}
+		frappe.db.set_value("OAuth Authorization Code", codes, "validity", "Invalid")
+		keyed = {"name": ["in", chunk], "api_key": ["is", "set"]}
+		for user in frappe.get_all("User", filters=keyed, pluck="name"):
+			frappe.db.set_value("User", user, "api_key", None)
+			remove_encrypted_password("User", user, "api_secret")
 
 
 def _end_sessions(users: list[str]) -> None:
@@ -681,8 +742,15 @@ def _end_sessions(users: list[str]) -> None:
 	if not stored:
 		return
 	frappe.qb.from_(table).delete().where(table.user.isin(users)).run()
-	# Safe before the commit: if the transaction is rolled back, the rows are still there and the
-	# sessions are simply read from the database again.
+	# Now, and again after the commit. A request in flight still reads the row until the delete is
+	# committed, and then writes the session back into the cache, where it would live on. If the
+	# transaction is rolled back instead, the rows are still there, the callback is dropped
+	# (transaction.atomic) and the sessions are simply read from the database again.
+	_drop_cached_sessions(stored)
+	frappe.db.after_commit.add(partial(_drop_cached_sessions, stored))
+
+
+def _drop_cached_sessions(stored: list[str]) -> None:
 	for sid_hash in stored:
 		frappe.cache.hdel("session", sid_hash)
 
@@ -722,8 +790,8 @@ def _last_days_over(claim, unreachable: bool) -> bool:
 	withheld = email_clinic_admins(claim.company, subject, f"{notice} {record}", claim.domain)
 	told = _(
 		"{0} no longer verifies and is the only domain of {1}. The clinic was told, and its members'"
-		" sessions and API keys were ended; unless its record is published again, the domain is"
-		" withdrawn in {2} days."
+		" sessions, API keys and OAuth tokens were ended; unless its record is published again, the"
+		" domain is withdrawn in {2} days."
 	).format(claim.domain, claim.company, ONLY_DOMAIN_GRACE_DAYS)
 	notify_platform_admins(told + _not_emailed(withheld, claim.domain), "Company", claim.company)
 	return False
@@ -757,16 +825,9 @@ def _assign_platform_subdomain(company: str) -> str | None:
 	if not slug:
 		frappe.throw(_("No platform address could be found for {0}.").format(company))
 	host = f"{slug}.{base}"
-	frappe.get_doc(
-		{
-			"doctype": "Clinic Domain",
-			"domain": host,
-			"company": company,
-			"is_primary": 0,
-			"dns_verified": 1,
-			"tls_status": TLS_ACTIVE,
-		}
-	).insert()
+	subdomain = {"doctype": "Clinic Domain", "domain": host, "company": company, "tls_status": TLS_ACTIVE}
+	# the scheduler, or a Platform Admin running the daily check by hand (who may create domains)
+	frappe.get_doc({**subdomain, "is_primary": 0, "dns_verified": 1}).insert()
 	return host
 
 

@@ -132,3 +132,37 @@ def update_password(
 	return upstream.update_password(
 		new_password, logout_all_sessions=logout_all_sessions, key=key, old_password=old_password
 	)
+
+
+# Reviewed guest endpoints (specs/003, review of the domain hold): the same guest methods upstream
+# exposes ("Login with email link"); each only adds a refusal before calling upstream unchanged.
+@frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
+def send_login_link(email: str):
+	"""override_whitelisted_methods: no sign-in link, and no key, for an address on a clinic domain
+	that stopped verifying (`held_domain`). The key in that email signs its user in, with no
+	password, on any host where they may sign in. Upstream's silent answer either way."""
+	from frappe.www import login as upstream
+
+	if held_domain(email):
+		return None
+	return upstream.send_login_link(email)
+
+
+@frappe.whitelist(allow_guest=True, methods=["GET"])  # nosemgrep: guest-whitelisted-method
+def login_via_key(key: str):
+	"""override_whitelisted_methods: a sign-in key sent before its user's domain stopped verifying
+	is refused (and spent), with upstream's answer for an invalid key."""
+	from frappe.www import login as upstream
+
+	cache_key = f"one_time_login_key:{key}"
+	email = frappe.cache.get_value(cache_key)
+	if email and held_domain(email):
+		frappe.cache.delete_value(cache_key)
+		frappe.respond_as_web_page(
+			_("Not Permitted"),
+			_("The link you trying to login is invalid or expired."),
+			http_status_code=403,
+			indicator_color="red",
+		)
+		return None
+	return upstream.login_via_key(key)

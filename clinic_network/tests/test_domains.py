@@ -17,6 +17,7 @@ from clinic_network.tests.fixtures import grant_clinic, make_two_clinics, make_u
 from clinic_network.tests.provisioning_helpers import PLATFORM_DOMAIN, configure, confirmed_signup, mailbox
 
 RECORDS: dict[str, list[str]] = {}
+REAL_TXT_RECORDS = domains.txt_records  # DomainCase replaces it with fake_txt
 CLAIM = "Clinic Domain Claim"
 HOLD = "Clinic Reset Hold"
 PASSWORD = "Synthetic-Domain-Pass-4-Tests!"
@@ -24,6 +25,11 @@ PASSWORD = "Synthetic-Domain-Pass-4-Tests!"
 
 def fake_txt(name):
 	return list(RECORDS.get(name, []))
+
+
+def broken_resolver(name):
+	"""A `clinic_dns_resolver` hook with a bug."""
+	raise KeyError("synthetic resolver bug")
 
 
 def domains_unreachable(name):
@@ -272,6 +278,11 @@ class TestVerification(DomainCase):
 
 class TestRecheck(DomainCase):
 	def test_lapsed_domain_is_withdrawn_after_the_grace_period(self):
+		self.undo_afterwards()
+		for other in frappe.get_all("Clinic Domain", filters={"company": self.f.A.company}, pluck="name"):
+			if domains.platform_label(other):  # another module's fixture: this clinic has none here
+				frappe.db.set_value("Clinic Domain", other, "dns_verified", 0)
+		staff = self.session_of(self.f.A.staff)
 		domain = self.verified("lapse")
 		with patch.object(domains, "_issuer", return_value=lambda d: "Active"):
 			domains.request_certificate(domain)  # primary now
@@ -286,6 +297,9 @@ class TestRecheck(DomainCase):
 		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
 		self.assertFalse(frappe.db.exists(CLAIM, claim))
 		self.assertEqual(frappe.db.get_value("Clinic Domain", self.f.A.domain, "is_primary"), 1)
+		# it was the clinic's primary domain: most sessions were on it, and may have been sent to
+		# whoever holds it now
+		self.assertFalse(self.has_session(staff))
 		for user in (self.admin_a, self.f.platform):  # the clinic, and the platform (nginx, certificate)
 			with self.subTest(user=user):
 				self.assertTrue(
@@ -482,6 +496,7 @@ class TestRecheck(DomainCase):
 			(0, None, None),
 		)
 		self.assertTrue(frappe.db.exists("Clinic Domain", domain))
+		self.assertIn(domain, domains.suspect_domains())  # its mail stays on hold: see the next test
 
 	def test_an_only_domain_is_withdrawn_even_when_no_subdomain_can_be_given(self):
 		# No platform domain is configured: the clinic is left without an address (a Platform Admin
@@ -624,12 +639,199 @@ class TestRecheck(DomainCase):
 		# a clinic that still has its platform subdomain: Forgot Password works there all along
 		self.undo_afterwards()
 		domain = self.verified("lapse-hold")
+		staff = self.session_of(self.f.A.staff)
 		claim = frappe.db.get_value(CLAIM, {"domain": domain}, "name")
 		RECORDS.clear()
 		self.overdue(claim)
 		domains.recheck_verified()
 		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
 		self.assertTrue(frappe.db.exists(HOLD, domain))
+		self.assertTrue(self.has_session(staff))  # not the primary domain: nobody is signed out
+
+	def test_removing_a_domain_that_no_longer_verifies_keeps_its_mailboxes_on_hold(self):
+		# Tidying up a dead second domain must not reopen Forgot Password for its mailboxes.
+		self.undo_afterwards()
+		failing, lapsed, healthy = self.verified("gone-a"), self.verified("gone-b"), self.verified("kept")
+		exposed = self.on_the_domain(failing)
+		saved = dict(RECORDS)
+		del RECORDS[domains.txt_name(failing)]
+		domains.recheck_verified()  # `failing` has failed a check
+		del RECORDS[domains.txt_name(lapsed)]  # `lapsed` stopped verifying since the last check
+		with set_user(self.admin_a):
+			for domain in (failing, lapsed, healthy):
+				domains.remove_domain(domain)
+		self.assertEqual(passwords.held_domain(exposed), failing)
+		self.assertTrue(frappe.db.exists(HOLD, failing))
+		self.assertTrue(frappe.db.exists(HOLD, lapsed))
+		self.assertFalse(frappe.db.exists(HOLD, healthy))  # it verified when it was removed
+		self.assertTrue(any("on hold" in subject for subject in self.notices(self.f.platform, failing)))
+		RECORDS.update(saved)
+
+	def test_deleting_a_failing_claim_in_the_desk_keeps_the_hold(self):
+		self.undo_afterwards()
+		domain = self.verified("desk")
+		claim = frappe.db.get_value(CLAIM, {"domain": domain}, "name")
+		RECORDS.clear()
+		domains.recheck_verified()
+		with set_user(self.f.platform):
+			frappe.delete_doc(CLAIM, claim)
+		self.assertIn(domain, domains.suspect_domains())
+
+	def test_a_domain_that_verifies_again_after_days_stays_on_hold(self):
+		# The record's value is public (passive DNS): whoever registered the lapsed domain can
+		# publish it again. After days of failing, its reappearance proves nothing.
+		self.undo_afterwards()
+		domain = self.verified("copied")
+		exposed = self.on_the_domain(domain)
+		claim = frappe.db.get_value(CLAIM, {"domain": domain}, "name")
+		saved = dict(RECORDS)
+		RECORDS.clear()
+		domains.recheck_verified()
+		days_ago = add_to_date(now_datetime(), hours=-(domains.RECHECK_GRACE_HOURS + 8))
+		frappe.db.set_value(CLAIM, claim, "failing_since", days_ago)
+		RECORDS.update(saved)
+		domains.recheck_verified()  # the record is back
+		self.assertEqual(frappe.db.get_value(CLAIM, claim, ["failures", "failing_since"]), (0, None))
+		self.assertTrue(frappe.db.exists("Clinic Domain", domain))  # still the clinic's domain
+		self.assertEqual(passwords.held_domain(exposed), domain)  # but its mail stays on hold
+		self.assertTrue(frappe.db.exists(HOLD, domain))
+		told = self.notices(self.f.platform, domain)
+		self.assertTrue(any("verifies again" in subject for subject in told), told)
+
+	def test_mail_to_a_suspect_domain_is_dropped_wherever_it_comes_from(self):
+		# One place for every email the site sends: notifications, sign-in links, one-time codes.
+		self.undo_afterwards()
+		domain = self.verified("queue")
+		RECORDS.clear()
+		domains.recheck_verified()
+
+		def queued(*recipients):
+			mail = {"doctype": "Email Queue", "sender": "noreply@platform.test", "message": "Synthetic"}
+			rows = [{"recipient": recipient} for recipient in recipients]
+			doc = frappe.get_doc({**mail, "recipients": rows}).insert(ignore_permissions=True)
+			return doc, [row.recipient for row in doc.recipients]
+
+		_doc, kept = queued(f"reception@{domain}", "other@elsewhere.example", f"Dr X <x@mail.{domain}>")
+		self.assertEqual(kept, ["other@elsewhere.example"])
+		doc, kept = queued(f"reception@{domain}")
+		self.assertEqual(kept, [])
+		self.assertEqual(doc.status, "Error")  # nothing left to send
+
+	def test_no_sign_in_link_by_email_for_a_suspect_domain(self):
+		# Frappe's "Login with email link": the key in the email signs its user in on any host
+		# where they may sign in, with no password.
+		self.undo_afterwards()
+		domain = self.verified("link")
+		exposed = self.on_the_domain(domain)
+		overrides = frappe.get_hooks("override_whitelisted_methods")
+		for upstream in ("send_login_link", "login_via_key"):
+			self.assertEqual(
+				overrides[f"frappe.www.login.{upstream}"], [f"clinic_network.passwords.{upstream}"]
+			)
+		key = frappe.generate_hash()
+		frappe.cache.set_value(f"one_time_login_key:{key}", exposed, expires_in_sec=600)  # sent earlier
+		RECORDS.clear()
+		domains.recheck_verified()
+		with patch("frappe.www.login.send_login_link") as upstream_send:
+			passwords.send_login_link(exposed)
+			upstream_send.assert_not_called()
+			passwords.send_login_link(self.admin_a)
+			upstream_send.assert_called_once_with(self.admin_a)
+		with (
+			patch("frappe.www.login.login_via_key") as upstream_login,
+			patch("frappe.respond_as_web_page") as refused,
+		):
+			passwords.login_via_key(key)
+		upstream_login.assert_not_called()
+		self.assertEqual(refused.call_args.kwargs["http_status_code"], 403)
+		self.assertIsNone(frappe.cache.get_value(f"one_time_login_key:{key}"))  # and the key is spent
+
+	def test_a_resolver_error_counts_as_no_answer(self):
+		# An error nobody expected must not leave the domain trusted for ever.
+		import dns.resolver
+
+		with patch("dns.resolver.resolve", side_effect=dns.resolver.YXDOMAIN()):
+			with self.assertRaises(domains.DnsLookupFailed):
+				REAL_TXT_RECORDS("synthetic.example")
+		with patch("dns.resolver.resolve", side_effect=dns.resolver.NXDOMAIN()):
+			self.assertEqual(REAL_TXT_RECORDS("synthetic.example"), [])  # a definite "no such name"
+		hooks = frappe.get_hooks
+
+		def with_broken_resolver(hook=None, *args, **kwargs):
+			if hook == "clinic_dns_resolver":
+				return ["clinic_network.tests.test_domains.broken_resolver"]
+			return hooks(hook, *args, **kwargs)
+
+		with patch.object(frappe, "get_hooks", side_effect=with_broken_resolver):
+			with self.assertRaises(domains.DnsLookupFailed):
+				REAL_TXT_RECORDS("synthetic.example")
+
+	def test_a_platform_admin_can_run_the_daily_check_by_hand(self):
+		# Scheduled Job Type → Execute runs it as that person, who can't create these records
+		domain, claim = self.only_domain("by-hand")
+		RECORDS.clear()
+		self.overdue(claim)
+		over = add_to_date(now_datetime(), days=-(domains.ONLY_DOMAIN_GRACE_DAYS + 1))
+		frappe.db.set_value(CLAIM, claim, "withdrawal_due_since", over)
+		with set_user(self.f.platform), domain_mail():
+			domains.recheck_verified()
+		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
+		self.assertTrue(frappe.db.exists(HOLD, domain))
+		self.assertTrue(
+			frappe.get_all("Clinic Domain", filters={"company": self.f.A.company, "dns_verified": 1})
+		)
+
+	def test_an_ended_session_does_not_come_back_from_the_cache(self):
+		# A request in flight reads the row before the delete is committed and writes the session
+		# back into the cache: the cache entry is removed again once the commit has run.
+		self.undo_afterwards()
+		sid_hash = self.session_of(self.f.A.staff)
+		queued = len(frappe.db.after_commit)
+		domains._end_sessions([self.f.A.staff])
+		frappe.cache.hset("session", sid_hash, {"user": self.f.A.staff})  # the request in flight
+		after_commit = list(frappe.db.after_commit._functions)[queued:]
+		self.assertTrue(after_commit)
+		for callback in after_commit:
+			callback()
+			frappe.db.after_commit._functions.remove(callback)
+		self.assertIsNone(frappe.cache.hget("session", sid_hash))
+
+	def oauth_of(self, user):
+		"""(bearer token, authorization code) of `user` for a synthetic OAuth client."""
+		client = frappe.db.get_value("OAuth Client", {"app_name": "Synthetic client"}, "name")
+		if not client:
+			values = {
+				"app_name": "Synthetic client",
+				"scopes": "all",
+				"default_redirect_uri": "http://localhost",
+			}
+			client = frappe.get_doc(
+				{"doctype": "OAuth Client", **values, "redirect_uris": "http://localhost"}
+			)
+			client = client.insert().name
+		shared = {"client": client, "user": user, "scopes": "all"}
+		token = {"access_token": frappe.generate_hash(), "refresh_token": frappe.generate_hash()}
+		token = {**token, "expires_in": 3600, "status": "Active"}
+		token = frappe.get_doc({"doctype": "OAuth Bearer Token", **shared, **token})
+		code = {"authorization_code": frappe.generate_hash(), "validity": "Valid"}
+		code = frappe.get_doc({"doctype": "OAuth Authorization Code", **shared, **code})
+		return token.insert().name, code.insert().name
+
+	def test_a_failing_only_domain_revokes_the_clinics_oauth_tokens(self):
+		# an app a member authorised, pointed at the lapsed domain, sent its bearer token there too
+		domain, claim = self.only_domain("oauth")
+		(token, code), (other_token, other_code) = (
+			self.oauth_of(self.f.A.staff),
+			self.oauth_of(self.f.B.staff),
+		)
+		RECORDS.clear()
+		self.overdue(claim)
+		domains.recheck_verified()
+		self.assertTrue(frappe.db.exists("Clinic Domain", domain))
+		self.assertEqual(frappe.db.get_value("OAuth Bearer Token", token, "status"), "Revoked")
+		self.assertEqual(frappe.db.get_value("OAuth Authorization Code", code, "validity"), "Invalid")
+		self.assertEqual(frappe.db.get_value("OAuth Bearer Token", other_token, "status"), "Active")
+		self.assertEqual(frappe.db.get_value("OAuth Authorization Code", other_code, "validity"), "Valid")
 
 	def session_of(self, user) -> str:
 		"""A stored session of `user` (as frappe.sessions.Session.insert_session_record)."""

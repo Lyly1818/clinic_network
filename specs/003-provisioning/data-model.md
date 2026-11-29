@@ -61,14 +61,14 @@ the same domain; the Clinic Domain goes to the first that verifies.
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| domain | Data, unique | a clinic's own domain that the daily job withdrew; also the name |
-| company | Link Company | the clinic it was withdrawn from |
-| withdrawn_on | Datetime | |
+| domain | Data, unique | a clinic's own domain whose mail stays on hold; also the name |
+| company | Link Company | the clinic it belonged to |
+| withdrawn_on | Datetime | when the hold began (withdrawal, removal, or recovery after days of failing) |
 
 While a hold exists, the domain stays one of `domains.suspect_domains()` although its claim is
-gone: no set-password link, invitation or activation mail for a user whose email address is on it
-or on a subdomain of it. Created only by `domains`; Platform Admins and System Managers can read
-and delete it.
+gone or verifies again: no email, set-password link or sign-in link for an address on it or on a
+subdomain of it. Created only by `domains`; Platform Admins and System Managers can read and
+delete it.
 
 ## Healthcare Service Unit.is_virtual (new Custom Field, module Clinic Network)
 
