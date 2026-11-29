@@ -10,7 +10,10 @@ Internal to `clinic_network` (not part of `clinic_network.api`). Source spec: 3.
 | `clinic_network.provisioning.verify_signup` | POST | Guest | 10 / hour / IP (IPv6: /64) | `{"message": <text>}` |
 | `clinic_network.provisioning.retry` | POST | Platform Admin, System Manager | — | `None` (Held or Failed → Verified, queued) |
 | `clinic_network.provisioning.release` | POST | Platform Admin, System Manager | — | `None` (Held or Failed → Released, claims freed) |
-| `clinic_network.provisioning.release_held` | POST | Platform Admin, System Manager | — | number of Held signups released |
+| `clinic_network.provisioning.release_held(since, until, ip, email_domain, all)` | POST | Platform Admin, System Manager | — | number of Held signups released: those confirmed in a time window, from one network (an IP; IPv6 by /64) or with one email domain; every one only with an explicit `all=1` (no filter and no `all` is refused) |
+
+A released signer is emailed that the sign-up wasn't completed and to sign up again (best effort:
+the release doesn't depend on outgoing mail).
 | `clinic_network.provisioning.resend_activation` | POST | Platform Admin, System Manager | — | `None` (new activation link emailed; the old one stops working) |
 
 - **Off by default**: `signup_enabled` is 0 until a person switches it on.
@@ -54,6 +57,13 @@ Runs as Administrator. One transaction, holding the signup row lock. While it bu
 whole (`CommitDuringBuild`) instead of leaving part of a clinic committed. The guard puts itself
 back each time it fires, and the attempt fails even if the caller swallowed its error.
 
+**Scaling limit (upstream).** Every new Company makes ERPNext rebuild the whole site's Account
+tree (one UPDATE per account of every clinic; 97 per clinic with the Standard chart) with
+Frappe's commit-on-many-writes switched on. Past `max_writes_per_transaction` (200,000 by default,
+about 2,000 clinics) Frappe would commit inside `Company.insert`; the guard turns that into a
+failed signup. Raise that site setting well before, and treat the per-signup rebuild as a load to
+measure.
+
 Before building, the attempt is counted and that count committed. A signup whose job never
 finishes (a killed worker) is marked Failed after 3 attempts; `retry` starts the count again.
 
@@ -91,16 +101,21 @@ Platform Admin.
 - The token is 256 random bits (`secrets.token_urlsafe(32)`); only its SHA-256 is stored
   (`Clinic Signup.activation_hash`). It expires after `activation_days` (default 7) and works once.
 - `/clinic-activate?token=...` is a page with a button that POSTs the token, so a link scanner's
-  GET burns nothing. The page exists only on clinic hosts.
+  GET burns nothing. The page and the endpoint accept the token **only on the signup's own platform
+  subdomain**, not on the clinic's other hosts (its own domain's DNS is in other hands).
+- The token is compared again (`hmac.compare_digest`) once the signup's row is locked, so a
+  request that found the signup just before a resend can't use the replaced token.
 - `activate` checks the token, burns it, creates a fresh Frappe reset key for the admin and returns
   Frappe's set-password page to go to. Frappe's own expiry (`reset_password_link_expiry_duration`,
   20 minutes by default, unchanged) therefore starts at the click, not when the email was sent.
 - The link is always on the platform subdomain, never on a clinic's own domain (whoever controls
-  that domain's DNS would receive the token).
+  that domain's DNS would receive the token). The host comes from `passwords.platform_subdomain`
+  (the helper password-reset links use too); if the clinic has no verified platform subdomain,
+  nothing is sent: the build fails, and a resend is refused.
 - If the link expired or was lost, a Platform Admin sends a new one (`resend_activation`), as long
   as the admin still has no password.
 - Refused, all with "This link is invalid or has expired." and without burning the token: unknown,
-  used or expired token; a request host that isn't that clinic's address; a disabled user; a user
+  used or expired token; a request host that isn't that clinic's platform subdomain; a disabled user; a user
   who is no longer staff of that clinic (and only it); a user who already has a password.
 
 ### For listeners on the `Signup` lifecycle event (billing)
@@ -137,7 +152,13 @@ clinic; pending claims expire after `domain_claim_days` (7).
   subdomain becomes primary again, and the clinic's admins and the Platform Admins (nginx entry,
   certificate) are notified. The clinic must **keep the TXT record published** (the instructions
   say so). A lookup that fails either way (timeout, no name server: `domains.DnsLookupFailed`)
-  doesn't count. Domains a Platform Admin created by hand have no claim and aren't re-checked.
+  doesn't count, unless the domain's DNS gives no answer at all for 14 days (lame delegation,
+  SERVFAIL): then it is withdrawn too, and the clinic is told its DNS no longer answers. That
+  count runs only while a control lookup of the platform domain succeeds in the same run: an
+  outage of the platform's own resolver never counts against anyone. A domain that is the clinic's
+  **only** verified domain is never withdrawn: it is kept, the count starts again and Platform
+  Admins are told to contact the clinic. Domains a Platform Admin created by hand have no claim and
+  aren't re-checked.
 - On verification, `domains.request_certificate(domain)` is queued after commit.
 
 ### TLS adapter (hook point)

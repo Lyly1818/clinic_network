@@ -13,10 +13,10 @@
 | status | Select, read-only | Pending, Verified, Held, Provisioned, Failed, Expired, Released |
 | claimed_slug | Data, unique | set at confirmation |
 | company | Data, unique | Company name claimed at confirmation |
-| token_hash | Data, hidden | SHA-256 of the confirmation token; cleared at confirmation |
+| token_hash | Data, hidden, indexed | SHA-256 of the confirmation token; cleared at confirmation |
 | token_expires_on | Datetime | |
 | verified_on, provisioned_on | Datetime | |
-| activation_hash | Data, hidden | SHA-256 of the activation token; cleared when used |
+| activation_hash | Data, hidden, indexed | SHA-256 of the activation token; cleared when used |
 | activation_expires_on, activated_on | Datetime | |
 | attempts | Int | provisioning attempts |
 | error | Small Text | last failure (exception type and message) |
@@ -51,6 +51,7 @@ Desk (the endpoints and the job do). Autoname: hash.
 | status | Select | Pending, Verified |
 | last_checked_on | Datetime | hourly (pending) or daily (verified) check |
 | failures, failing_since | Int, Datetime | failed daily re-checks of a verified domain |
+| unreachable_since | Datetime | since when the domain's DNS has given no answer at all |
 
 Name: a hash of company and domain (one claim per clinic and domain). Several clinics may claim
 the same domain; the Clinic Domain goes to the first that verifies.

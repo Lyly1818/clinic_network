@@ -223,6 +223,15 @@ class TestActivationEndToEnd(EndToEndCase):
 
 		self.assert_refused(self.activate(self.f.A.domain, token))  # another clinic's address
 		self.assert_refused(self.activate(PLATFORM_DOMAIN, token))  # the platform's address
+		# the clinic's own custom domain: only the platform subdomain accepts the token
+		custom = f"www.{signup.slug}.example"
+		frappe.get_doc(
+			{"doctype": "Clinic Domain", "domain": custom, "company": company, "dns_verified": 1}
+		).insert()
+		frappe.db.commit()
+		self.assert_refused(self.activate(custom, token))
+		with without_built_assets():
+			self.assertEqual(self.request("get", "/clinic-activate", custom).status_code, 404)
 		self.assert_refused(self.activate(host, "x" * 43))  # a wrong token
 
 		expires = signup.activation_expires_on
@@ -248,14 +257,29 @@ class TestActivationEndToEnd(EndToEndCase):
 		frappe.db.commit()
 		self.assert_refused(self.activate(host, token))
 
-	def test_activation_page_exists_on_clinic_addresses_only(self):
+	def test_activation_page_exists_on_platform_subdomains_only(self):
+		_signup, host, _token = self.clinic()
 		with without_built_assets():
-			self.assertEqual(self.request("get", "/clinic-activate", self.f.A.domain).status_code, 200)
+			self.assertEqual(self.request("get", "/clinic-activate", host).status_code, 200)
+			self.assertEqual(self.request("get", "/clinic-activate", self.f.A.domain).status_code, 404)
 			self.assertEqual(self.request("get", "/clinic-activate", PLATFORM_DOMAIN).status_code, 404)
 			response = self.request(
-				"get", "/clinic-activate", self.f.A.domain, query_string={"token": '"><script>x()</script>'}
+				"get", "/clinic-activate", host, query_string={"token": '"><script>x()</script>'}
 			)
 		self.assertNotIn("<script>x()", response.get_data(as_text=True))
+
+	def test_a_token_replaced_while_the_request_waited_is_refused(self):
+		# A POST finds the signup by its old token; before it gets the row lock, a Platform Admin
+		# resends (new token). The old token must not work once the lock is held.
+		signup, host, old = self.clinic()
+		with mailbox():
+			provisioning._send_activation(signup, host)
+			provisioning._save(signup)
+		frappe.db.commit()
+		with patch.object(provisioning, "_signup_by_activation", return_value=signup.name):
+			self.assert_refused(self.activate(host, old))
+		frappe.db.rollback()
+		self.assertTrue(frappe.db.get_value("Clinic Signup", signup.name, "activation_hash"))  # not burned
 
 	def test_activation_is_rate_limited_per_ip(self):
 		statuses = [

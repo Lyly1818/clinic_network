@@ -1,0 +1,126 @@
+{
+ "actions": [],
+ "autoname": "field:company",
+ "creation": "2026-11-29 00:00:00.000000",
+ "description": "What the clinic publishes in the platform's public directory. Nothing is public until \"Show in Directory\" is ticked; never put patient information here.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "company",
+  "listed",
+  "display_name",
+  "specialty",
+  "column_break_1",
+  "location",
+  "virtual",
+  "languages",
+  "booking_link",
+  "providers_section",
+  "providers"
+ ],
+ "fields": [
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Clinic",
+   "options": "Company",
+   "read_only": 1,
+   "unique": 1,
+   "set_only_once": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "default": "0",
+   "description": "Show this clinic in the public directory (only while the clinic is in Trial or Active).",
+   "fieldname": "listed",
+   "fieldtype": "Check",
+   "label": "Show in Directory",
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "display_name",
+   "fieldtype": "Data",
+   "label": "Public Name",
+   "reqd": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "specialty",
+   "fieldtype": "Data",
+   "label": "Specialty"
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "For example a town or a neighbourhood.",
+   "fieldname": "location",
+   "fieldtype": "Data",
+   "label": "Location"
+  },
+  {
+   "default": "0",
+   "fieldname": "virtual",
+   "fieldtype": "Check",
+   "label": "Virtual"
+  },
+  {
+   "description": "Comma-separated, for example: English, French",
+   "fieldname": "languages",
+   "fieldtype": "Data",
+   "label": "Languages"
+  },
+  {
+   "description": "https:// only.",
+   "fieldname": "booking_link",
+   "fieldtype": "Data",
+   "label": "Booking Link",
+   "length": 500,
+   "options": "URL"
+  },
+  {
+   "fieldname": "providers_section",
+   "fieldtype": "Section Break",
+   "label": "Providers"
+  },
+  {
+   "fieldname": "providers",
+   "fieldtype": "Table",
+   "label": "Providers",
+   "options": "Clinic Directory Provider"
+  }
+ ],
+ "links": [],
+ "modified": "2026-11-29 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Clinic Directory Listing",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "System Manager",
+   "create": 1,
+   "delete": 1,
+   "read": 1,
+   "write": 1,
+   "report": 1,
+   "export": 1,
+   "print": 1
+  },
+  {
+   "role": "Clinic Admin",
+   "create": 1,
+   "read": 1,
+   "write": 1,
+   "report": 1,
+   "print": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "display_name",
+ "track_changes": 1
+}
