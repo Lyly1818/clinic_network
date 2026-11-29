@@ -39,6 +39,7 @@ bench --site test_site set-config clinic_master_key "$(python -c 'import base64,
 for app in "${apps[@]}"; do
 	bench --site test_site install-app "$app"
 done
+bench build
 bench --site test_site list-apps
 
 bench --site test_site set-config allow_tests true
