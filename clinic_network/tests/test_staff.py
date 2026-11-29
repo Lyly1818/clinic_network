@@ -437,8 +437,12 @@ class TestInvite(StaffCase):
 		with patch.object(staff, "MAILS_PER_ADDRESS_SITE", 2):
 			self.invite(email, admin=self.S.admin)
 			self.invite(email, admin=self.T.admin)
-			self.invite(email, admin=self.S.admin)
+			self.invite(email, admin=self.S.admin)  # refused by the site ceiling
 		self.assertEqual(len(self.box.to(email)), 2)
+		# the refused send used up neither counter: this clinic still has its full per-address cap
+		for _ in range(staff.MAILS_PER_ADDRESS - 1):
+			self.invite(email, admin=self.S.admin)
+		self.assertEqual(len(self.box.to(email)), 2 + staff.MAILS_PER_ADDRESS - 1)
 
 
 class TestAccept(StaffCase):
@@ -737,6 +741,30 @@ class TestMemberAccounts(StaffCase):
 		)
 		frappe.get_doc("User", member).save()  # the self-share still works
 
+	def test_the_patch_removes_shares_made_before_the_guard(self):
+		from clinic_network.patches.v2_0 import remove_clinic_member_user_shares
+
+		member, colleague = self.make_member(), self.make_member()
+		frappe.share.add("User", member, colleague, write=1)  # Administrator: as before this deploy
+		frappe.share.add("User", member, everyone=1)
+		outsider = make_user(new_email("outsider"), ["Website Manager"])  # in no clinic
+		frappe.share.add("User", outsider, colleague)
+		remove_clinic_member_user_shares.execute()
+		self.assertEqual(
+			frappe.get_all("DocShare", filters={"share_doctype": "User", "share_name": member}, pluck="user"),
+			[member],
+		)
+		self.assertIn(
+			colleague,
+			frappe.get_all(
+				"DocShare", filters={"share_doctype": "User", "share_name": outsider}, pluck="user"
+			),
+		)  # not a clinic member's account: left alone
+		self.assertIn(
+			"clinic_network.patches.v2_0.remove_clinic_member_user_shares",
+			frappe.get_file_items(frappe.get_app_path("clinic_network", "patches.txt")),
+		)
+
 	def test_deactivation_removes_shares_and_api_keys(self):
 		from frappe.core.doctype.user.user import generate_keys
 		from frappe.utils.password import get_decrypted_password
@@ -798,6 +826,11 @@ class TestPrimaryContact(StaffCase):
 			staff.set_roles(self.contact, ["Clinic Admin", "Physician"])  # keeping Clinic Admin: fine
 		self.assertTrue(frappe.db.get_value("User", self.contact, "enabled"))
 		self.assertIn("Clinic Admin", frappe.get_roles(self.contact))
+
+	def test_alerts_dont_go_through_another_features_private_helper(self):
+		with patch("clinic_network.domains._notify", side_effect=AssertionError("private helper")):
+			self.invite(roles=("Clinic Admin",))
+		self.assertEqual(len(self.alerts()), 1)
 
 	def test_the_primary_contact_is_told_of_admin_changes(self):
 		member = self.make_member()
