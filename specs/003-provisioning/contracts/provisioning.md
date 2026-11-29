@@ -226,9 +226,9 @@ clinic; pending claims expire after `domain_claim_days` (7).
     their API keys are removed, their OAuth bearer tokens are revoked and their unused OAuth
     authorization codes invalidated: none is tied to a host, so one sent to whoever holds the
     domain would work on any address of the clinic. Members sign in again; integrations need new
-    keys. Sessions are deleted inside the transaction (Frappe's `clear_sessions` commits), and
-    their cache entries are removed again after the commit, so a request in flight can't put one
-    back. The withdrawal of a second, non-primary domain signs nobody out.
+    keys. Sessions are deleted inside the transaction (Frappe's `clear_sessions` commits). Their
+    cache entries, and every cache entry of those users (a session can be in the cache only), are
+    removed then and again after the commit, so a request in flight can't put one back. The withdrawal of a second, non-primary domain signs nobody out.
   - A support grant (specs/008) can't be approved for a clinic without a platform subdomain: it
     could not be used, and would start working unasked when a withdrawal gives the clinic one.
 - **Resolver errors**: `txt_records` turns every error other than a definite "no such name" or

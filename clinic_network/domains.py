@@ -739,19 +739,24 @@ def _end_sessions(users: list[str]) -> None:
 	withdrawal permanent (and end the caller's savepoint)."""
 	table = frappe.qb.DocType("Sessions")
 	stored = frappe.qb.from_(table).select(table.sid).where(table.user.isin(users)).run(pluck=True)
-	if not stored:
-		return
-	frappe.qb.from_(table).delete().where(table.user.isin(users)).run()
-	# Now, and again after the commit. A request in flight still reads the row until the delete is
-	# committed, and then writes the session back into the cache, where it would live on. If the
-	# transaction is rolled back instead, the rows are still there, the callback is dropped
-	# (transaction.atomic) and the sessions are simply read from the database again.
-	_drop_cached_sessions(stored)
-	frappe.db.after_commit.add(partial(_drop_cached_sessions, stored))
+	if stored:
+		frappe.qb.from_(table).delete().where(table.user.isin(users)).run()
+	# The cache, which Frappe trusts: now, and again after the commit. A request in flight still
+	# reads the row until the delete is committed, and then writes the session back into the cache,
+	# where it would live on. If the transaction is rolled back instead, the rows are still there,
+	# the callback is dropped (transaction.atomic) and the sessions are read from the database again.
+	_drop_cached_sessions(stored, users)
+	frappe.db.after_commit.add(partial(_drop_cached_sessions, stored, users))
 
 
-def _drop_cached_sessions(stored: list[str]) -> None:
-	for sid_hash in stored:
+def _drop_cached_sessions(stored: list[str], users: list[str]) -> None:
+	"""The cache entries of the deleted rows, and every entry of these users: a session can be in
+	the cache only (its row already gone)."""
+	members, cached = set(users), set(stored)
+	for sid_hash, data in (frappe.cache.hgetall("session") or {}).items():
+		if isinstance(data, dict) and data.get("user") in members:
+			cached.add(sid_hash.decode() if isinstance(sid_hash, bytes) else sid_hash)
+	for sid_hash in cached:
 		frappe.cache.hdel("session", sid_hash)
 
 

@@ -796,6 +796,24 @@ class TestRecheck(DomainCase):
 			frappe.db.after_commit._functions.remove(callback)
 		self.assertIsNone(frappe.cache.hget("session", sid_hash))
 
+	def test_a_session_that_is_only_in_the_cache_is_ended_too(self):
+		# Frappe trusts the cache: a session whose row is gone (or was never read back) still works
+		# from there. Sessions are dropped from the cache by user, now and after the commit.
+		self.undo_afterwards()
+		cached_only, other = hash_sid(frappe.generate_hash()), hash_sid(frappe.generate_hash())
+		frappe.cache.hset("session", cached_only, {"user": self.f.A.staff})
+		frappe.cache.hset("session", other, {"user": self.f.B.staff})
+		self.addCleanup(frappe.cache.hdel, "session", other)
+		queued = len(frappe.db.after_commit)
+		domains._end_sessions([self.f.A.staff])
+		self.assertIsNone(frappe.cache.hget("session", cached_only))
+		self.assertIsNotNone(frappe.cache.hget("session", other))  # another clinic's user
+		frappe.cache.hset("session", cached_only, {"user": self.f.A.staff})  # written back meanwhile
+		for callback in list(frappe.db.after_commit._functions)[queued:]:
+			callback()
+			frappe.db.after_commit._functions.remove(callback)
+		self.assertIsNone(frappe.cache.hget("session", cached_only))
+
 	def oauth_of(self, user):
 		"""(bearer token, authorization code) of `user` for a synthetic OAuth client."""
 		client = frappe.db.get_value("OAuth Client", {"app_name": "Synthetic client"}, "name")
