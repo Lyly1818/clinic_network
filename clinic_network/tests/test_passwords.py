@@ -1,4 +1,5 @@
-"""Forgot Password for clinic members: the link leads to their clinic, and only there (specs/012 US1)."""
+"""Forgot Password for clinic members: the link leads to their clinic's platform subdomain, and the
+key works only where its user may sign in (specs/012 US1)."""
 
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -24,6 +25,36 @@ UPDATE = "/api/method/frappe.core.doctype.user.user.update_password"
 INVALID_LINK = "The reset password link has either been used before or is invalid"
 
 
+PLATFORM = "platform.test"  # the platform domain in these tests, and the platform's own host
+SUBDOMAIN = {"A": "a.platform.test", "B": "b.platform.test"}
+
+
+def ensure_platform_subdomains(f) -> None:
+	"""The fixture's clinics have only their own domains (clinic-a.test); give each the platform
+	subdomain provisioning would create."""
+	for key, domain in SUBDOMAIN.items():
+		if not frappe.db.exists("Clinic Domain", domain):
+			values = {"domain": domain, "company": f[key].company, "dns_verified": 1}
+			frappe.get_doc({"doctype": "Clinic Domain", **values}).insert()
+	frappe.db.commit()  # the end-to-end client runs on its own connection
+
+
+def tearDownModule():
+	for domain in SUBDOMAIN.values():
+		frappe.delete_doc_if_exists("Clinic Domain", domain)
+	frappe.db.commit()
+
+
+class PlatformDomainCase:
+	"""Patches the platform domain (Clinic Provisioning Settings or site config in production)."""
+
+	def setUp(self):
+		patcher = patch("clinic_network.passwords.platform_domain", return_value=PLATFORM)
+		patcher.start()
+		self.addCleanup(patcher.stop)
+		super().setUp()
+
+
 def link_for(user: str, **kwargs) -> str:
 	return frappe.get_doc("User", user)._reset_password(**kwargs)
 
@@ -32,57 +63,83 @@ def key_of(link: str) -> str:
 	return parse_qs(urlsplit(link).query)["key"][0]
 
 
-class TestResetLinks(IntegrationTestCase):
+class TestResetLinks(PlatformDomainCase, IntegrationTestCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
 		cls.f = make_two_clinics()
+		ensure_platform_subdomains(cls.f)
 		cls.upstream = urlsplit(get_url("/", allow_header_override=False))
 
 	def assert_host(self, link: str, host: str):
 		parts = urlsplit(link)
 		self.assertEqual(parts.hostname, host)
-		self.assertEqual(parts.scheme, self.upstream.scheme)  # the site's scheme and port are kept
-		self.assertEqual(parts.port, self.upstream.port)
+		self.assertEqual(parts.scheme, "https")  # outside developer mode, whatever the site's scheme
+		self.assertIsNone(parts.port)
 		self.assertEqual(parts.path, "/update-password")
 
-	def test_staff_link_points_to_their_clinic(self):
-		self.assert_host(link_for(self.f.A.staff), self.f.A.domain)
-		self.assert_host(link_for(self.f.B.staff), self.f.B.domain)
+	def test_staff_link_points_to_their_clinics_platform_subdomain(self):
+		self.assert_host(link_for(self.f.A.staff), SUBDOMAIN["A"])
+		self.assert_host(link_for(self.f.B.staff), SUBDOMAIN["B"])
 
-	def test_portal_client_link_points_to_their_clinic(self):
-		self.assert_host(link_for(self.f.A.client), self.f.A.domain)
+	def test_portal_client_link_points_to_their_clinics_platform_subdomain(self):
+		self.assert_host(link_for(self.f.A.client), SUBDOMAIN["A"])
+
+	def test_clinics_own_domain_is_never_used(self):
+		"""Whoever controls a clinic's own domain's DNS could collect every reset key sent there."""
+		before = frappe.db.get_value("Clinic Domain", self.f.A.domain, "tls_status")
+		frappe.db.set_value("Clinic Domain", self.f.A.domain, "tls_status", "Active")
+		self.addCleanup(frappe.db.set_value, "Clinic Domain", self.f.A.domain, "tls_status", before)
+		self.assert_host(link_for(self.f.A.staff), SUBDOMAIN["A"])
+
+	def test_deeper_names_under_the_platform_domain_are_not_the_subdomain(self):
+		frappe.db.set_value("Clinic Domain", SUBDOMAIN["A"], "dns_verified", 0)
+		self.addCleanup(frappe.db.set_value, "Clinic Domain", SUBDOMAIN["A"], "dns_verified", 1)
+		deeper = frappe.get_doc(
+			{
+				"doctype": "Clinic Domain",
+				"domain": "x.a.platform.test",
+				"company": self.f.A.company,
+				"dns_verified": 1,
+			}
+		).insert()
+		self.addCleanup(deeper.delete)
+		self.assertEqual(urlsplit(link_for(self.f.A.staff)).hostname, self.upstream.hostname)
+
+	def test_clinic_without_a_platform_subdomain_keeps_the_upstream_link(self):
+		frappe.db.set_value("Clinic Domain", SUBDOMAIN["B"], "dns_verified", 0)
+		self.addCleanup(frappe.db.set_value, "Clinic Domain", SUBDOMAIN["B"], "dns_verified", 1)
+		self.assertEqual(urlsplit(link_for(self.f.B.staff)).hostname, self.upstream.hostname)
+
+	def test_no_platform_domain_keeps_the_upstream_link(self):
+		with patch("clinic_network.passwords.platform_domain", return_value=None):
+			self.assertEqual(urlsplit(link_for(self.f.A.staff)).hostname, self.upstream.hostname)
 
 	def test_expired_password_link_keeps_its_flag(self):
 		link = link_for(self.f.A.staff, password_expired=True)
-		self.assert_host(link, self.f.A.domain)
+		self.assert_host(link, SUBDOMAIN["A"])
 		self.assertEqual(parse_qs(urlsplit(link).query)["password_expired"], ["true"])
 
 	def test_platform_user_keeps_the_upstream_link(self):
 		self.assertEqual(urlsplit(link_for(PLATFORM_USER)).hostname, self.upstream.hostname)
 
-	def test_primary_domain_wins(self):
-		other = frappe.get_doc(
-			{
-				"doctype": "Clinic Domain",
-				"domain": "second-a.test",
-				"company": self.f.A.company,
-				"dns_verified": 1,
-			}
-		).insert()
-		self.addCleanup(other.delete)
-		other.db_set("creation", "2000-01-01 00:00:00")  # older than the primary: primary still wins
-		self.assert_host(link_for(self.f.A.staff), self.f.A.domain)
+	def test_developer_mode_keeps_the_sites_scheme_and_port(self):
+		with patch.dict(frappe.local.conf, {"developer_mode": 1}):
+			upstream = urlsplit(get_url("/", allow_header_override=False))
+			parts = urlsplit(link_for(self.f.A.staff))
+		self.assertEqual(
+			(parts.hostname, parts.scheme, parts.port), (SUBDOMAIN["A"], upstream.scheme, upstream.port)
+		)
 
 	def test_mail_carries_the_clinic_link(self):
 		user = frappe.get_doc("User", self.f.A.staff)
 		with patch.object(type(user), "password_reset_mail") as mail:
 			link = user._reset_password(send_email=True)
 		mail.assert_called_once_with(link)
-		self.assert_host(link, self.f.A.domain)
+		self.assert_host(link, SUBDOMAIN["A"])
 
 
-class TestPasswordResetEndToEnd(EndToEndCase):
+class TestPasswordResetEndToEnd(PlatformDomainCase, EndToEndCase):
 	"""Forgot Password and the update, through frappe.app with each host."""
 
 	@classmethod
@@ -90,9 +147,11 @@ class TestPasswordResetEndToEnd(EndToEndCase):
 		super().setUpClass()
 		cls.member = make_user("reset-staff-a@clinic-a.test", STAFF_ROLES)
 		grant_clinic(cls.member, cls.f.A.company)
-		frappe.db.commit()  # the test client runs on its own connection
+		cls.loose = make_user("no-clinic-yet@nowhere.test", [], user_type="Website User")
+		ensure_platform_subdomains(cls.f)  # commits
 
 	def setUp(self):
+		super().setUp()
 		update_password(self.member, PASSWORD)
 		self.key = key_of(link_for(self.member))
 		frappe.db.commit()
@@ -117,7 +176,7 @@ class TestPasswordResetEndToEnd(EndToEndCase):
 		)
 
 	def test_update_on_the_clinic_host_sets_the_password_and_signs_in(self):
-		response = self.update(self.f.A.domain)
+		response = self.update(SUBDOMAIN["A"])
 		self.assertEqual(response.status_code, 200, response.json)
 		self.assertTrue(any(c.startswith("sid=") for c in response.headers.getlist("Set-Cookie")))
 		self.fresh()
@@ -125,11 +184,11 @@ class TestPasswordResetEndToEnd(EndToEndCase):
 		self.assertEqual(self.login(self.member, self.f.A.domain).status_code, 401)  # old password gone
 
 	def test_update_on_the_platform_host_is_refused_before_anything_changes(self):
-		response = self.update("platform.test")
+		response = self.update(PLATFORM)
 		self.assertEqual(response.status_code, 410)
 		self.assertEqual(response.json["message"], INVALID_LINK)
 		self.assert_unchanged()
-		self.assertEqual(self.update(self.f.A.domain).status_code, 200)  # the key still works at home
+		self.assertEqual(self.update(SUBDOMAIN["A"]).status_code, 200)  # the key still works at home
 
 	def test_update_on_another_clinics_host_is_refused(self):
 		response = self.update(self.f.B.domain)
@@ -143,14 +202,14 @@ class TestPasswordResetEndToEnd(EndToEndCase):
 			for c in self.login(self.member, self.f.A.domain).headers.getlist("Set-Cookie")
 			if c.startswith("sid=")
 		)
-		self.update("platform.test")
+		self.update(PLATFORM)
 		path = "/api/method/frappe.auth.get_logged_user"
 		response = self.request("get", path, self.f.A.domain, headers={"Cookie": f"sid={sid}"})
 		self.assertEqual(response.status_code, 200)
 
 	def test_forgot_password_answers_the_same_for_everyone(self):
 		answers = set()
-		for host in (self.f.A.domain, self.f.B.domain, "platform.test"):
+		for host in (SUBDOMAIN["A"], self.f.B.domain, PLATFORM):
 			for user in (self.member, self.f.B.staff, PLATFORM_USER, "nobody-here@clinic-a.test"):
 				frappe.cache.delete_keys("rl:")
 				response = self.request("post", RESET, host, json={"user": user})
@@ -170,15 +229,17 @@ class TestPasswordResetEndToEnd(EndToEndCase):
 			)
 		self.assertEqual(response.status_code, 200, response.json)
 		links = [c.args[2]["link"] for c in mail.call_args_list if c.args[1] == "new_user"]
-		self.assertEqual([urlsplit(link).hostname for link in links], [self.f.A.domain])
+		self.assertEqual([urlsplit(link).hostname for link in links], [SUBDOMAIN["A"]])
 
 	def test_link_host_comes_from_the_users_clinic_not_the_request(self):
 		from frappe.core.doctype.user.user import User
 
+		upstream = urlsplit(get_url("/", allow_header_override=False)).hostname
 		expected = {
-			self.member: self.f.A.domain,
-			self.f.B.staff: self.f.B.domain,  # asked for on Clinic A's address
-			PLATFORM_USER: urlsplit(get_url("/", allow_header_override=False)).hostname,
+			self.member: SUBDOMAIN["A"],
+			self.f.B.staff: SUBDOMAIN["B"],  # asked for on Clinic A's address
+			PLATFORM_USER: upstream,
+			self.loose: upstream,  # a guest can't choose the clinic by the host they ask on
 		}
 		hosts = {}
 		for user in expected:

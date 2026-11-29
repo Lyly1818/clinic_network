@@ -5,6 +5,8 @@ successful save. A clinic member may name only users of their own clinic; anyone
 or not, gets one answer.
 """
 
+from unittest.mock import patch
+
 import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
@@ -114,6 +116,67 @@ class TestProbe(UserLinkCase):
 	def test_has_permission_for_another_user_does_not_raise(self):
 		with set_user(self.f.A.staff):
 			self.assertTrue(user_links.has_permission(self.note(NOBODY), "create", user=self.f.B.staff))
+
+
+class TestOtherClinicsRecords(UserLinkCase):
+	"""A payload that names another clinic, or a save of its record, must not reveal its members or
+	what its fields hold (review of #11, R1): the check is against the member's own clinic only."""
+
+	def test_explicit_foreign_company_reveals_nothing(self):
+		def note(user):
+			doc = self.note(user)
+			doc.company = self.f.B.company
+			return doc
+
+		def todo(user):
+			return frappe.get_doc(
+				{"doctype": "ToDo", "description": "x", "allocated_to": user, "company": self.f.B.company}
+			)
+
+		for make in (note, todo):
+			answers = {
+				self.insert_as(self.f.A.staff, make(u)) for u in (self.f.B.staff, self.f.B.client, NOBODY)
+			}
+			self.assertEqual(len(answers), 1, (make.__name__, answers))
+			self.assertIsNotNone(next(iter(answers)))
+
+	def test_saving_another_clinics_record_reveals_nothing_it_holds(self):
+		stored = self.note(self.f.B.staff, patient=self.f.B.patient).insert()  # Clinic B's own note
+
+		def save_as_a(user):
+			doc = frappe.get_doc("Clinical Note", stored.name)
+			doc.update({"user": user, "note": "edited"})
+			with set_user(self.f.A.staff):
+				return refusal(doc.save)
+
+		answers = {save_as_a(u) for u in (self.f.B.staff, self.f.B.client, NOBODY)}  # unchanged first
+		self.assertEqual(len(answers), 1, answers)
+		self.assertIsNotNone(next(iter(answers)))
+
+
+class TestShareArguments(UserLinkCase):
+	def test_share_never_passes_request_flags_upstream(self):
+		"""Upstream share.add hands **kwargs to add_docshare(flags=...): ignore_share_permission."""
+		import frappe.share
+
+		with (
+			patch.object(frappe.share, "add_docshare") as add_docshare,
+			set_user(self.f.A.staff),
+		):
+			user_links.share_add(
+				"Patient", self.f.A.patient, user=self.f.A.staff, flags={"ignore_share_permission": 1}
+			)
+		self.assertIsNone(add_docshare.call_args.kwargs.get("flags"))
+
+	def test_removing_a_share_needs_no_user_check(self):
+		with set_user(self.f.A.staff):
+			self.assertIsNone(
+				refusal(
+					lambda: user_links.share_set_permission(
+						"Patient", self.f.A.patient, NOBODY, "read", value=0
+					)
+				)
+			)
 
 
 class TestEveryAffectedDocType(UserLinkCase):
