@@ -13,6 +13,7 @@ import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
 
+from clinic_network import file_guard
 from clinic_network.tests.fixtures import make_two_clinics
 
 
@@ -109,6 +110,53 @@ class TestFileGuard(IntegrationTestCase):
 		with set_user(self.f.A.staff), self.assertRaises(frappe.ValidationError):
 			frappe.client.set_value("File", name, "file_url", "/private/files/\x00/report.pdf")
 
+	def test_a_refused_insert_leaves_bs_file_when_it_rolls_back(self):
+		# upstream writes the content, then registers its rollback cleanup, which deletes the row's
+		# file and thumbnail: the guard drops the thumbnail before it refuses anything
+		key = frappe.generate_hash(length=8)
+		folder = frappe.get_site_path("private", "files")
+		self.addCleanup(
+			lambda: [os.remove(os.path.join(folder, n)) for n in os.listdir(folder) if n.startswith("tab\t")]
+		)
+		queue = frappe.db.after_rollback._functions
+		before = list(queue)
+		with set_user(self.f.A.staff), self.assertRaises(frappe.ValidationError):
+			frappe.get_doc(
+				{
+					"doctype": "File",
+					"file_name": f"tab\t{key}.txt",
+					"attached_to_doctype": "Patient",
+					"attached_to_name": self.f.A.patient,
+					"content": f"synthetic tab {key}".encode(),
+					"is_private": 1,
+					"thumbnail_url": f"https://x.test/{self.b_name}",
+				}
+			).insert()
+		queued = [fn for fn in queue if fn not in before]
+		self.assertTrue(queued, "upstream queued no rollback cleanup")
+		for fn in queued:  # as the request's rollback would
+			queue.remove(fn)
+			fn()
+		self.assertTrue(self.b_exists())
+
+	def test_optimizing_the_clinics_own_image_still_works(self):
+		# upstream's optimize_file rewrites the stored file in place and saves the new content_hash
+		from PIL import Image
+
+		buffer = io.BytesIO()
+		Image.effect_noise((600, 600), 64).convert("RGB").save(buffer, format="JPEG", quality=100)
+		key = frappe.generate_hash(length=8)
+		with set_user(self.f.A.staff):
+			name = attach("Patient", self.f.A.patient, f"photo-{key}.jpg", buffer.getvalue())
+			doc = frappe.get_doc("File", name)
+			old_hash, url = doc.content_hash, doc.file_url
+			doc.optimize_file()
+		row = frappe.db.get_value("File", name, ["content_hash", "file_url"], as_dict=True)
+		self.assertEqual(row.file_url, url)
+		self.assertNotEqual(row.content_hash, old_hash)
+		path = frappe.get_site_path("private", "files", os.path.basename(url))
+		self.assertEqual(row.content_hash, file_guard._md5(path))
+
 	def shared_with_b(self, on_patient: bool = True) -> str:
 		"""A file of A's with the same bytes as B's: Frappe stores it once, so A's row gets B's
 		file_url and content_hash. On A's patient, or attached to nothing."""
@@ -159,6 +207,18 @@ class TestFileGuard(IntegrationTestCase):
 				frappe.db.set_value("File", name, field, value, update_modified=False)
 				deleted(name, self.f.A.staff)
 				self.assertTrue(self.b_exists())
+
+	def test_a_planted_thumbnail_named_after_the_rows_file_is_harmless(self):
+		# only upstream's exact thumbnail name, <stem>_small.<ext>, counts as the row's own
+		name = self.own()
+		stem = os.path.splitext(os.path.basename(frappe.db.get_value("File", name, "file_url")))[0]
+		key = frappe.generate_hash(length=8)
+		victim = attach("Patient", self.f.B.patient, f"{stem}_2024.txt", f"synthetic B {key}".encode())
+		victim_url = frappe.db.get_value("File", victim, "file_url")
+		self.assertEqual(os.path.basename(victim_url), f"{stem}_2024.txt")
+		frappe.db.set_value("File", name, "thumbnail_url", victim_url, update_modified=False)  # planted
+		deleted(name, self.f.A.staff)
+		self.assertTrue(os.path.exists(frappe.get_site_path("private", "files", f"{stem}_2024.txt")))
 
 	def test_upload_and_delete_still_remove_the_rows_own_file(self):
 		name = self.own()

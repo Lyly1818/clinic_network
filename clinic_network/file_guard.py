@@ -14,7 +14,8 @@ API save sets them. So a clinic member could point their own File at another cli
   dropped (upstream makes thumbnails itself, with `db_set`; `create_attachment_copy` copies the
   source's, which the copy doesn't need); on an existing row, any change to `file_url` or
   `content_hash` and any new `thumbnail_url` is refused, remote included (clearing the thumbnail
-  is fine). Upstream decides "shared" by `content_hash` alone, so a rewritten hash would let a
+  is fine); a new hash that matches the bytes at the row's own URL is upstream's rewrite in place
+  (optimize_file) and is allowed. Upstream decides "shared" by `content_hash` alone, so a rewritten hash would let a
   row delete content another row still uses. The private/public toggle is refused when another
   clinic's row has the same content (upstream's move rewrites every such row). Upstream's own
   changes come later, in validate (the private/public move), or with `db_set`. A local URL with
@@ -40,10 +41,12 @@ def _control(url: str | None) -> bool:
 def before_validate(doc, method=None) -> None:
 	if doc.is_folder:
 		return
+	if doc.is_new():
+		# first, before any refusal: a refused insert's rollback deletes the thumbnail it names
+		doc.thumbnail_url = None
 	if _control(doc.get("file_url")) and not (doc.file_url or "").startswith(REMOTE):
 		_refuse(doc, "file_url")
 	if doc.is_new():
-		doc.thumbnail_url = None
 		return
 	before = doc.get_doc_before_save()
 	if not before:
@@ -52,8 +55,10 @@ def before_validate(doc, method=None) -> None:
 		_refuse(doc, "file_url")
 	if doc.get("thumbnail_url") and before.thumbnail_url != doc.thumbnail_url:
 		_refuse(doc, "thumbnail_url")
-	# upstream deletes the stored file when no other row has the row's content_hash
-	if (before.content_hash or None) != (doc.get("content_hash") or None):
+	# upstream deletes the stored file when no other row has the row's content_hash. Its own
+	# rewrite in place (optimize_file) changes the hash to that of the bytes now at the row's URL.
+	content_hash = doc.get("content_hash") or None
+	if (before.content_hash or None) != content_hash and content_hash != _stored_md5(doc):
 		_refuse(doc, "content_hash")
 	# upstream's private/public move rewrites every row with the same content_hash
 	# (update_existing_file_docs): never another clinic's. scope.ClinicFileMixin keeps a clinic
@@ -82,8 +87,9 @@ def _shared_with_another_clinic(doc) -> bool:
 
 def _refuse(doc, field: str) -> None:
 	# Cleared first: on a refused insert, upstream's rollback deletes the row's file and thumbnail
-	# from disk, and would follow this value.
+	# from disk, and would follow this value (and a thumbnail a later change could have set).
 	doc.set(field, None)
+	doc.thumbnail_url = None
 	frappe.throw(_("A file's address can't be changed."), frappe.ValidationError)
 
 
@@ -104,32 +110,51 @@ def _name(url: str, prefix: str) -> str | None:
 	return name if name and "/" not in name and "\\" not in name and name not in (".", "..") else None
 
 
+def _stored_path(doc) -> str | None:
+	"""Where the row's file is stored, if file_url is the canonical URL of the row's folder
+	(`/private/files/<name>` when private, `/files/<name>` when public)."""
+	private = bool(doc.is_private)
+	name = _name(doc.get("file_url") or "", "/private/files/" if private else "/files/")
+	return frappe.get_site_path("private" if private else "public", "files", name) if name else None
+
+
+def _stored_md5(doc) -> str | None:
+	path = _stored_path(doc)
+	return _md5(path) if path and os.path.isfile(path) else None
+
+
 def _own_file(doc) -> bool:
 	"""file_url is this row's stored file: the canonical URL of its folder, where upstream will
 	delete, and (when upstream would delete it, i.e. the row has a content_hash) the content there
 	is the row's own."""
-	private = bool(doc.is_private)
-	name = _name(doc.file_url, "/private/files/" if private else "/files/")
-	if not name:
+	path = _stored_path(doc)
+	if not path:
 		return False
 	if not doc.content_hash:
 		return True  # upstream deletes file_url only for a row with a content hash
-	path = frappe.get_site_path("private" if private else "public", "files", name)
 	if not os.path.isfile(path):
 		return True  # nothing to delete
 	return _md5(path) == doc.content_hash
 
 
 def _own_thumbnail(doc) -> bool:
-	"""thumbnail_url is one upstream made for this row's file: `<its file name without the
-	extension>_<suffix>.<ext>` in a files folder (File.make_thumbnail; the thumbnail keeps its URL
-	when the file later moves between the private and public folders)."""
+	"""thumbnail_url is the one upstream made for this row's file: `<its file name without the
+	extension>_small.<its extension>` in a files folder (File.make_thumbnail with its default
+	suffix; the thumbnail keeps its URL when the file later moves between the private and public
+	folders). A file name without an extension gets the one upstream detects from the content.
+	Anything else is left on disk, never deleted."""
 	url, thumb = doc.get("file_url") or "", doc.thumbnail_url
 	if not url or url.startswith(REMOTE) or _control(url):
 		return False
 	name = _name(thumb, "/files/") or _name(thumb, "/private/files/")
-	stem = os.path.splitext(os.path.basename(url))[0]
-	return bool(name and stem and name.startswith(stem + "_"))
+	if not name:
+		return False
+	base = os.path.basename(url)
+	stem, dot, extension = base.rpartition(".")  # as upstream's file_url.rsplit(".", 1)
+	if dot:
+		return name == f"{stem}_small.{extension}"
+	detected = name.removeprefix(f"{base}_small.")
+	return detected != name and bool(detected) and "." not in detected
 
 
 def _md5(path: str) -> str:
