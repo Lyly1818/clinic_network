@@ -79,7 +79,7 @@ the header is missing or malformed, `v1` doesn't match (constant-time compare), 
 | Bad or missing signature, expired timestamp, no secret configured, malformed body | 401 | nothing |
 | Event id seen before | 200 `{"outcome": "Duplicate"}` | nothing new |
 | Processed | 200 `{"outcome": <outcome>}` | one Clinic Billing Event |
-| The database asks to restart the transaction (1020 record changed since the snapshot, 1213 deadlock) | retried in a fresh transaction with the failed attempt's messages dropped, up to 3 attempts (not a 1205 lock wait timeout: it already waited ~50 s; the gateway retries the 500) | as above |
+| The database asks to restart the transaction (1020 record changed since the snapshot; a deadlock, which `transaction.atomic` reports as `TransactionLost`) | retried in a fresh transaction with the failed attempt's messages dropped, up to 3 attempts (not a 1205 lock wait timeout: it already waited ~50 s; the gateway retries the 500) | as above |
 | Unexpected error | 500 | nothing (rolled back; the gateway retries) |
 
 The clinic comes from the payload (`customer` → Clinic Billing Profile), never from the host.
@@ -157,11 +157,13 @@ Desk page `clinic-billing` shows these.
   not its possibly backdated `posting_date`) on or after the day it fell behind (`past_due_since`), is made
   Active through `lifecycle.payment_succeeded` (a payment booked by hand, no webhook). Right after a
   trial ends, before the first invoice exists, nothing happens.
-- Listener and daily steps never raise a billing failure, except when the database ended the
-  transaction (1213 deadlock, 1305 its savepoint gone): a listener re-raises it (its caller's work
-  is gone too); after a lock wait timeout or a changed record only the statement failed, so it's
-  logged like any other billing failure;
-  the daily job rolls back fully and goes on with the next clinic (each clinic commits on its own).
+- Every billing step runs in `clinic_network.transaction.atomic` (savepoint; on failure it also
+  drops what the step queued for the commit: after-commit jobs, realtime messages, webhooks).
+  Listener and daily steps never raise a billing failure, except `TransactionLost` (the database
+  lost the transaction): a listener re-raises it (its caller's work is gone too); the daily job
+  carries on with the next clinic when atomic() could roll back in full (`rolled_back`; each clinic
+  commits on its own) and re-raises otherwise. After a lock wait timeout or a changed record only
+  the statement failed, so it's logged like any other billing failure.
 - Open invoices leave out those of a cancelled Subscription: a cancelled clinic's old debt
   neither blocks its reactivation nor is charged automatically (a person decides).
 - Invoices themselves come from ERPNext's own Subscription processing. ERPNext's own
@@ -171,10 +173,6 @@ Desk page `clinic-billing` shows these.
 - Charge attempts: the idempotency key is `invoice:<name>:attempt-<n>`, n = the number of
   **distinct** failed gateway payments recorded for the invoice, so a repeated failure event for one
   charge never opens a second charge.
-- Savepoints: billing's `_savepoint` also drops the `after_commit` jobs queued inside a rolled-back
-  step, and if the savepoint itself is gone (after a deadlock) re-raises the original error, so the
-  webhook retries the deadlock (Frappe's `rollback(save_point=...)` keeps them). The lifecycle's own savepoints have the
-  same gap (for the lifecycle's owner).
 - `create_customer` takes `idempotency_key="customer:<company>"`.
 
 ## Guards

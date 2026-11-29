@@ -64,3 +64,8 @@ implementation.
 - [X] T026 R1: a failure is stale only if its own invoice is paid; times only pick the shown status; test of two invoices charged together
 - [X] T027 R2: locking reads after the locks; daily makes paid-up Past due/Suspended clinics Active (settled since `past_due_since`); test of two concurrent webhook requests
 - [X] T028 S1 unbooked money flagged in Error Log; S2 cancelled-Subscription debt left out of open invoices and charging; S3 TODO for #7; S4 Subscription Settings refuses `cancel_after_grace`
+
+## Phase 8: Adopt `transaction.atomic` (after #7; branch `004-billing-atomic`)
+
+- [X] T029 Tests first: webhook retries `TransactionLost`; listener steps re-raise it; the daily job goes on after a rolled-back loss and stops otherwise; a failed listener step drops its after-commit job and realtime message
+- [X] T030 Replace billing's own `_savepoint` with `transaction.atomic` in listener, daily and webhook steps

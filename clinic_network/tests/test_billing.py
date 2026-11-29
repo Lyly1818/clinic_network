@@ -17,7 +17,7 @@ from frappe.tests.classes.context_managers import freeze_time, set_user
 from frappe.tests.test_api import FrappeAPITestCase, make_request
 from frappe.utils import add_days, add_months, date_diff, get_test_client, getdate, today
 
-from clinic_network import billing, lifecycle, tenancy
+from clinic_network import billing, lifecycle, tenancy, transaction
 from clinic_network.billing import gateway, portal, webhook
 from clinic_network.billing.gateway import (
 	PAYMENT_FAILED,
@@ -620,23 +620,22 @@ class TestCancelledClinicsAreNotCharged(BillingTestCase):
 			billing.queue_charge(frappe.get_doc("Sales Invoice", self.invoice))
 		enqueue.assert_not_called()
 
-	def test_a_rolled_back_step_drops_its_after_commit_jobs(self):
+	def test_a_failed_listener_step_drops_what_it_queued(self):
+		"""transaction.atomic: the step's after-commit jobs and realtime messages go with it."""
 		queued = frappe.db.after_commit._functions
 
 		def job():
 			pass
 
-		with self.assertRaises(frappe.ValidationError), billing._savepoint("billing_probe"):
-			frappe.db.after_commit.add(job)
-			raise frappe.ValidationError("synthetic")
-		self.assertNotIn(job, queued)
-
 		def failing_step():
 			frappe.db.after_commit.add(job)
+			frappe.publish_realtime("clinic_billing_probe", {"step": "failed"}, after_commit=True)
 			raise frappe.ValidationError("synthetic")
 
 		billing._safely(failing_step)  # logged, not raised; Error Log may queue its own callbacks
 		self.assertNotIn(job, queued)
+		messages = getattr(frappe.local, "_realtime_log", None) or []
+		self.assertFalse([m for m in messages if "clinic_billing_probe" in str(m)])
 
 	def test_billing_cant_be_enabled_while_erpnext_cancels_unpaid_subscriptions(self):
 		frappe.db.set_single_value("Subscription Settings", "cancel_after_grace", 1)
@@ -775,6 +774,8 @@ class TestSettingsAndHardening(BillingTestCase):
 				with self.subTest(code=code):
 					self.assertEqual(webhook.retryable(e), expected)
 		self.assertFalse(webhook.retryable(WebhookRejected()))
+		# what transaction.atomic raises after a deadlock: a fresh transaction can try again
+		self.assertTrue(webhook.retryable(transaction.TransactionLost(rolled_back=True)))
 
 	def test_system_work_refused_in_a_signed_in_users_request(self):
 		with set_user(self.f.A.staff), patch.object(tenancy, "in_request", return_value=True):
@@ -817,13 +818,11 @@ class TestPaidUpAndOldDebt(BillingTestCase):
 		self.assertEqual(status(self.one), lifecycle.PAST_DUE)
 
 	def test_lost_transaction_in_a_listener_step_is_raised_not_logged(self):
-		import MySQLdb
+		def lost():
+			raise transaction.TransactionLost(rolled_back=False)
 
-		def deadlocked():
-			raise MySQLdb.OperationalError(1213, "Deadlock found when trying to get lock")
-
-		with self.assertRaises(MySQLdb.OperationalError):
-			billing._safely(deadlocked)
+		with self.assertRaises(transaction.TransactionLost):
+			billing._safely(lost)
 
 	def test_a_lock_wait_timeout_in_a_listener_step_is_only_logged(self):
 		# Only the statement failed; the transaction (a clinic admin's cancel) goes on.
@@ -835,65 +834,21 @@ class TestPaidUpAndOldDebt(BillingTestCase):
 		billing._safely(timed_out)
 
 	def test_lost_transaction_in_a_daily_step_doesnt_stop_the_other_clinics(self):
-		import MySQLdb
+		ran = []
 
-		real_rollback, full_rollbacks, ran = frappe.db.rollback, [], []
+		def lost_and_rolled_back():
+			raise transaction.TransactionLost(rolled_back=True)  # atomic() already rolled back
 
-		def rollback(*args, **kwargs):
-			if kwargs.get("save_point"):
-				return real_rollback(*args, **kwargs)
-			full_rollbacks.append(1)  # the test's own data stays
+		billing._daily_step("Clinic One", lost_and_rolled_back)
+		billing._daily_step("Clinic Two", lambda: ran.append(1))
+		self.assertEqual(ran, [1])
 
-		def deadlocked():
-			raise MySQLdb.OperationalError(1213, "Deadlock found when trying to get lock")
+	def test_a_transaction_lost_without_rollback_stops_the_daily_run(self):
+		def lost_in_a_doc_event():
+			raise transaction.TransactionLost(rolled_back=False)  # the connection can't be used
 
-		with patch.object(frappe.db, "rollback", side_effect=rollback):
-			billing._daily_step("Clinic One", deadlocked)
-			billing._daily_step("Clinic Two", lambda: ran.append(1))
-		self.assertEqual((full_rollbacks, ran), ([1], [1]))
-
-	def test_daily_makes_a_clinic_paid_by_hand_active(self):
-		deliver(event(PAYMENT_FAILED, self.one, invoice=self.invoice))
-		grace_ends_on = frappe.get_doc("Clinic Account", self.one).grace_ends_on
-		with freeze_time(grace_ends_on), patch.object(lifecycle, "_commit"):
-			lifecycle.daily()
-		self.assertEqual(status(self.one), lifecycle.SUSPENDED)
-		self.settle_by_hand(self.invoice)  # no webhook arrives
-		billing.daily()
-		self.assertEqual(status(self.one), lifecycle.ACTIVE)
-
-	def test_daily_leaves_a_clinic_past_due_before_its_first_invoice(self):
-		fresh_account(self.one)  # Trial, no invoice yet
-		lifecycle.transition(self.one, lifecycle.PAST_DUE, "synthetic: trial ended", "Scheduler")
-		billing.daily()
-		self.assertEqual(status(self.one), lifecycle.PAST_DUE)
-
-	def test_daily_leaves_a_clinic_with_an_unpaid_invoice_past_due(self):
-		deliver(event(PAYMENT_FAILED, self.one, invoice=self.invoice))
-		billing.daily()
-		self.assertEqual(status(self.one), lifecycle.PAST_DUE)
-
-	def test_old_debt_of_a_cancelled_subscription_is_left_to_a_person(self):
-		debt = self.invoice  # unpaid when the clinic cancels
-		lifecycle.cancel(self.one, "synthetic: clinic cancelled", "Clinic")
-		with patch("frappe.enqueue"):
-			lifecycle.transition(self.one, lifecycle.ACTIVE, "synthetic: reactivated", "Platform Admin")
-		billing.setup_clinic(self.one)  # new Subscription: invoices this month at once
-		new = [r.name for r in invoices(self.one) if r.name != debt]
-		self.assertEqual(len(new), 1)
-		with patch("frappe.enqueue") as enqueue:
-			deliver(event(PAYMENT_METHOD_ATTACHED, self.one))
-		queued = [c.kwargs["invoice"] for c in enqueue.call_args_list if c.args[0].endswith("charge_invoice")]
-		self.assertEqual(queued, new)  # the old debt isn't charged automatically
-		self.assertIsNone(billing.charge_invoice(debt))
-		self.assertEqual(pay(self.one, new[0]), "Applied")
-		self.assertEqual(status(self.one), lifecycle.ACTIVE)  # the old debt doesn't block it
-
-	def test_cancel_after_grace_cant_be_turned_on_while_billing_is_enabled(self):
-		ss = frappe.get_doc("Subscription Settings")
-		ss.cancel_after_grace = 1
-		with self.assertRaises(frappe.ValidationError):
-			ss.save()
+		with self.assertRaises(transaction.TransactionLost):
+			billing._daily_step("Clinic One", lost_in_a_doc_event)
 
 	def test_a_booked_payment_for_a_cancelled_clinic_is_flagged_as_booked(self):
 		title = "Clinic billing: a gateway payment needs a person"

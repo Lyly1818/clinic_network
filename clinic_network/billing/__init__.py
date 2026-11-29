@@ -8,15 +8,16 @@ into `lifecycle.payment_succeeded` / `payment_failed`. Contract: specs/004-billi
 Billing never edits a Clinic Account's lifecycle fields; it calls the lifecycle.
 """
 
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 
 import frappe
 from frappe import _
 from frappe.utils import cint, flt, getdate, now_datetime, today
 
-from clinic_network import api, lifecycle, tenancy
+from clinic_network import api, lifecycle, tenancy, transaction
 from clinic_network.billing import gateway as gateways
 from clinic_network.billing.gateway import PAYMENT_FAILED, PAYMENT_METHOD_ATTACHED, PAYMENT_SUCCEEDED
+from clinic_network.transaction import TransactionLost
 
 SETTINGS = "Clinic Billing Settings"
 PROFILE = "Clinic Billing Profile"
@@ -170,37 +171,6 @@ def on_lifecycle_event(event, method=None):
 		)
 
 
-# TODO(#7): switch to clinic_network.transaction.atomic once #7 is fixed and merged; it also
-# cleans up before_commit and the realtime log. _safely/_daily_step must then re-raise its
-# TransactionLost. Until then this touches Frappe's private CallbackManager._functions.
-@contextmanager
-def _savepoint(name: str):
-	"""A savepoint whose rollback also drops the after-commit jobs queued inside it. Frappe's
-	rollback(save_point=...) keeps db.after_commit, so a rolled-back step (an invoice submit that
-	queued its charge) would still run its jobs."""
-	queued = frappe.db.after_commit._functions
-	mark = len(queued)
-	frappe.db.savepoint(name)
-	try:
-		yield
-	except BaseException:
-		while len(queued) > mark:
-			queued.pop()
-		# After a deadlock the server has rolled the whole transaction back and the savepoint is
-		# gone (1305): ignore that, so the original error (the deadlock) is what callers see and
-		# the webhook can retry it (as lifecycle._atomic does).
-		with suppress(Exception):
-			frappe.db.rollback(save_point=name)
-		raise
-
-
-# MariaDB errors after which the transaction is gone: a deadlock (the server rolled the whole
-# transaction back) and a savepoint that went with it. After a lock wait timeout (1205) or a
-# record changed since the snapshot (1020) only the statement failed; the savepoint rollback
-# copes, so those are logged like any other billing failure.
-TRANSACTION_ENDED = frozenset({1213, 1305})
-
-
 def db_error_code(error: BaseException | None) -> int | None:
 	"""The MariaDB error code behind an exception, following its cause/context chain."""
 	seen = set()
@@ -215,14 +185,15 @@ def db_error_code(error: BaseException | None) -> int | None:
 
 def _safely(fn, *args, **kwargs):
 	"""Listener steps: a billing failure is logged and repaired daily, never raised, except when
-	the database ended the transaction. Then the caller's work is gone too, and carrying on would
-	commit half of it (a purge notice without the status change): re-raise."""
+	the database lost the transaction (transaction.atomic raises TransactionLost). Then the
+	caller's work is gone too, and carrying on would commit half of it (a purge notice without
+	the status change): re-raise."""
 	try:
-		with _savepoint("clinic_billing_listener"):
+		with transaction.atomic("clinic_billing_listener"):
 			fn(*args, **kwargs)
-	except Exception as e:
-		if db_error_code(e) in TRANSACTION_ENDED:
-			raise
+	except TransactionLost:
+		raise
+	except Exception:
 		frappe.log_error(title=_("Clinic billing: {0} failed").format(getattr(fn, "__name__", "listener")))
 
 
@@ -445,13 +416,15 @@ def _daily_step(company: str, fn, *args, **kwargs) -> None:
 	"""One clinic's repair, committed on its own (as lifecycle.daily does): a failure costs only
 	that clinic, and no row lock or gateway call is held across clinics. Scheduler only."""
 	try:
-		with _savepoint("clinic_billing_daily"):
+		with transaction.atomic("clinic_billing_daily"):
 			fn(*args, **kwargs)
-	except Exception as e:
-		if db_error_code(e) in TRANSACTION_ENDED:
-			# Only this clinic's step is lost (each step commits on its own): start a fresh
-			# transaction and go on with the other clinics.
-			frappe.db.rollback()
+	except TransactionLost as e:
+		if not e.rolled_back:
+			raise  # the connection can't be used again: end the job
+		# atomic() rolled the transaction back in full; only this clinic's step is lost (each step
+		# commits on its own), so go on with the other clinics in the fresh transaction.
+		frappe.log_error(title=_("Clinic billing: daily repair failed for {0}").format(company))
+	except Exception:
 		frappe.log_error(title=_("Clinic billing: daily repair failed for {0}").format(company))
 	_commit()
 
@@ -584,7 +557,7 @@ def apply_event(event: gateways.GatewayEvent, gateway: str) -> str:
 		if _seen(name):  # a concurrent delivery finished while this one waited for the lock
 			return DUPLICATE
 		try:
-			with _savepoint("clinic_billing_event"):
+			with transaction.atomic("clinic_billing_event"):
 				if not profile_name:
 					outcome, detail, company = IGNORED, "Unknown gateway customer", None
 				else:
