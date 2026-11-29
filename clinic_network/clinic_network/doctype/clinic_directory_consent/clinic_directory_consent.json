@@ -14,6 +14,11 @@
   "consented_on",
   "ended_on",
   "ended_by",
+  "account_section",
+  "user_linked_on",
+  "by_clinic_admin",
+  "column_break_2",
+  "notified",
   "published_section",
   "clinic_name",
   "published_name",
@@ -50,7 +55,8 @@
    "options": "User",
    "reqd": 1,
    "read_only": 1,
-   "search_index": 1
+   "search_index": 1,
+   "in_list_view": 1
   },
   {
    "fieldname": "status",
@@ -71,8 +77,7 @@
    "fieldtype": "Datetime",
    "label": "Consented On",
    "reqd": 1,
-   "read_only": 1,
-   "in_list_view": 1
+   "read_only": 1
   },
   {
    "description": "When the consent was withdrawn, or replaced by a newer one.",
@@ -86,6 +91,38 @@
    "fieldtype": "Link",
    "label": "Ended By",
    "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "account_section",
+   "fieldtype": "Section Break",
+   "label": "The consenting account"
+  },
+  {
+   "description": "When this account was linked to the provider (Healthcare Practitioner > User). A consent proves that the linked account agreed, not who the person is.",
+   "fieldname": "user_linked_on",
+   "fieldtype": "Datetime",
+   "label": "Account Linked On",
+   "read_only": 1,
+   "in_list_view": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "by_clinic_admin",
+   "fieldtype": "Check",
+   "label": "Account Is a Clinic Admin",
+   "read_only": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "column_break_2",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Who was emailed about this consent: given by a Clinic Admin account, or by an account linked in the last 30 days.",
+   "fieldname": "notified",
+   "fieldtype": "Small Text",
+   "label": "Notified",
    "read_only": 1
   },
   {
@@ -122,7 +159,7 @@
   }
  ],
  "links": [],
- "modified": "2026-11-29 00:00:00.000000",
+ "modified": "2026-11-29 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Directory Consent",

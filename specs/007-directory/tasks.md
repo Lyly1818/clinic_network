@@ -51,3 +51,7 @@ lifecycle tests were written first and failed before `directory.py` existed.
   without the generation check), the lock and the Cross Clinic Access Log row of a Guest rebuild
 - [X] T018 Page on the configured `platform_domain` only; specialty copied from the department
   into the row; optional provider public name; FR-007 matches the code
+- [X] T019 Review of #18: consent notice (admin account, or linked in the last 30 days) to the
+  practitioner's own address and the other admins, recorded on the consent (FR-011); fresh snapshot
+  before a rebuild (test with a second connection, fails without it); Clinic Admin reads the
+  clinic's consents (test)

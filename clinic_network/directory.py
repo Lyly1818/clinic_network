@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 import frappe
 import redis
 from frappe import _
-from frappe.utils import now_datetime
+from frappe.utils import add_days, escape_html, format_datetime, get_datetime, now_datetime
 
 from clinic_network import api, domains, lifecycle, tenancy
 
@@ -34,6 +34,7 @@ LOCK_KEY = "clinic_network:directory:rebuild"
 CACHE_SECONDS = 600  # backstop for changes made without document hooks
 LOCK_SECONDS = 30  # a crashed rebuild frees the lock after this
 LOCK_WAIT_SECONDS = 5  # then rebuild without the lock rather than keep a visitor waiting
+LINK_NOTICE_DAYS = 30  # a consent by an account linked more recently than this is notified
 
 CLINIC_KEYS = ("booking_link", "languages", "location", "name", "providers", "specialty", "virtual")
 PROVIDER_KEYS = ("booking_link", "languages", "location", "name", "specialty", "virtual")
@@ -281,8 +282,9 @@ def _cached() -> list[dict]:
 		generation = _generation()  # read before the build: a change committing during it bumps it
 		if locked and (built := _cached_for(generation)) is not None:
 			return built  # built by the visitor we waited for
+		cacheable = _fresh_snapshot()
 		built = _build()
-		if generation is not None:
+		if generation is not None and cacheable:
 			frappe.cache.set_value(
 				CACHE_KEY, {"generation": generation, "built": built}, expires_in_sec=CACHE_SECONDS
 			)
@@ -291,6 +293,23 @@ def _cached() -> list[dict]:
 		if locked:
 			with suppress(redis.exceptions.RedisError):
 				lock.release()
+
+
+def _fresh_snapshot() -> bool:
+	"""Make the build read what is committed now, after the generation was read. MariaDB runs at
+	REPEATABLE READ: a transaction keeps the snapshot of its first read, so a build in a request
+	that read anything before a withdrawal committed would see the withdrawn provider and be
+	tagged with the generation bumped after that commit (served for up to CACHE_SECONDS).
+
+	A transaction that hasn't written has nothing to keep: it is rolled back, and the build's first
+	read starts a new snapshot. One that has written keeps its snapshot (and its writes), and its
+	build is not cached. Returns whether the build may be cached. In tests the test's own
+	transaction always holds the fixtures' writes; the build is cached there so the cache can be
+	tested (TestPageEndToEnd covers the rollback with a second connection)."""
+	if not frappe.db.transaction_writes:
+		frappe.db.rollback()
+		return True
+	return bool(frappe.flags.in_test)
 
 
 def _invalidate():
@@ -498,10 +517,118 @@ def give_consent() -> dict:
 			"consent_text": proposal.consent_text,
 		}
 	)
+	doc.user_linked_on = linked_on(proposal.practitioner, proposal.user)
+	doc.by_clinic_admin = int(ADMIN_ROLE in frappe.get_roles(proposal.user))
+	reason = notice_reason(doc)
+	recipients = notice_recipients(proposal.company, proposal.practitioner, proposal.user) if reason else []
+	doc.notified = "\n".join(recipients) or None
 	doc.flags.directory_consent = True
 	# The practitioner's own record, written for them (no role may create it; see the controller).
 	doc.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	if recipients and not _send_notice(doc, recipients, reason):
+		not_sent = _("(not sent: outgoing email isn't set up)")
+		doc.db_set("notified", "\n".join([doc.notified, not_sent]))
 	return {"consented": True}
+
+
+# --- telling people about a consent they may not know of ------------------------------------------
+# The clinic sets Healthcare Practitioner.user_id, so an admin can link a colleague's practitioner
+# record to an account they control and consent as it. A consent proves the linked account agreed,
+# not the person. That can't be told apart from an owner who is also the practitioner, so it is
+# made visible instead: such consents are emailed to the practitioner's own address on file and to
+# the clinic's other Clinic Admins, and recorded on the consent.
+
+
+def linked_on(practitioner: str, user: str):
+	"""When `user` was last linked to the practitioner: the newest Version of the practitioner that
+	set user_id to them. Without one (linked when the record was created), its creation. A link set
+	without document hooks (db.set_value; no clinic user can do that) leaves no Version and reads as
+	the creation."""
+	for version in frappe.get_all(
+		"Version",
+		filters={"ref_doctype": PRACTITIONER, "docname": practitioner, "data": ["like", '%"user_id"%']},
+		fields=["creation", "data"],
+		order_by="creation desc",
+	):
+		changed = (frappe.parse_json(version.data or "{}") or {}).get("changed") or []
+		if any(c[0] == "user_id" and len(c) > 2 and c[2] == user for c in changed):
+			return version.creation
+	return frappe.db.get_value(PRACTITIONER, practitioner, "creation")
+
+
+def notice_reason(doc) -> str | None:
+	"""Why this consent must be notified, or None."""
+	if doc.by_clinic_admin:
+		return _("the account that consented holds the Clinic Admin role")
+	if doc.user_linked_on and get_datetime(doc.user_linked_on) > add_days(now_datetime(), -LINK_NOTICE_DAYS):
+		return _("the account that consented was linked to this provider on {0}").format(
+			format_datetime(doc.user_linked_on)
+		)
+	return None
+
+
+def notice_recipients(company: str, practitioner: str, user: str) -> list[str]:
+	"""The practitioner's own address on file (their primary contact's, not the linked account's)
+	and the clinic's other enabled Clinic Admins."""
+	recipients = []
+	own = frappe.db.get_value(PRACTITIONER, practitioner, "email_id")
+	if own:
+		recipients.append(own.strip())
+	admins = set(
+		frappe.get_all("Has Role", filters={"role": ADMIN_ROLE, "parenttype": "User"}, pluck="parent")
+	)
+	admins.discard(user)
+	staff = frappe.get_all(
+		"User Permission",
+		filters={"allow": "Company", "for_value": company, "user": ["in", sorted(admins) or [""]]},
+		pluck="user",
+	)
+	for email in frappe.get_all(
+		"User",
+		filters={"name": ["in", sorted(set(staff)) or [""]], "enabled": 1},
+		pluck="email",
+		order_by="name",
+	):
+		if email and email not in recipients:
+			recipients.append(email)
+	return recipients
+
+
+def _send_notice(doc, recipients: list[str], reason: str) -> bool:
+	"""Queue the notice; False when outgoing email isn't set up (logged for the platform: the
+	practitioner's consent doesn't wait for the site's mail settings)."""
+	e = escape_html
+	message = "<br><br>".join(
+		[
+			_("{0} consented on {1} to list {2} in the public directory for {3}, as: {4}, {5}.").format(
+				e(doc.user),
+				e(format_datetime(doc.consented_on)),
+				e(doc.published_name),
+				e(doc.clinic_name or ""),
+				e(doc.published_name),
+				e(doc.published_specialty or _("no specialty")),
+			),
+			_(
+				"You are told because {0}. A consent shows that this account agreed, not who the person is."
+			).format(e(reason)),
+			_(
+				"If {0} didn't agree to this, a Clinic Admin of {1} can remove the provider from the clinic's "
+				"Clinic Directory Listing; it leaves the directory at once."
+			).format(e(doc.published_name), e(doc.clinic_name or "")),
+		]
+	)
+	try:
+		# Email Queue: sent only if the transaction commits; each recipient gets their own email.
+		frappe.sendmail(
+			recipients=recipients,
+			subject=_("Directory: a consent to list {0}").format(doc.published_name),
+			message=message,
+		)
+	except frappe.OutgoingEmailError:
+		frappe.clear_messages()
+		frappe.log_error(title=f"Directory consent {doc.name}: notice not sent", reference_doctype=CONSENT)
+		return False
+	return True
 
 
 @frappe.whitelist(methods=["POST"])

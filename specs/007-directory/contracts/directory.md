@@ -45,6 +45,9 @@ Administrator included.
 | `status` | Select | `Given`, `Withdrawn` (by the practitioner), `Superseded` (by a newer consent) |
 | `consented_on` | Datetime | |
 | `ended_on`, `ended_by` | Datetime, Link User | set when Withdrawn or Superseded |
+| `user_linked_on` | Datetime | when `user` was linked to the practitioner (`directory.linked_on`: the newest Healthcare Practitioner Version that set `user_id` to them, else the practitioner's creation) |
+| `by_clinic_admin` | Check | the consenting account held Clinic Admin |
+| `notified` | Small Text | who was emailed (below); "(not sent: ...)" appended when outgoing email isn't set up |
 | `clinic_name`, `published_name`, `published_specialty` | Data | what was agreed to |
 | `consent_text` | Long Text | the exact text shown (`directory.consent_text`) |
 
@@ -73,6 +76,15 @@ Active and belongs to their clinic; and the clinic's listing has a proposed row 
 refusal for every other case. A new consent supersedes the practitioner's earlier Given ones.
 `withdraw_consent` runs its write inside `api.cross_clinic` so it works in every clinic status (a
 Suspended clinic can't write otherwise).
+
+**Consent notice.** When the consenting account holds Clinic Admin, or was linked to the
+practitioner less than `LINK_NOTICE_DAYS` (30) days ago, `give_consent` emails (Email Queue, sent on
+commit, one email per recipient) the practitioner's own address on file (`Healthcare
+Practitioner.email_id`, from their primary contact, not the linked account) and the clinic's other
+enabled Clinic Admins (Company User Permission for that clinic). The consent records
+`by_clinic_admin`, `user_linked_on` and `notified`; the clinic's Clinic Admins see them in the
+Clinic Directory Consent list. If outgoing email isn't set up, the consent still goes through, an
+Error Log is written and `notified` says so.
 
 `public_entries()` output, sorted by clinic name, providers by name:
 
@@ -155,6 +167,11 @@ session's CSRF token.
 ## Cache (`hooks_parts/directory.py`)
 
 - **Value**: `clinic_network:directory` = `{"generation": g, "built": [...]}`, 10 minutes.
+- **Fresh snapshot**: MariaDB runs at REPEATABLE READ, so after reading the generation and before
+  building, `_fresh_snapshot` rolls back a transaction that hasn't written (a Guest GET has nothing
+  to keep): the build's first read then sees what is committed now. A transaction that has written
+  keeps its snapshot and its build is not cached (in tests it is, since the test's transaction
+  always holds the fixtures' writes).
 - **Generation**: `clinic_network:directory:generation`, a Redis counter (`INCR`). A cached value is
   served only when its `generation` equals the counter now. A rebuild reads the counter *before*
   it reads the data.
@@ -181,7 +198,11 @@ session's CSRF token.
   it): at most one per 10 minutes plus one after each change listed under Cache. The rebuild lock
   keeps visitors arriving together on a cold cache to one rebuild (unless it takes over 5 s).
 - Each withdrawal writes one Cross Clinic Access Log row too (its write runs in `cross_clinic`).
-- A clinic admin who links a practitioner to an account they control can consent as that account
-  (spec, Assumptions).
+- **A consent proves that the linked account agreed, not who the person is.** The clinic sets
+  `Healthcare Practitioner.user_id` (Marley and `provisioning._practitioner_user_allowed` allow any
+  staff account of the same clinic, the admin's own included), so a clinic admin can link a
+  colleague's record to an account they control and consent as it. This can't be told apart from an
+  owner who is also the practitioner; it is made visible instead (consent notice above, and the
+  consent list). A link set without document hooks reads as the practitioner's creation date.
 - No pagination: every view filters the whole (cached) list and reads each listed clinic's status.
   Fine for tens of clinics; put an nginx `limit_req` on `/directory` in production.

@@ -16,7 +16,9 @@ Healthcare Practitioner ─────────────┘  user_id ─�
 - **Provider row**: the clinic's *proposal* (`listed`) and the values it proposes to publish
   (`display_name`, `specialty`, location, Virtual, languages, booking link).
 - **Consent**: the practitioner's answer, for (company, practitioner), by `user`, with the consent
-  text shown and the `published_name` / `published_specialty` agreed to.
+  text shown and the `published_name` / `published_specialty` agreed to. It also records when that
+  account was linked (`user_linked_on`), whether it is a Clinic Admin, and who was emailed about the
+  consent (`notified`): a consent proves the linked account agreed, not the person.
 
 A provider is published when the row is proposed **and** the latest Given consent is by the
 practitioner's current `user_id` (enabled, staff of that clinic only) **and** it names the row's

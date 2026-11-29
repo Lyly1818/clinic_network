@@ -559,6 +559,41 @@ class TestPageEndToEnd(EndToEndCase):
 				self.assertEqual(response.status_code, 404)
 				self.assertNotIn("End To End Clinic", response.get_data(as_text=True))
 
+	def test_a_rebuild_reads_past_an_older_snapshot(self):
+		"""REPEATABLE READ: a request that read anything before a withdrawal committed on another
+		connection still sees the old data in its transaction. The rebuild must not: it starts a
+		fresh snapshot after reading the generation."""
+		from frappe.database import get_db
+
+		conf = frappe.conf
+		other = get_db(
+			socket=conf.db_socket,
+			host=conf.db_host,
+			port=conf.db_port,
+			user=conf.db_user or conf.db_name,
+			password=conf.db_password,
+			cur_db_name=conf.db_name,
+		)
+		[consent] = frappe.get_all(
+			CONSENT, filters={"company": self.f.A.company, "status": "Given"}, pluck="name"
+		)
+		frappe.db.commit()  # nothing written in this transaction from here on
+		try:
+			self.assertIn("Practitioner A", provider_names(directory().public_entries()))
+			# (in tests the rebuild's Cross Clinic Access Log row is written in this transaction; in
+			# production it is queued)
+			frappe.db.commit()
+			frappe.db.sql("select name from `tabUser` limit 1")  # this request's snapshot starts here
+			other.sql(f"update `tab{CONSENT}` set status='Withdrawn' where name=%s", consent)
+			other.commit()  # the withdrawal commits elsewhere ...
+			directory()._invalidate()  # ... and its after-commit hook bumps the generation
+			self.assertNotIn("Practitioner A", provider_names(directory().public_entries()))
+		finally:
+			other.sql(f"update `tab{CONSENT}` set status='Given' where name=%s", consent)
+			other.commit()
+			other.close()
+			directory()._invalidate()
+
 	def test_guest_rest_reads_return_nothing(self):
 		for path in (
 			f"/api/resource/{LISTING}",
@@ -895,3 +930,100 @@ class TestHost(DirectoryCase):
 				self.assertNotIn("Host Clinic", html)
 		with on_platform_domain(""):  # not configured: nowhere
 			self.assertEqual(render(PLATFORM_HOST)[0], 404)
+
+
+# --- consents a practitioner may not know of are notified -------------------------------------------
+
+
+class TestConsentNotice(DirectoryCase):
+	"""The clinic sets Healthcare Practitioner.user_id, so an admin can relink a colleague's record to
+	their own account and consent as it. Such consents (by a Clinic Admin account, or by an account
+	linked in the last 30 days) are emailed to the practitioner's own address and the other admins."""
+
+	OWN_EMAIL = "second-a-own-address@practitioners.test"
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.admin_a = make_user("directory-admin-a@clinic-a.test", [ADMIN_ROLE])
+		cls.other_admin_a = make_user("directory-other-admin-a@clinic-a.test", [ADMIN_ROLE])
+		cls.admin_b = make_user("directory-admin-b@clinic-b.test", [ADMIN_ROLE])
+		grant_clinic(cls.admin_a, cls.f.A.company)
+		grant_clinic(cls.other_admin_a, cls.f.A.company)
+		grant_clinic(cls.admin_b, cls.f.B.company)
+		tenancy.clear_membership_cache()
+
+	def setUp(self):
+		super().setUp()
+		frappe.db.set_value(
+			"Healthcare Practitioner",
+			self.a2,
+			{"status": "Active", "department": self.dept, "email_id": self.OWN_EMAIL, "user_id": None},
+		)
+		set_listing(self.f.A.company, "Notice Clinic", [(self.a2, 1)], consent=False)
+		self.sent = []
+		patcher = patch("frappe.sendmail", side_effect=lambda **kw: self.sent.append(kw))
+		patcher.start()
+		self.addCleanup(patcher.stop)
+
+	def consent(self):
+		return frappe.get_all(CONSENT, filters={"practitioner": self.a2, "status": "Given"}, fields=["*"])[0]
+
+	def test_an_admin_who_relinks_a_practitioner_to_themselves_is_notified(self):
+		doc = frappe.get_doc("Healthcare Practitioner", self.a2)
+		doc.user_id = self.admin_a  # a normal save: leaves a Version
+		doc.save()
+		with as_user(self.admin_a):
+			directory().give_consent()  # it works: the account is the linked one
+		self.assertIn("Directory Second A", provider_names(directory().public_entries()))
+		consent = self.consent()
+		self.assertEqual((consent.user, consent.by_clinic_admin), (self.admin_a, 1))
+		self.assertTrue(consent.user_linked_on)
+		[mail] = self.sent
+		self.assertEqual(sorted(mail["recipients"]), sorted([self.OWN_EMAIL, self.other_admin_a]))
+		self.assertNotIn(self.admin_b, mail["recipients"])  # another clinic's admin is never told
+		self.assertIn(self.admin_a, mail["message"])
+		self.assertEqual(consent.notified.splitlines(), mail["recipients"])
+		frappe.db.set_value("Healthcare Practitioner", self.a2, "user_id", None)
+
+	def test_a_recently_linked_account_is_notified(self):
+		doc = frappe.get_doc("Healthcare Practitioner", self.a2)
+		doc.user_id = practitioner_user(self.a2, self.f.A.company)
+		frappe.db.set_value("Healthcare Practitioner", self.a2, "user_id", None)
+		doc.reload()
+		doc.user_id = f"dir-{frappe.scrub(self.a2)}@practitioners.test"
+		doc.save()
+		with as_user(doc.user_id):
+			directory().give_consent()
+		consent = self.consent()
+		self.assertEqual(consent.by_clinic_admin, 0)
+		self.assertGreater(consent.user_linked_on, frappe.utils.add_days(frappe.utils.now_datetime(), -1))
+		[mail] = self.sent
+		self.assertEqual(
+			sorted(mail["recipients"]), sorted([self.OWN_EMAIL, self.other_admin_a, self.admin_a])
+		)
+
+	def test_an_account_linked_long_ago_is_not_notified(self):
+		user = practitioner_user(self.a2, self.f.A.company)  # no Version: reads as the record's creation
+		old = frappe.utils.add_days(frappe.utils.now_datetime(), -60)
+		creation = frappe.db.get_value("Healthcare Practitioner", self.a2, "creation")
+		frappe.db.set_value("Healthcare Practitioner", self.a2, "creation", old, update_modified=False)
+		try:
+			with as_user(user):
+				directory().give_consent()
+		finally:
+			frappe.db.set_value(
+				"Healthcare Practitioner", self.a2, "creation", creation, update_modified=False
+			)
+		consent = self.consent()
+		self.assertEqual((consent.by_clinic_admin, consent.notified), (0, None))
+		self.assertEqual(self.sent, [])
+
+	def test_the_clinic_admin_reads_its_own_clinics_consents(self):
+		give_consent(self.a2, self.f.A.company)
+		name = self.consent().name
+		self.assertTrue(frappe.has_permission(CONSENT, "read", doc=name, user=self.admin_a))
+		self.assertIn(name, visible_names(self.admin_a, CONSENT))
+		self.assertEqual(visible_names(self.admin_b, CONSENT), [])
+		self.assertEqual(reachable_paths(self.admin_b, CONSENT, name), [])
+		self.assertFalse(frappe.has_permission(CONSENT, "write", doc=name, user=self.admin_a))

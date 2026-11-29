@@ -218,6 +218,8 @@ on the next view.
   only at the generation it was built at, so a rebuild that read the data before a change committed
   is never served after it. One rebuild runs at a time (a Redis lock). The cache also expires after
   10 minutes, for changes made without document hooks. Clinic Account status is not cached (FR-005).
+  The build starts a fresh database snapshot after reading the generation (REPEATABLE READ: an
+  earlier read in the same transaction would otherwise pin the data from before the change).
 - **FR-008**: A provider is published only with the practitioner's own consent, a **Clinic Directory
   Consent** (`direct`) written by `directory.give_consent()` for the session user only, who must be
   the user linked to the practitioner (`Healthcare Practitioner.user_id`), linked to no other
@@ -233,6 +235,10 @@ on the next view.
   published until they consent again; a new consent supersedes the old one. The clinic's location,
   Virtual, languages and booking link are shown in the consent text as set by the clinic and need no
   fresh consent.
+- **FR-011**: A consent given by an account that holds Clinic Admin, or by an account linked to the
+  practitioner in the last 30 days, is emailed to the practitioner's own address on file and to the
+  clinic's other Clinic Admins, and the consent records that (and who was told). The clinic's Clinic
+  Admins can read their clinic's consents (who, when, linked since when), never write them.
 
 ### Key Entities
 
@@ -273,10 +279,12 @@ on the next view.
   clinic's.
 - **The user link is the clinic's.** `Healthcare Practitioner.user_id` is set by whoever may edit
   the practitioner (the clinic's staff with Marley's roles). A clinic admin who links a practitioner
-  to an account they control can consent as that account. Mitigations: the consent is void once the
-  link changes, the account must be staff of that clinic only and linked to no other practitioner,
-  and every consent records the account. Fully closing it needs a person-verified link (for example
-  an email confirmation to the practitioner), a follow-up.
+  to an account they control can consent as that account: a consent proves the linked account
+  agreed, not the person. Mitigations: the consent is void once the link changes; the account must be
+  staff of that clinic only and linked to no other practitioner; every consent records the account,
+  whether it is a Clinic Admin and since when it is linked; and such consents (admin account, or
+  linked in the last 30 days) are emailed to the practitioner's own address and the other admins
+  (FR-011). Fully closing it needs a person-verified link, a follow-up.
 - **No notification** to the practitioner when they are proposed: the clinic tells them; a
   follow-up if wanted.
 - **Past due clinics are not listed** (the card says Active/Trial only).
