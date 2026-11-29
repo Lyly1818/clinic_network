@@ -162,7 +162,8 @@ Desk page `clinic-billing` shows these.
   Listener and daily steps never raise a billing failure, except `TransactionLost` (the database
   lost the transaction): a listener re-raises it (its caller's work is gone too); the daily job
   carries on with the next clinic when atomic() could roll back in full (`rolled_back`; each clinic
-  commits on its own) and re-raises otherwise. After a lock wait timeout or a changed record only
+  commits on its own) and re-raises otherwise (a dead connection). A loss inside a listener (a doc
+  event, where Frappe won't roll back) is rolled back in full by the `atomic` block outside it. After a lock wait timeout or a changed record only
   the statement failed, so it's logged like any other billing failure.
 - Open invoices leave out those of a cancelled Subscription: a cancelled clinic's old debt
   neither blocks its reactivation nor is charged automatically (a person decides).

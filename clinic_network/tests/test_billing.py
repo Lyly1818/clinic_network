@@ -821,8 +821,12 @@ class TestPaidUpAndOldDebt(BillingTestCase):
 		def lost():
 			raise transaction.TransactionLost(rolled_back=False)
 
-		with self.assertRaises(transaction.TransactionLost):
-			billing._safely(lost)
+		frappe.db._disable_transaction_control += 1  # as Frappe runs a doc-event listener
+		try:
+			with self.assertRaises(transaction.TransactionLost):
+				billing._safely(lost)
+		finally:
+			frappe.db._disable_transaction_control -= 1
 
 	def test_a_lock_wait_timeout_in_a_listener_step_is_only_logged(self):
 		# Only the statement failed; the transaction (a clinic admin's cancel) goes on.
@@ -843,12 +847,65 @@ class TestPaidUpAndOldDebt(BillingTestCase):
 		billing._daily_step("Clinic Two", lambda: ran.append(1))
 		self.assertEqual(ran, [1])
 
-	def test_a_transaction_lost_without_rollback_stops_the_daily_run(self):
-		def lost_in_a_doc_event():
-			raise transaction.TransactionLost(rolled_back=False)  # the connection can't be used
+	def test_a_dead_connection_stops_the_daily_run(self):
+		"""Only when even a full rollback fails (the connection is gone) does the run stop."""
+		real_rollback = frappe.db.rollback
 
-		with self.assertRaises(transaction.TransactionLost):
-			billing._daily_step("Clinic One", lost_in_a_doc_event)
+		def rollback(*args, **kwargs):
+			if kwargs.get("save_point"):
+				return real_rollback(*args, **kwargs)
+			raise ConnectionError("synthetic: connection lost")
+
+		def lost_in_a_doc_event():
+			raise transaction.TransactionLost(rolled_back=False)
+
+		with patch.object(frappe.db, "rollback", side_effect=rollback):
+			with self.assertRaises(transaction.TransactionLost) as raised:
+				billing._daily_step("Clinic One", lost_in_a_doc_event)
+		self.assertFalse(raised.exception.rolled_back)
+
+	def test_daily_makes_a_clinic_paid_by_hand_active(self):
+		deliver(event(PAYMENT_FAILED, self.one, invoice=self.invoice))
+		grace_ends_on = frappe.get_doc("Clinic Account", self.one).grace_ends_on
+		with freeze_time(grace_ends_on), patch.object(lifecycle, "_commit"):
+			lifecycle.daily()
+		self.assertEqual(status(self.one), lifecycle.SUSPENDED)
+		self.settle_by_hand(self.invoice)  # no webhook arrives
+		billing.daily()
+		self.assertEqual(status(self.one), lifecycle.ACTIVE)
+
+	def test_daily_leaves_a_clinic_past_due_before_its_first_invoice(self):
+		fresh_account(self.one)  # Trial, no invoice yet
+		lifecycle.transition(self.one, lifecycle.PAST_DUE, "synthetic: trial ended", "Scheduler")
+		billing.daily()
+		self.assertEqual(status(self.one), lifecycle.PAST_DUE)
+
+	def test_daily_leaves_a_clinic_with_an_unpaid_invoice_past_due(self):
+		deliver(event(PAYMENT_FAILED, self.one, invoice=self.invoice))
+		billing.daily()
+		self.assertEqual(status(self.one), lifecycle.PAST_DUE)
+
+	def test_old_debt_of_a_cancelled_subscription_is_left_to_a_person(self):
+		debt = self.invoice  # unpaid when the clinic cancels
+		lifecycle.cancel(self.one, "synthetic: clinic cancelled", "Clinic")
+		with patch("frappe.enqueue"):
+			lifecycle.transition(self.one, lifecycle.ACTIVE, "synthetic: reactivated", "Platform Admin")
+		billing.setup_clinic(self.one)  # new Subscription: invoices this month at once
+		new = [r.name for r in invoices(self.one) if r.name != debt]
+		self.assertEqual(len(new), 1)
+		with patch("frappe.enqueue") as enqueue:
+			deliver(event(PAYMENT_METHOD_ATTACHED, self.one))
+		queued = [c.kwargs["invoice"] for c in enqueue.call_args_list if c.args[0].endswith("charge_invoice")]
+		self.assertEqual(queued, new)  # the old debt isn't charged automatically
+		self.assertIsNone(billing.charge_invoice(debt))
+		self.assertEqual(pay(self.one, new[0]), "Applied")
+		self.assertEqual(status(self.one), lifecycle.ACTIVE)  # the old debt doesn't block it
+
+	def test_cancel_after_grace_cant_be_turned_on_while_billing_is_enabled(self):
+		ss = frappe.get_doc("Subscription Settings")
+		ss.cancel_after_grace = 1
+		with self.assertRaises(frappe.ValidationError):
+			ss.save()
 
 	def test_a_booked_payment_for_a_cancelled_clinic_is_flagged_as_booked(self):
 		title = "Clinic billing: a gateway payment needs a person"
@@ -1319,3 +1376,56 @@ class TestWebhookChangesStatusEndToEnd(FrappeAPITestCase):
 		)
 		self.assertEqual(status(self.company), lifecycle.ACTIVE)
 		self.assertEqual(frappe.db.get_value("Sales Invoice", self.invoice, "status"), "Paid")
+
+
+class TestDeadlockInAListenerDuringTheDailyRun(IntegrationTestCase):
+	"""Re-review R6: a real deadlock inside a lifecycle listener (a doc event, where Frappe won't
+	roll back) during the daily run costs only that clinic's step; the run goes on. Real
+	rollbacks, so the clinics are committed and removed afterwards."""
+
+	CLINICS = (("Deadlock Clinic One (Test)", "DL1T"), ("Deadlock Clinic Two (Test)", "DL2T"))
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		ensure_master_key()
+		cls.companies = [make_company(*c) for c in cls.CLINICS]
+		frappe.db.commit()
+
+	@classmethod
+	def tearDownClass(cls):
+		for company in cls.companies:
+			for doctype in ("Clinic Lifecycle Event", "Clinic Account"):
+				frappe.db.delete(doctype, {"company": company})
+		frappe.db.commit()
+		tenancy.clear_membership_cache()
+		super().tearDownClass()
+
+	def setUp(self):
+		for company in self.companies:
+			fresh_account(company, "Active")
+		frappe.db.commit()
+
+	def deadlocked_listener(self, company):
+		frappe.db.sql("rollback")  # as the server does on a deadlock: transaction and savepoints gone
+		raise frappe.QueryDeadlockError("synthetic: deadlock in the listener")
+
+	def run_steps(self, runner):
+		one, two = self.companies
+		with patch.object(billing, "_cancel_subscription", side_effect=self.deadlocked_listener):
+			runner(one, lifecycle.cancel, one, "synthetic: auto-cancel", "Scheduler")
+			runner(two, lifecycle.payment_failed, two, "synthetic: next clinic")
+		frappe.db.rollback()  # read what the steps committed
+		return status(one), status(two)
+
+	def test_the_lifecycle_daily_run_goes_on(self):
+		self.assertEqual(
+			self.run_steps(lambda company, fn, *args: lifecycle._isolated(company, fn, *args)),
+			(lifecycle.ACTIVE, lifecycle.PAST_DUE),
+		)
+
+	def test_the_billing_daily_run_goes_on(self):
+		self.assertEqual(
+			self.run_steps(lambda company, fn, *args: billing._daily_step(company, fn, *args)),
+			(lifecycle.ACTIVE, lifecycle.PAST_DUE),
+		)

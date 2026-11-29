@@ -69,3 +69,4 @@ implementation.
 
 - [X] T029 Tests first: webhook retries `TransactionLost`; listener steps re-raise it; the daily job goes on after a rolled-back loss and stops otherwise; a failed listener step drops its after-commit job and realtime message
 - [X] T030 Replace billing's own `_savepoint` with `transaction.atomic` in listener, daily and webhook steps
+- [X] T031 Review of #10: restore five #6 tests cut by an edit; `transaction.atomic` rolls back in full an inner loss from a doc event once outside it, so one clinic's deadlocked listener doesn't stop the daily runs (real-rollback test for `lifecycle._isolated` and `billing._daily_step`); docstrings: a lock wait timeout doesn't lose the transaction
