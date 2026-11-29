@@ -173,11 +173,13 @@ marked yet, also removes its API key. It doesn't mark that grant: the hourly job
 the system (`Administrator`) in that grant's own clinic's log, so one clinic's admin never appears
 in another clinic's log.
 
-All of this happens in the caller's transaction (`_end_sessions`), never through
-`frappe.sessions.clear_sessions`, whose `delete_session` commits after each session: a failure
-later in `approve`, `revoke` or the expiry job rolls back the grant's change, its audit step, the
-session deletes and the key removal together. The cached sessions are dropped at once and again
-after the commit (a request in between could write one back).
+All of this happens in the caller's transaction (`clinic_network.sessions.end_sessions`), never
+through `frappe.sessions.clear_sessions`, whose `delete_session` commits after each session: a
+failure later in `approve`, `revoke` or the expiry job rolls back the grant's change, its audit
+step, the session deletes and the key removal (`api_key` and the stored `api_secret`) together.
+The cached sessions are dropped at once and again after the commit, by row and by user (a session
+can be cached with no row). When the support user ends their own grant, their request doesn't
+write its session back after the response, and its cookies are cleared.
 
 ## Known limits
 

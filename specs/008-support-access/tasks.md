@@ -93,6 +93,15 @@ description: "Task list for Support Access Grants (Wave 2, batch B3)"
 - [X] T029 `_end_sessions`: delete the Sessions rows in the transaction, drop the cache now and in
   `after_commit`; used by `approve` and `_end_sign_ins`
 
+## Phase 11: Review of #22 (head d04814d)
+
+- [X] T030 R1: a support user who ends their own grant after ten minutes keeps no session (Frappe's
+  after-response session update re-cached it); test first
+- [X] T031 One helper, `clinic_network/sessions.py` (`end_sessions(users)`): rows in the
+  transaction, cache dropped now, after the commit and by user, the current request's session not
+  written back, the "logged out" Activity Log row; `api_secret` removed with the key; a failed
+  revocation leaves the old cookie working
+
 ## Phase 9: Fourth independent review (head 0f24118)
 
 - [X] T026 R-A: the print/export filter checks what Frappe will dispatch (its API URL map, the

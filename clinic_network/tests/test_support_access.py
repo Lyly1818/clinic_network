@@ -19,7 +19,7 @@ from frappe.tests.test_api import FrappeAPITestCase, make_request
 from frappe.utils import add_to_date, get_test_client, now_datetime
 from frappe.utils.password import check_password, update_password
 
-from clinic_network import audit, support_access, tenancy
+from clinic_network import audit, sessions, support_access, tenancy
 from clinic_network.tests.fixtures import grant_clinic, make_two_clinics, make_user, whitelisted_for_test
 from clinic_network.tests.suspension_harness import make_clinic_s, put_in
 
@@ -529,14 +529,14 @@ class TestSignInsEndInOneTransaction(SupportAccessCase):
 	approval or an end permanent. Here a failure after the sign-ins are ended rolls everything back:
 	the grant, its audit step, the sessions and the API key stay as they were."""
 
-	def sessions(self) -> int:
+	def session_rows(self) -> int:
 		frappe.db.commit()  # see what the requests committed
 		return frappe.db.count("Sessions", {"user": self.support})
 
 	def signed_in_twice(self):
 		self.session(self.support, SUBDOMAIN["A"])
-		self.session(self.support, SUBDOMAIN["A"])
-		self.assertGreaterEqual(self.sessions(), 2)
+		self.cookie = self.session(self.support, SUBDOMAIN["A"])
+		self.assertGreaterEqual(self.session_rows(), 2)
 
 	def test_a_failed_approval_leaves_the_grant_pending_and_the_sessions_alone(self):
 		old = self.live_grant("A")
@@ -548,7 +548,7 @@ class TestSignInsEndInOneTransaction(SupportAccessCase):
 		with patch.object(support_access, "_log_step", side_effect=RuntimeError("injected")):
 			self.approve(grant, expect=500)
 		self.assertEqual(self.status_of(grant), "Pending")
-		self.assertGreaterEqual(self.sessions(), 2)
+		self.assertGreaterEqual(self.session_rows(), 2)
 
 	def test_a_failed_revocation_leaves_the_grant_its_status_sessions_and_key(self):
 		grant = self.live_grant("A")
@@ -565,13 +565,14 @@ class TestSignInsEndInOneTransaction(SupportAccessCase):
 			response = self.as_(self.admin["A"], "post", M + "revoke", self.own["A"], json={"grant": grant})
 		self.assertEqual(response.status_code, 500, response.data)
 		self.assertEqual(self.status_of(grant), "Approved")
-		self.assertGreaterEqual(self.sessions(), 2)
+		self.assertGreaterEqual(self.session_rows(), 2)
 		self.assertTrue(frappe.db.get_value("User", self.support, "api_key"))
+		self.assertTrue(self.is_support(self.whoami(SUBDOMAIN["A"], headers=self.cookie)))
 		# and when it succeeds, all of it ends together
 		response = self.as_(self.admin["A"], "post", M + "revoke", self.own["A"], json={"grant": grant})
 		self.assertEqual(response.status_code, 200, response.data)
 		self.assertEqual(self.status_of(grant), "Revoked")
-		self.assertEqual(self.sessions(), 0)
+		self.assertEqual(self.session_rows(), 0)
 		self.assertFalse(frappe.db.get_value("User", self.support, "api_key"))
 
 	def test_ended_sessions_leave_the_cache_after_the_commit_too(self):
@@ -583,11 +584,50 @@ class TestSignInsEndInOneTransaction(SupportAccessCase):
 		self.assertEqual(response.status_code, 200, response.data)
 		for sid_hash in stored:
 			self.assertIsNone(frappe.cache.hget("session", sid_hash))
-		frappe.db.commit()  # a fresh snapshot: the request deleted the rows
-		with patch.object(frappe.db, "after_commit") as after_commit:
-			support_access._end_sessions(self.support)
-		self.assertFalse(after_commit.add.called)  # nothing left to end: no callback
+
+	def test_a_cached_session_with_no_row_is_dropped_too(self):
+		"""Frappe's after-response session update can cache a session whose row is gone."""
+		frappe.cache.hset("session", "synthetic-orphan-sid", {"user": self.support})
+		frappe.cache.hset("session", "synthetic-other-sid", {"user": self.f.A.staff})
+		sessions.end_sessions([self.support])
 		frappe.db.rollback()
+		self.assertIsNone(frappe.cache.hget("session", "synthetic-orphan-sid"))
+		self.assertIsNotNone(frappe.cache.hget("session", "synthetic-other-sid"))  # only theirs
+		frappe.cache.hdel("session", "synthetic-other-sid")
+
+	def test_a_support_user_who_ends_their_own_grant_keeps_no_session(self):
+		"""Frappe updates a session after the response (`Session.update`), once ten minutes have
+		passed since the last update: it writes the session to the cache even when its row is gone.
+		That write is reproduced here (the test client never runs after-response callbacks); the
+		next grant must not revive the session."""
+		grant = self.live_grant("A")
+		cookie = self.session(self.support, SUBDOMAIN["A"])
+		table = frappe.qb.DocType("Sessions")
+		frappe.db.commit()
+		(sid_hash,) = (
+			frappe.qb.from_(table).select(table.sid).where(table.user == self.support).run(pluck=True)
+		)
+		cached = frappe.cache.hget("session", sid_hash)
+		self.assertTrue(cached)
+		ended = self.request("post", M + "revoke", SUBDOMAIN["A"], headers=cookie, json={"grant": grant})
+		self.assertEqual(ended.status_code, 200, ended.data)
+		frappe.cache.hset("session", sid_hash, cached)  # the after-response update, once its row is gone
+		self.live_grant("A")
+		self.assertFalse(self.is_support(self.whoami(SUBDOMAIN["A"], headers=cookie)))
+		frappe.cache.hdel("session", sid_hash)
+
+	def test_the_requests_own_ended_session_is_not_written_back(self):
+		with set_user(self.support):
+			frappe.local.session_obj = sentinel = object()
+			try:
+				sessions.end_sessions([self.support])
+				self.assertIsNone(frappe.local.session_obj)
+				frappe.local.session_obj = sentinel
+				sessions.end_sessions([self.f.A.staff])  # someone else's: this request's is kept
+				self.assertIs(frappe.local.session_obj, sentinel)
+			finally:
+				frappe.local.session_obj = None
+				frappe.db.rollback()
 
 	def test_the_cache_is_dropped_again_after_the_commit(self):
 		"""A request between the delete and the commit may write a session back to the cache."""
@@ -596,10 +636,10 @@ class TestSignInsEndInOneTransaction(SupportAccessCase):
 		table = frappe.qb.DocType("Sessions")
 		stored = frappe.qb.from_(table).select(table.sid).where(table.user == self.support).run(pluck=True)
 		with patch.object(frappe.db, "after_commit") as after_commit:
-			support_access._end_sessions(self.support)
+			sessions.end_sessions([self.support])
 		frappe.db.rollback()
-		after_commit.add.assert_called_once()
-		drop_cached = after_commit.add.call_args.args[0]
+		callbacks = [c.args[0] for c in after_commit.add.call_args_list]
+		drop_cached = next(fn for fn in callbacks if fn.__name__ == "drop_cached")  # others: Activity Log
 		frappe.cache.hset("session", stored[0], {"user": self.support})  # written back by a racing request
 		drop_cached()
 		self.assertIsNone(frappe.cache.hget("session", stored[0]))
