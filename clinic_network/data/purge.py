@@ -135,6 +135,7 @@ class _Purge:
 		self.holders = _reference_holders()
 
 	def run(self) -> None:
+		export.fail_pending(self.company)  # no export of the clinic is built or retried from now on
 		self._users()
 		for doctype in purged_doctypes():
 			self._doctype(doctype)
@@ -223,6 +224,17 @@ class _Purge:
 				"Contact", filters={"user": user, "company": ["is", "not set"]}, pluck="name"
 			):
 				self._records("Contact", own, company=None)
+			# Files attached to the user (its avatar): through _files, which keeps a stored file
+			# another row uses; upstream's delete would remove it by name.
+			self._attached_files("User", [user])
+			# Custom Sidebar and Dock are named by hash: their Deleted Document copies (made by
+			# User.on_trash) are found by these names.
+			satellites = [
+				name
+				for dt in USER_SATELLITES
+				if dt != "Notification Settings" and frappe.db.table_exists(dt)
+				for name in frappe.get_all(dt, filters={"user": user}, pluck="name")
+			]
 			self._references("User", [user])
 			for dt, field in USER_ROWS:
 				if frappe.db.table_exists(dt) and frappe.get_meta(dt).has_field(field):
@@ -232,7 +244,7 @@ class _Purge:
 			with api.cross_clinic(REASON):
 				frappe.delete_doc("User", user, ignore_permissions=True, force=True, delete_permanently=True)
 			frappe.db.delete("__UserSettings", {"user": user})
-			deleted.append(user)
+			deleted += [user, *satellites]
 			self.users += 1
 			handled += 1
 		self._users_checkpoint(deleted)
@@ -304,7 +316,9 @@ class _Purge:
 			found = [
 				r["name"]
 				for r in found
-				if (not since or r["creation"] >= since.get(r[name_field], r["creation"]))
+				# a stored name that matched only through the collation (case, trailing spaces) has
+				# no known record creation: kept
+				if (not since or (r[name_field] in since and r["creation"] >= since[r[name_field]]))
 				and (not until or r["creation"] <= until)
 			]
 			if not found:
@@ -336,8 +350,9 @@ class _Purge:
 		stored = frappe.get_all("File", filters={"name": ["in", names]}, fields=["file_url", "thumbnail_url"])
 		paths = {files.stored_path(url) for f in stored for url in (f.file_url, f.thumbnail_url)} - {None}
 		batch = set(names)
+		usage = files.usage(paths)  # one lookup per batch, not per file
 		for path in sorted(paths):
-			if any(r["name"] not in batch for r in files.rows_using(path)):
+			if any(r["name"] not in batch for r in usage[path]):
 				continue
 			if os.path.isfile(path):
 				os.remove(path)

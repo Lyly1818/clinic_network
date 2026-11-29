@@ -11,7 +11,7 @@ import traceback
 
 import frappe
 
-from clinic_network import lifecycle, scope
+from clinic_network import lifecycle, scope, transaction
 
 BATCH = 500
 
@@ -102,9 +102,12 @@ def daily():
 	from clinic_network.data import export, purge
 
 	for step in (export.expire_exports, export.check_exports, purge.daily):
-		frappe.db.savepoint("clinic_data_daily")
 		try:
-			step()
+			with transaction.atomic("clinic_data_daily"):  # also drops what the step queued
+				step()
+		except transaction.TransactionLost as lost:
+			if not lost.rolled_back:
+				raise
+			log_failure(f"Clinic data daily step failed: {step.__name__}", lost, "Scheduled Job Type", None)
 		except Exception as error:
-			frappe.db.rollback(save_point="clinic_data_daily")
 			log_failure(f"Clinic data daily step failed: {step.__name__}", error, "Scheduled Job Type", None)

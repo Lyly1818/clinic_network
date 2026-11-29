@@ -211,6 +211,13 @@ class TestPurge(IntegrationTestCase):
 		planted_file("Patient", p.patient, "thumbnail_url", "/private/files/../../purge-canary-test.txt")
 		planted_file("Patient", p.patient, "file_url", "/private/files//" + os.path.basename(q_own))
 		planted_file("Patient", p.patient, "thumbnail_url", "/private/files/" + os.path.basename(q_own))
+		# a file attached to a P user (its avatar), whose thumbnail names Q's file: deleting the
+		# user must not let upstream delete Q's file by name
+		planted_file("User", p.staff, "thumbnail_url", "/private/files/" + os.path.basename(q_own))
+		# the user's own settings, named by hash: their Deleted Document copies go too
+		sidebar = frappe.get_doc({"doctype": "Custom Sidebar", "module": "Core", "user": p.staff}).insert(
+			ignore_permissions=True
+		)
 
 		# R2: global search and stored passwords of both clinics' records
 		for c in (p, q):
@@ -339,6 +346,15 @@ class TestPurge(IntegrationTestCase):
 					self.assertFalse(table_rows(table, dt, names), (dt, table))
 		self.assertTrue(os.path.exists(canary))
 		self.assertTrue(os.path.exists(q_own))
+		self.assertFalse(frappe.db.exists("Custom Sidebar", sidebar.name))
+		self.assertFalse(
+			frappe.db.exists(
+				"Deleted Document", {"deleted_doctype": "Custom Sidebar", "deleted_name": sidebar.name}
+			)
+		)
+		self.assertFalse(
+			frappe.get_all("File", filters={"attached_to_doctype": "User", "attached_to_name": p.staff})
+		)
 		self.assertTrue(frappe.db.exists("Version", older.name))
 		self.assertTrue(frappe.db.exists("DocShare", {"share_doctype": "Vital Signs", "share_name": gone}))
 		self.assertTrue(frappe.db.exists("User Permission", {"allow": "Vital Signs", "for_value": gone}))
@@ -391,6 +407,7 @@ class TestPurge(IntegrationTestCase):
 		counts = json.loads(log.deleted)
 		expected = {dt: len(n) for dt, n in p_names.items()}
 		expected["Contact"] += own_contacts
+		expected["File"] += 1  # the file attached to a P user (not stamped with a clinic)
 		self.assertEqual({dt: counts.get(dt) for dt in p_names}, expected)
 		self.assertEqual(log.users_deleted, 2)
 		self.assertNotIn("Clinic Audit Log", counts)

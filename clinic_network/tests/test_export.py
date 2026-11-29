@@ -7,6 +7,7 @@ paths, the File update check, files attached but not stamped, stale jobs, carrie
 records, CSV formulas.
 """
 
+import contextlib
 import csv
 import io
 import json
@@ -20,7 +21,7 @@ from frappe.utils import add_days, add_to_date, getdate, now_datetime, today
 
 from clinic_network import api, data, domains, lifecycle, suspension, tenancy
 from clinic_network.classification import clinic_scope
-from clinic_network.data import export, notices
+from clinic_network.data import export, files, notices
 from clinic_network.tests.data_helpers import (
 	attach_file,
 	make_admin,
@@ -131,9 +132,17 @@ class TestClinicExport(ExportTestCase):
 				"content": "synthetic withheld full comment",
 			}
 		).insert()
+		frappe.get_doc(
+			{
+				"doctype": "Contact",
+				"first_name": "synthetic withheld full contact",
+				"links": [{"link_doctype": "Vital Signs", "link_name": self.f.A.vitals}],
+			}
+		).insert()
 		needles = (
 			b"synthetic withheld full file",
 			b"synthetic withheld full comment",
+			b"synthetic withheld full contact",
 			self.f.A.vitals.encode(),
 		)
 		with patch_hooks({"clinic_export_exclude": ["Vital Signs"]}):
@@ -148,6 +157,30 @@ class TestClinicExport(ExportTestCase):
 				blob = b"".join(zf.read(m) for m in zf.namelist())
 				for needle in needles:
 					self.assertNotIn(needle, blob)
+
+	def test_file_usage_is_one_lookup_per_batch_not_one_scan_per_file(self):
+		for i in range(3):
+			attach_file("Patient", self.f.A.patient, f"many-{i}-A.txt", f"synthetic many {i}".encode())
+		count = frappe.db.count("File", {"company": self.f.A.company, "is_folder": 0})
+		self.assertGreater(count, 4)
+		with patch.object(files, "_query_urls", wraps=files._query_urls) as lookups:
+			self.export_as_admin("A")
+		# stamped files and attached unstamped files: one batch each, two fields
+		self.assertLessEqual(lookups.call_count, 4)
+
+	def test_usage_counts_rows_by_canonical_url(self):
+		b_url = frappe.get_all(
+			"File", filters={"company": self.f.B.company, "file_name": "note-B.txt"}, pluck="file_url"
+		)[0]
+		path = files.stored_path(b_url)
+		alias = planted_file(
+			"Patient", self.f.A.patient, "file_url", "/private/files//" + os.path.basename(path)
+		)
+		[(found_path, users)] = files.usage({path}).items()
+		self.assertEqual(found_path, path)
+		names = {r["name"] for r in users}
+		self.assertIn(frappe.get_all("File", filters={"file_url": b_url}, pluck="name")[0], names)
+		self.assertNotIn(alias, names)  # never counted, and never treated as its file
 
 	def test_unstamped_files_attached_to_the_clinics_records_are_exported(self):
 		# the purge deletes these too, so the clinic must have received them
@@ -219,9 +252,74 @@ class TestFilePaths(ExportTestCase):
 				# (upstream refuses a path to no file before this check runs)
 				with self.assertRaises((frappe.ValidationError, OSError)):
 					doc.save()
+		# not even a file directly in the folder: upstream deletes the thumbnail by name with the row
 		doc = frappe.get_doc("File", name)
-		doc.thumbnail_url = doc.file_url  # a path in the files folder is fine
+		doc.thumbnail_url = doc.file_url
+		with self.assertRaises(frappe.ValidationError):
+			doc.save()
+		doc = frappe.get_doc("File", name)
+		doc.thumbnail_url = "https://cdn.example.test/thumb.png"  # remote: nothing on disk
 		doc.save()
+
+	def test_deleting_a_file_never_deletes_another_clinics(self):
+		b_url = frappe.get_all(
+			"File", filters={"company": self.f.B.company, "file_name": "note-B.txt"}, pluck="file_url"
+		)[0]
+		b_path = files.stored_path(b_url)
+		name = attach_file("Patient", self.f.A.patient, "borrow-A.txt", b"synthetic borrow A")
+		for field in ("thumbnail_url", "file_url"):
+			with self.subTest(field=field):
+				doc = frappe.get_doc("File", name)
+				doc.set(field, b_url)
+				with self.assertRaises(frappe.ValidationError):
+					doc.save()
+		frappe.delete_doc("File", name)
+		self.assertTrue(os.path.exists(b_path))
+
+	def test_control_characters_are_refused_not_a_crash(self):
+		# (a NUL in a new row's file_url makes upstream's own before_insert raise; nothing is stored)
+		nul = "/private/files/\x00/report.pdf"
+		self.assertIsNone(files.stored_path(nul))
+		with self.assertRaises(frappe.ValidationError):
+			frappe.get_doc(
+				{
+					"doctype": "File",
+					"file_name": "nul-thumb-A.txt",
+					"attached_to_doctype": "Patient",
+					"attached_to_name": self.f.A.patient,
+					"is_private": 1,
+					"content": b"synthetic nul A",
+					"thumbnail_url": nul,
+				}
+			).insert()
+		doc = frappe.get_doc(
+			"File", attach_file("Patient", self.f.A.patient, "nul-url-A.txt", b"synthetic nul url A")
+		)
+		doc.file_url = nul
+		with self.assertRaises(frappe.ValidationError):
+			doc.save()
+
+	def test_a_new_file_cant_carry_a_thumbnail_outside_its_folder(self):
+		with self.assertRaises(frappe.ValidationError):
+			frappe.get_doc(
+				{
+					"doctype": "File",
+					"file_name": "thumb-A.txt",
+					"attached_to_doctype": "Patient",
+					"attached_to_name": self.f.A.patient,
+					"content": b"synthetic thumb A",
+					"is_private": 1,
+					"thumbnail_url": "/private/files/../../site_config.json",
+				}
+			).insert()
+
+	def test_a_symlink_out_of_the_folder_isnt_a_stored_file(self):
+		link = frappe.get_site_path("private", "files", "symlink-out-test.txt")
+		with contextlib.suppress(FileNotFoundError):
+			os.remove(link)
+		os.symlink(os.path.abspath(frappe.get_site_path("site_config.json")), link)
+		self.addCleanup(os.remove, link)
+		self.assertIsNone(files.stored_path("/private/files/symlink-out-test.txt"))
 
 
 class TestStaleExports(ExportTestCase):
@@ -256,6 +354,89 @@ class TestStaleExports(ExportTestCase):
 		with on_host(self.f.A.company, self.admin["A"]):
 			third = export.request_export()
 		self.assertNotIn(third, (first, second))
+
+	def closed_clinic(self, key, status):
+		c = throwaway_clinic(key, f"Closed Clinic {key} (Test)", f"CC{key[:2].upper()}T")
+		name = export.queue_cancellation_export(c.company)
+		frappe.db.set_value("Clinic Account", c.company, "status", status, update_modified=False)
+		frappe.clear_document_cache("Clinic Account", c.company)
+		return c, name
+
+	def test_no_export_is_built_for_an_archived_clinic(self):
+		_c, name = self.closed_clinic("Arch", "Archived")
+		export.run_export(name)
+		doc = frappe.get_doc("Clinic Data Export", name)
+		self.assertEqual((doc.status, doc.error), ("Failed", "ClinicClosed"))
+		self.assertFalse(os.path.exists(export.export_path(doc)))
+
+	def test_a_job_that_ends_after_the_clinic_closed_drops_its_zip(self):
+		_c, name = self.closed_clinic("Late", "Cancelled")
+		with patch.object(export, "may_export", side_effect=[True, False]):
+			export.run_export(name)
+		doc = frappe.get_doc("Clinic Data Export", name)
+		self.assertEqual((doc.status, doc.error), ("Failed", "ClinicClosed"))
+		self.assertFalse(os.path.exists(export.export_path(doc)))
+
+	def test_a_job_whose_export_the_purge_failed_drops_its_zip(self):
+		c, name = self.closed_clinic("Raced", "Cancelled")
+		real = export._Builder.write_clinic
+
+		def purge_meanwhile(builder, zf):
+			real(builder, zf)
+			export.fail_pending(c.company)  # the purge starting while the job writes
+
+		with patch.object(export._Builder, "write_clinic", purge_meanwhile):
+			export.run_export(name)
+		doc = frappe.get_doc("Clinic Data Export", name)
+		self.assertEqual(doc.status, "Failed")
+		self.assertFalse(os.path.exists(export.export_path(doc)))
+
+	def test_an_archived_clinics_lost_export_isnt_queued_again(self):
+		c, name = self.closed_clinic("Gone", "Archived")
+		self.age(name, 8)
+		with patch("frappe.enqueue"):
+			export.check_exports()
+		self.assertEqual(frappe.db.get_value("Clinic Data Export", name, "status"), "Failed")
+		self.assertEqual(frappe.db.count("Clinic Data Export", {"company": c.company}), 1)
+
+	def test_the_purge_fails_pending_exports_first(self):
+		c, name = self.closed_clinic("Pend", "Archived")
+		export.fail_pending(c.company)
+		self.assertEqual(frappe.db.get_value("Clinic Data Export", name, "status"), "Failed")
+
+	def test_retries_stop_after_three_failures_with_one_alert(self):
+		c, name = self.closed_clinic("Cap", "Cancelled")
+		frappe.db.set_value("Clinic Data Export", name, {"status": "Failed", "finished_on": now_datetime()})
+		for _i in range(2):
+			extra = export.queue_cancellation_export(c.company)
+			frappe.db.set_value(
+				"Clinic Data Export", extra, {"status": "Failed", "finished_on": now_datetime()}
+			)
+		with patch("frappe.enqueue"):
+			export.check_exports()
+		self.assertFalse(
+			frappe.db.exists(
+				"Clinic Data Export", {"company": c.company, "status": ["in", ["Queued", "Running"]]}
+			)
+		)
+		subjects = frappe.get_all("Notification Log", filters={"for_user": self.f.platform}, pluck="subject")
+		self.assertTrue([s for s in subjects if "Closed Clinic Cap (Test)" in s and "won't be retried" in s])
+
+	def test_a_lost_job_leaves_no_decrypted_leftovers(self):
+		c, name = self.closed_clinic("Left", "Cancelled")
+		folder = export.folder_path(c.company)
+		os.makedirs(os.path.join(folder, "tmpleftover"), exist_ok=True)
+		with open(os.path.join(folder, "tmpleftover", "0.csv"), "w") as f:
+			f.write("synthetic decrypted")
+		with open(os.path.join(folder, f"{name}.zip.part"), "wb") as f:
+			f.write(b"synthetic partial")
+		with open(os.path.join(folder, "kept.zip"), "wb") as f:
+			f.write(b"synthetic ready export")
+		self.addCleanup(export.remove_folder, c.company)
+		self.age(name, 8)
+		with patch("frappe.enqueue"):
+			export.check_exports()
+		self.assertEqual(sorted(os.listdir(folder)), ["kept.zip"])
 
 	def test_daily_requeues_a_lost_cancellation_export_and_alerts_the_platform(self):
 		c = throwaway_clinic("Lost", "Stale Clinic Lost (Test)", "SCLT")

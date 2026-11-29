@@ -154,6 +154,8 @@ def table_rows(table: str, doctype: str, names) -> list[dict]:
 def planted_file(doctype: str, name: str, field: str, url: str) -> str:
 	"""A File of the clinic whose path was later changed, as an update would leave it. Written
 	directly: the File update check (clinic_network.data.files) now refuses such a save."""
-	file = attach_file(doctype, name, f"planted-{frappe.generate_hash(length=6)}.txt", b"synthetic planted")
+	# unique content: Frappe gives a new upload of known content the URL of the row that has it
+	key = frappe.generate_hash(length=8)
+	file = attach_file(doctype, name, f"planted-{key}.txt", f"synthetic planted {key}".encode())
 	frappe.db.set_value("File", file, field, url, update_modified=False)
 	return file

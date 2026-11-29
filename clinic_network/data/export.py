@@ -45,6 +45,9 @@ JOB_TIMEOUT = 6 * 3600
 # A Queued or Running export older than this lost its job (worker killed, queue flushed, deploy).
 STALE_HOURS = JOB_TIMEOUT // 3600 + 1
 PLATFORM_ADMIN = "Platform Admin"
+ADMIN_SOURCE = "Clinic Admin"
+MAX_ATTEMPTS = 3  # automatic tries of one export before only the platform can act
+CLOSED = "ClinicClosed"  # error of an export whose clinic may no longer export
 FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 # DocTypes a clinical app withholds from every export (author-only content such as psychotherapy
 # notes, spec 7), and those withheld from patient exports only. Either hook lists the app's own
@@ -98,7 +101,7 @@ def request_export() -> str:
 	)
 	if pending:
 		return pending[0]
-	return _queue(company, CLINIC, "Clinic Admin", requested_by=frappe.session.user)
+	return _queue(company, CLINIC, ADMIN_SOURCE, requested_by=frappe.session.user)
 
 
 @frappe.whitelist(methods=["GET"])
@@ -192,16 +195,32 @@ def _fail_stale(name: str) -> None:
 	_set(name, status=FAILED, error="LostJob", finished_on=now_datetime())
 
 
+def may_export(company: str) -> bool:
+	"""lifecycle.can(company, "export"), read from the database now (not the document cache)."""
+	status = frappe.db.get_value("Clinic Account", company, "status")
+	return status is None or "export" in lifecycle.ALLOWED[status]
+
+
+def fail_pending(company: str) -> None:
+	"""Purge, before it starts: the clinic's queued or running exports are Failed, so none is
+	retried; a job still running drops its ZIP when it ends (run_export)."""
+	frappe.db.set_value(
+		EXPORT,
+		{"company": company, "status": ["in", PENDING]},
+		{"status": FAILED, "error": CLOSED, "finished_on": now_datetime()},
+	)
+
+
 def check_exports() -> None:
-	"""Daily: an export whose job was lost is marked Failed and queued again; a Cancelled clinic
-	always has its cancellation export ready or on the way, and the platform hears of a failure."""
+	"""Daily: an export whose job was lost is marked Failed and, unless an admin asked for it (they
+	can ask again), queued again; a Cancelled clinic always has its cancellation export ready or on
+	the way. Retries stop after MAX_ATTEMPTS failures, and only while the clinic may export. The
+	platform hears of each failed cancellation export, and once when retries stop."""
 	for e in _stale():
 		_fail_stale(e.name)
-		_queue(
-			e.company, e.kind, e.source, requested_by=e.requested_by, patient=e.patient, audit_request=False
-		)
-		if e.source == CANCELLATION:
-			_alert_platform(e.company)
+		clean_leftovers(e.company)
+		if e.source != ADMIN_SOURCE:
+			_retry(e.company, e.kind, e.source, e.requested_by, e.patient)
 	cancelled = frappe.get_all("Clinic Account", filters={"status": lifecycle.CANCELLED}, pluck="name")
 	for company in cancelled:
 		latest = frappe.get_all(
@@ -211,16 +230,57 @@ def check_exports() -> None:
 			order_by="creation desc",
 			limit=1,
 		)
-		if latest and latest[0].status not in (FAILED, EXPIRED):
-			continue
-		queue_cancellation_export(company)
-		if latest:
-			_alert_platform(company)
+		if not latest:
+			queue_cancellation_export(company)  # a clinic cancelled before exports existed
+		elif latest[0].status in (FAILED, EXPIRED):
+			_retry(company, CLINIC, CANCELLATION)
 
 
-def _alert_platform(company: str) -> None:
+def _retry(company, kind, source, requested_by=None, patient=None) -> None:
+	if not may_export(company):
+		return
+	filters = {"company": company, "kind": kind, "source": source, "status": FAILED}
+	filters["patient"] = patient if patient else ["is", "not set"]
+	if frappe.db.count(EXPORT, filters) >= MAX_ATTEMPTS:
+		# given up: say so once, on the day of the last failure
+		latest = frappe.get_all(
+			EXPORT, filters=filters, pluck="finished_on", order_by="finished_on desc", limit=1
+		)
+		if (
+			source == CANCELLATION
+			and latest
+			and latest[0]
+			and latest[0] > add_to_date(now_datetime(), days=-1)
+		):
+			_alert_platform(company, gave_up=True)
+		return
+	_queue(company, kind, source, requested_by=requested_by, patient=patient, audit_request=False)
+	if source == CANCELLATION:
+		_alert_platform(company)
+
+
+def clean_leftovers(company: str) -> None:
+	"""Temporary CSVs and partial ZIPs a killed job left in the clinic's export folder (decrypted
+	data), unless an export of the clinic is running now."""
+	folder = folder_path(company)
+	if not os.path.isdir(folder) or frappe.db.exists(EXPORT, {"company": company, "status": RUNNING}):
+		return
+	for entry in os.scandir(folder):
+		if entry.is_dir(follow_symlinks=False) and entry.name.startswith("tmp"):
+			shutil.rmtree(entry.path, ignore_errors=True)
+		elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".part"):
+			with contextlib.suppress(FileNotFoundError):
+				os.remove(entry.path)
+
+
+def _alert_platform(company: str, gave_up: bool = False) -> None:
 	clinic = frappe.db.get_value("Clinic Account", company, "clinic_name") or company
-	subject = _("The cancellation export of {0} failed and was queued again").format(clinic)
+	if gave_up:
+		subject = _("The cancellation export of {0} failed {1} times and won't be retried").format(
+			clinic, MAX_ATTEMPTS
+		)
+	else:
+		subject = _("The cancellation export of {0} failed and was queued again").format(clinic)
 	holders = frappe.qb.get_query(
 		"Has Role", fields=["parent"], filters={"role": PLATFORM_ADMIN, "parenttype": "User"}
 	).run(pluck=True)
@@ -249,7 +309,12 @@ def _commit() -> None:
 def run_export(export: str) -> None:
 	# Locked, and Running committed with its start time: a second job for the same export finds
 	# it taken, and a lost job is recognised by its age (check_exports).
-	if frappe.db.get_value(EXPORT, export, "status", for_update=True) != QUEUED:
+	row = frappe.db.get_value(EXPORT, export, ["status", "company"], as_dict=True, for_update=True)
+	if not row or row.status != QUEUED:
+		return
+	if not may_export(row.company):  # Archived (being purged): no decrypted copy is made
+		_set(export, status=FAILED, error=CLOSED, finished_on=now_datetime())
+		_commit()
 		return
 	_set(export, status=RUNNING, started_on=now_datetime())
 	_commit()
@@ -275,6 +340,17 @@ def run_export(export: str) -> None:
 			os.remove(partial)
 		log_failure("Clinic data export failed", error, EXPORT, doc.name)
 		_set(doc.name, status=FAILED, error=type(error).__name__, finished_on=now_datetime())
+		return
+	# Hours may have passed: if the clinic was archived (and is being purged) meanwhile, the ZIP
+	# goes now, since the purge may already have removed the clinic's export folder. The commit
+	# ends the job's read snapshot, so the status is read as it is now.
+	_commit()
+	# Under the row's lock: the purge marks pending exports Failed (fail_pending) before it starts.
+	still_running = frappe.db.get_value(EXPORT, doc.name, "status", for_update=True) == RUNNING
+	if not still_running or not may_export(doc.company):
+		with contextlib.suppress(FileNotFoundError):
+			os.remove(path)
+		_set(doc.name, status=FAILED, error=CLOSED, finished_on=now_datetime())
 		return
 	_set(
 		doc.name,
@@ -472,10 +548,11 @@ class _Builder:
 			with zf.open(f"records/{doctype}.json", "w") as out:
 				out.write(b"[")
 				for chunk in chunks:
-					chunk = [r for r in chunk if not self._points_at_withheld(doctype, r)]
+					names = [r["name"] for r in chunk]
+					children = {f: _by_parent(child_rows(doctype, f, c, names)) for f, c in tables}
+					chunk = [r for r in chunk if not self._points_at_withheld(doctype, r, children)]
 					names = [r["name"] for r in chunk]
 					self._note_attached(doctype, names)
-					children = {f: _by_parent(child_rows(doctype, f, c, names)) for f, c in tables}
 					for row in chunk:
 						self._plain(doctype, row)
 						write_csv(doctype, row)
@@ -514,31 +591,38 @@ class _Builder:
 		for start in range(0, len(names), BATCH):
 			self._write_files(zf, rows("File", {"name": ["in", names[start : start + BATCH]]}))
 
-	def _points_at_withheld(self, doctype: str, row: dict) -> bool:
-		"""A record attached to, or commenting on, a withheld DocType's record (its Dynamic Link or
-		reference pair names that DocType)."""
+	def _points_at_withheld(self, doctype: str, row: dict, children: dict | None = None) -> bool:
+		"""A record attached to, commenting on or linking a withheld DocType's record: its Dynamic
+		Link or reference pair names that DocType, or a Dynamic Link in one of its child rows does
+		(a Communication's timeline links, a Contact's links). Withheld whole: fail closed."""
 		if not self.withhold:
 			return False
-		pairs = _reference_pairs(doctype)
-		return any(row.get(type_field) in self.withhold for type_field, _name in pairs)
+		if any(row.get(type_field) in self.withhold for type_field, _name in _reference_pairs(doctype)):
+			return True
+		for fieldname, child in child_tables(doctype):
+			links = [df.options for df in frappe.get_meta(child).get_dynamic_link_fields()]
+			for kid in (children or {}).get(fieldname, {}).get(row["name"], []):
+				if any(kid.get(type_field) in self.withhold for type_field in links):
+					return True
+		return False
 
-	def _owns(self, f: dict, path: str) -> bool:
+	def _owns(self, f: dict, path: str, users: list[dict]) -> bool:
 		"""Whether the stored file is this clinic's to export. Frappe stores identical content
 		once, so a file another clinic's row also uses is exported only when its content is what
 		this row recorded at upload (a changed URL can't borrow another clinic's file)."""
-		foreign = [
-			r for r in files.rows_using(path) if r["name"] != f["name"] and r["company"] != self.company
-		]
+		foreign = [r for r in users if r["name"] != f["name"] and r["company"] != self.company]
 		return not foreign or f.get("content_hash") == files.content_hash(path)
 
 	def _write_files(self, zf, file_rows: list[dict]) -> None:
+		paths = {f["name"]: files.stored_path(f.get("file_url")) for f in file_rows}
+		usage = files.usage({p for p in paths.values() if p})  # one lookup per batch, not per file
 		for f in file_rows:
 			url = f.get("file_url") or ""
 			if url.startswith(files.REMOTE):
 				self.external_files.append(f["name"])
 				continue
-			path = files.stored_path(url)
-			if not path or not os.path.isfile(path) or not self._owns(f, path):
+			path = paths[f["name"]]
+			if not path or not os.path.isfile(path) or not self._owns(f, path, usage[path]):
 				self.missing_files.append(f["name"])
 				continue
 			zf.write(path, f"files/{f['name']}/{_safe_name(f.get('file_name') or os.path.basename(path))}")

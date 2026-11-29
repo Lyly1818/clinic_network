@@ -77,7 +77,8 @@ def send_purge_notice(event: str) -> None:
 			_("The subscription of {0} has ended.").format(frappe.utils.escape_html(clinic)),
 			" ",
 			_(
-				"All of the clinic's records and files will be permanently deleted on {0} ({1} days from today)."
+				"All of the clinic's records and files will be permanently deleted on {0} ({1} days from "
+				"today). Only the access audit log, which the platform must keep, stays."
 			).format(purge_on, days),
 			"</p><p>",
 			_("Download the clinic's full export before then:"),

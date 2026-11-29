@@ -48,7 +48,8 @@ unchanged. No raw SQL; bulk deletes and permissionless reads only inside `api.cr
   deletes rows directly (as ERPNext's Transaction Deletion Record does), in batches, with the
   children, files and framework references of each batch first.
 - **Shared stored files**: Frappe stores identical content once and points several File rows at
-  it; the stored file is removed only when no other File row resolves to the same path. A path
+  it; the stored file is removed only when no other File row names it by its canonical URL
+  (Frappe writes only canonical URLs; one exact-match lookup per batch, not a scan per file). A path
   counts only when it is one file directly in `private/files` or `public/files` (`data/files.py`),
   and a changed `file_url`/`thumbnail_url` is checked on save.
 - **D5, decided: kept.** The purge leaves the clinic's Clinic Audit Log and Clinic Audit Seals in
@@ -58,7 +59,9 @@ unchanged. No raw SQL; bulk deletes and permissionless reads only inside `api.cr
   deleted record's name to another clinic's next record.
 - **Lost jobs**: `run_export` commits Running with `started_on`; a Queued or Running export older
   than the job timeout plus an hour is Failed and queued again (`check_exports`, daily, and on the
-  next request); Platform Admins are alerted when a Cancelled clinic's export fails.
+  next request), at most 3 times and only while the clinic may export; Platform Admins are
+  alerted when a Cancelled clinic's export fails. No export runs, or survives, for an Archived
+  clinic: the job checks before it starts and when it ends, and the purge fails pending ones.
 - **Download is GET, request is POST**: `/clinic-export` (suspension) links to the first
   `clinic_export_methods` entry with a GET; the request method writes and is POST.
 - **Cancellation export**: queued by the lifecycle listener so a Cancelled clinic (no Desk) finds
