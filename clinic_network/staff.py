@@ -28,7 +28,7 @@ from frappe.utils import (
 	validate_email_address,
 )
 
-from clinic_network import api, audit, domains, lifecycle, provisioning, tenancy
+from clinic_network import api, audit, domains, lifecycle, provisioning, support_access, tenancy
 
 INVITE = "Clinic Staff Invite"
 PENDING, ACCEPTED, REVOKED, EXPIRED = "Pending", "Accepted", "Revoked", "Expired"
@@ -81,7 +81,7 @@ def _hooked_roles() -> list[str]:
 
 
 def _forbidden() -> frozenset[str]:
-	return frozenset(AUTOMATIC_ROLES) | tenancy.SUPERUSER_ROLES | tenancy.PLATFORM_ROLES | tenancy.FLOW_ROLES
+	return frozenset(AUTOMATIC_ROLES) | _PLATFORM_ACCOUNT_ROLES | tenancy.FLOW_ROLES
 
 
 def _managed() -> list[str]:
@@ -132,9 +132,15 @@ def _is_staff(user: str, company: str) -> bool:
 	return bool(frappe.db.exists("User Permission", {"user": user, "allow": "Company", "for_value": company}))
 
 
+# Roles of platform accounts: platform staff, superusers and support accounts (specs/008), which
+# reach a clinic only through a grant and never become its staff.
+_PLATFORM_ACCOUNT_ROLES = tenancy.PLATFORM_ROLES | tenancy.SUPERUSER_ROLES | {support_access.SUPPORT_ROLE}
+
+
 def _platform_or_superuser(user: str) -> bool:
-	"""Holders of platform or superuser roles are never clinic staff here, whatever else they hold."""
-	return bool(set(frappe.get_roles(user)) & (tenancy.PLATFORM_ROLES | tenancy.SUPERUSER_ROLES))
+	"""Holders of platform, superuser or support roles are never clinic staff here, whatever else
+	they hold."""
+	return bool(set(frappe.get_roles(user)) & _PLATFORM_ACCOUNT_ROLES)
 
 
 def _clinic_admin() -> str:

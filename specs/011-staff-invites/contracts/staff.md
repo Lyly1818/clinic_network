@@ -72,8 +72,11 @@ for the clinic's primary contact, and for the clinic's last active Clinic Admin 
 Account lock, as in `set_roles`). Deactivating a Clinic Admin alerts the primary contact. Already
 disabled: no-op (no audit row).
 
-Holders of platform or superuser roles are never treated as the clinic's staff or admins by these
-endpoints ("not found"; not counted as a remaining admin).
+Holders of platform, superuser or Platform Support roles (specs/008) are never treated as the
+clinic's staff or admins by these endpoints ("not found"; not counted as a remaining admin), and
+those roles are never assignable, even when a `clinic_staff_roles` hook names them. A support
+user's live grant makes them access class `clinic` for their own requests, but never a staff
+member (no Company User Permission), so every endpoint refuses them.
 
 ## Assignable roles
 
@@ -82,7 +85,7 @@ minus every role that:
 
 - doesn't exist or is disabled;
 - is automatic (`Guest`, `All`, `Desk User`, `Administrator`), superuser (`System Manager`), a
-  platform role (`tenancy.PLATFORM_ROLES`) or Flow's role;
+  platform role (`tenancy.PLATFORM_ROLES`), `Platform Support` (specs/008) or Flow's role;
 - has any DocPerm or Custom DocPerm row on a `PROTECTED_DOCTYPES` DocType: `User`,
   `User Permission`, `Role`, `Role Profile`, `Module Profile`, `Has Role`, `DocPerm`,
   `Custom DocPerm`, `Custom Role`, `User Group`, `User Type`.
