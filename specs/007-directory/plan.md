@@ -8,7 +8,8 @@ Two new DocTypes hold what a clinic chooses to publish: **Clinic Directory Listi
 per clinic) and its child **Clinic Directory Provider** (`via_parent`). One internal module,
 `clinic_network/directory.py`, builds the public view from an explicit field allow-list inside a
 logged `api.cross_clinic` block, caches it, and filters it by `lifecycle.status_of` on every call.
-A server-rendered page `www/directory` shows it on the platform host only. Guests get no DocType
+A server-rendered page `templates/pages/directory` (not `www/`, so Frappe's website search never
+indexes a copy) shows it on the platform host only. Guests get no DocType
 permission anywhere. Contract: [contracts/directory.md](contracts/directory.md).
 
 ## Technical Context
@@ -49,6 +50,8 @@ real requests through `EndToEndCase` for the host rule and Guest REST reads
   read) on every call means a Suspended clinic disappears at once without a lifecycle listener.
 - **No JSON endpoint and no `allow_guest` method**: the server-rendered page is the only public
   surface, and it has no Guest DocPerm behind it.
+- **`templates/pages/`, not `www/`**: Frappe's website search indexes every `www/` page as Guest
+  with no host after each migrate; that copy would ignore opt-out, lifecycle and the host rule.
 - **Escaping in the template** (`|e`): Frappe's Jinja environment doesn't auto-escape.
 
 ## Project Structure
@@ -57,7 +60,7 @@ real requests through `EndToEndCase` for the host rule and Guest REST reads
 clinic_network/
 ├── directory.py                                    # reader, cache, validation helpers
 ├── hooks_parts/directory.py                        # classification, cache-drop doc_events
-├── www/directory.py, www/directory.html            # the public page
+├── templates/pages/directory.py, .html             # the public page (not www/: search index)
 ├── clinic_network/doctype/clinic_directory_listing/   # controller: https links, unique providers
 ├── clinic_network/doctype/clinic_directory_provider/
 └── tests/test_directory.py

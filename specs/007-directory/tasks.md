@@ -28,8 +28,11 @@ lifecycle tests were written first and failed before `directory.py` existed.
 - [X] T008 DocTypes Clinic Directory Listing / Clinic Directory Provider (module Clinic Network) and controller validation
 - [X] T009 `hooks_parts/directory.py`: `clinic_scope`, cache-drop `doc_events`
 - [X] T010 `directory.py`: allow-listed build in `api.cross_clinic`, cache, live lifecycle filter, search filter
-- [X] T011 `www/directory.py` + `www/directory.html`: platform host only, escaped output
+- [X] T011 `templates/pages/directory.py` + `.html`: platform host only, escaped output (moved from
+  `www/` after review: the website search index copied `www/` pages)
 
 ## Phase 4: Polish
 
+- [X] T013 Review fixes: `TestNotInSearchIndex` (failed with the page in `www/`), build's company
+  guard, Clinic Admin cross-clinic practitioner, provider name in the Guest REST check; merged main
 - [X] T012 Ruff, import-linter, Semgrep; classification test; full suite in CI

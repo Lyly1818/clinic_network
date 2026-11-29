@@ -319,6 +319,21 @@ class TestOptIn(DirectoryCase):
 		with self.assertRaises(frappe.PermissionError):
 			set_listing(self.f.B.company, "Wrong Clinic", [(self.f.A.practitioner, 1)])
 
+	def test_a_practitioner_moved_to_another_clinic_is_dropped(self):
+		"""The build's own guard: a row whose practitioner no longer belongs to the listing's Company
+		(changed behind validation) is not published."""
+		a = self.f.A
+		set_listing(a.company, "Guarded Clinic", [(self.a2, 1)])
+		self.assertIn("Directory Second A", provider_names(directory().public_entries()))
+		frappe.db.set_value("Healthcare Practitioner", self.a2, "company", self.f.B.company)
+		try:
+			directory().clear_cache()
+			entries = directory().public_entries()
+			self.assertIn("Guarded Clinic", names(entries))
+			self.assertNotIn("Directory Second A", provider_names(entries))
+		finally:
+			frappe.db.set_value("Healthcare Practitioner", self.a2, "company", a.company)
+
 	def test_a_practitioner_appears_once_per_listing(self):
 		a = self.f.A
 		with self.assertRaises(frappe.ValidationError):
@@ -430,6 +445,19 @@ class TestClinicAdmin(DirectoryCase):
 		self.assertEqual(reachable_paths(self.admin_a, LISTING, self.f.B.company), [])
 		self.assertEqual(visible_names(self.admin_a, LISTING), [self.f.A.company])
 
+	def test_admin_cant_list_another_clinics_practitioner(self):
+		with as_user(self.admin_a):
+			doc = frappe.get_doc(
+				{
+					"doctype": LISTING,
+					"display_name": "A with B's practitioner",
+					"listed": 1,
+					"providers": [{"practitioner": self.f.B.practitioner, "listed": 1}],
+				}
+			)
+			with self.assertRaises((frappe.PermissionError, frappe.ValidationError)):
+				doc.insert()
+
 	def test_other_staff_cant_change_the_listing(self):
 		self.assertFalse(frappe.has_permission(LISTING, "write", user=self.f.A.staff))
 		self.assertTrue(frappe.has_permission(LISTING, "write", user=self.admin_a))
@@ -478,4 +506,21 @@ class TestPageEndToEnd(EndToEndCase):
 			with self.subTest(path=path):
 				response = self.request("get", path, PLATFORM_HOST)
 				self.assertNotEqual(response.status_code, 200)
-				self.assertNotIn("End To End Clinic", response.get_data(as_text=True))
+				body = response.get_data(as_text=True)
+				self.assertNotIn("End To End Clinic", body)
+				self.assertNotIn("Practitioner A", body)  # the listed provider's public name
+
+
+# --- the website search index never holds a copy of the page ----------------------------------------
+
+
+class TestNotInSearchIndex(DirectoryCase):
+	"""Frappe's website search (`frappe.search.web_search`, allow_guest) indexes every `www/` page,
+	rendered once as Guest with no clinic host, after each migrate. A copy there would outlive
+	opt-out and lifecycle changes and answer on every host, so the page must not be a `www/` page."""
+
+	def test_directory_is_not_a_static_page_to_index(self):
+		from frappe.search.website_search import get_static_pages_from_all_apps
+
+		routes = {r.strip("/") for r in get_static_pages_from_all_apps()}
+		self.assertFalse({r for r in routes if r.startswith("directory")}, routes)

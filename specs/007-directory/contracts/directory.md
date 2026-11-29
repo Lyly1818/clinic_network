@@ -85,7 +85,16 @@ Nothing is read from Company or Patient.
 
 ## Page
 
-`/directory` (`www/directory.py`, `www/directory.html`), `no_cache = 1`.
+`/directory` (`templates/pages/directory.py`, `templates/pages/directory.html`), `no_cache = 1`,
+`sitemap = 0`.
+
+- **Not a `www/` page, on purpose.** Frappe's website search (`frappe.search.web_search`,
+  `allow_guest`) indexes every `www/**/*.html` of every app after each `bench migrate`
+  (`build_index_for_all_routes`), rendering it once as Guest in a job with no clinic host. A copy of
+  the directory in that index would outlive opt-out and lifecycle changes until the next migrate
+  and answer on every host, clinic domains included. Frappe serves `templates/pages/` the same way
+  as `www/` (`website/router.py`) but never indexes it. `TestNotInSearchIndex` fails if the page
+  moves back to `www/`.
 
 - Platform host (`tenancy.request_clinic() is None`): renders `public_entries(q, virtual)` from the
   query string `q` and `virtual=1`, for anyone, Guest included.
@@ -105,5 +114,11 @@ events need no listener.
 
 - A change made without document hooks (`frappe.db.set_value` on a practitioner's name or status)
   shows after at most 10 minutes.
-- No JSON endpoint: the page is the only public surface. A later booking front end (Wave 6) should
-  call `public_entries()` from a guest endpoint rather than read DocTypes.
+- No JSON endpoint and no search-index copy: the rendered page is the only public surface (see
+  Page). A later booking front end (Wave 6) should call `public_entries()` from a guest endpoint
+  rather than read DocTypes.
+- Each cache rebuild writes one Cross Clinic Access Log row (user Guest when a visitor triggered
+  it): at most one per 10 minutes plus one after each listing, practitioner or Medical Department
+  change. There is no rebuild lock, so visitors arriving together on a cold cache may each rebuild.
+- No pagination: every view filters the whole (cached) list and reads each listed clinic's status.
+  Fine for tens of clinics; put an nginx `limit_req` on `/directory` in production.
