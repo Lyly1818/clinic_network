@@ -1,0 +1,65 @@
+# Implementation Plan: Directory (optional public page)
+
+**Branch**: `007-directory` | **Date**: 2026-11-28 | **Spec**: [spec.md](spec.md)
+
+## Summary
+
+Two new DocTypes hold what a clinic chooses to publish: **Clinic Directory Listing** (`direct`, one
+per clinic) and its child **Clinic Directory Provider** (`via_parent`). One internal module,
+`clinic_network/directory.py`, builds the public view from an explicit field allow-list inside a
+logged `api.cross_clinic` block, caches it, and filters it by `lifecycle.status_of` on every call.
+A server-rendered page `www/directory` shows it on the platform host only. Guests get no DocType
+permission anywhere. Contract: [contracts/directory.md](contracts/directory.md).
+
+## Technical Context
+
+**Language/Version**: Python 3.14; Frappe v16.61.0, ERPNext v16.61.0, Marley v16.9.0 (pinned)
+
+**Storage**: two new tables (`tabClinic Directory Listing`, `tabClinic Directory Provider`); one
+Redis key
+
+**Testing**: `tests/test_directory.py`: in-process page renders as Guest with a Host header
+(`frappe.utils.set_request` + `frappe.website.serve.get_response`), the two-clinic fixture,
+suspension's Clinic S driven through every status with `put_in`, the isolation harness paths, and
+real requests through `EndToEndCase` for the host rule and Guest REST reads
+
+**Constraints**: `lifecycle.py`, `tenancy.py`, `scope.py`, `classification.py` and
+`clinic_network.api` unchanged; no patch or fixture needed (DocTypes only)
+
+## Constitution Check
+
+| Principle | Status | How |
+| --- | --- | --- |
+| I. Upstream untouched | Pass | New DocTypes linked to Marley's practitioner; `doc_events` only for cache drops |
+| II. Isolated by default | Pass | Listing is `direct` (stamped, filtered, immutable company); child `via_parent`; Guest reads only the allow-listed projection; no Guest DocPerm |
+| III. One public interface | Pass | `api.py` unchanged; uses `api.cross_clinic` |
+| IV. Spanning clinics is explicit | Pass | The one cross-clinic read is inside `api.cross_clinic(reason)` (logged per rebuild, cached, not per view); no SQL, no `ignore_permissions` |
+| V. Test-first | Pass | Leak test, lifecycle listing test, opt-in and host tests written first and failed before `directory.py` existed |
+| VI. Least-invasive extension | Pass | No Custom Field on Company or Healthcare Practitioner; no override |
+
+## Design decisions
+
+- **Own DocTypes instead of Custom Fields on Company / Healthcare Practitioner.** The public text
+  is the clinic's deliberate publication, so it is written where nothing else lives; Marley lacks
+  languages and booking link anyway. The reader joins in only three practitioner fields.
+- **One listing per clinic with a provider table**, so a clinic admin manages the whole
+  publication on one form and "opt-in per provider" is one tick per row.
+- **Status read live, data cached.** The cache makes Guest traffic cheap and keeps the Cross
+  Clinic Access Log to one row per rebuild; filtering by `lifecycle.status_of` (a document-cache
+  read) on every call means a Suspended clinic disappears at once without a lifecycle listener.
+- **No JSON endpoint and no `allow_guest` method**: the server-rendered page is the only public
+  surface, and it has no Guest DocPerm behind it.
+- **Escaping in the template** (`|e`): Frappe's Jinja environment doesn't auto-escape.
+
+## Project Structure
+
+```text
+clinic_network/
+├── directory.py                                    # reader, cache, validation helpers
+├── hooks_parts/directory.py                        # classification, cache-drop doc_events
+├── www/directory.py, www/directory.html            # the public page
+├── clinic_network/doctype/clinic_directory_listing/   # controller: https links, unique providers
+├── clinic_network/doctype/clinic_directory_provider/
+└── tests/test_directory.py
+specs/007-directory/                                # spec, plan, tasks, contracts/directory.md
+```
