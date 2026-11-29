@@ -1,0 +1,571 @@
+"""Clinic staff invites (spec 3.1, 3.2, 3.4, 4.2, 7; ADR-002 §3-4;
+specs/011-staff-invites/contracts/staff.md).
+
+A clinic admin invites staff to their own clinic, with roles from an allowlist. Nothing exists for
+the invitee until they use the link, which is provisioning's activation link: the same page,
+endpoint, token format and refusal text (`provisioning.activate` hands a token that matches no
+signup to `accept`). The invite answers the same for every email, so it never tells a clinic
+admin whether an address has an account somewhere on the platform. Every change writes a Clinic
+Audit Log row in the change's own transaction.
+"""
+
+import json
+import secrets
+
+import frappe
+import frappe.sessions
+from frappe import _
+from frappe.permissions import AUTOMATIC_ROLES
+from frappe.utils import (
+	add_days,
+	add_to_date,
+	cint,
+	escape_html,
+	get_datetime,
+	now_datetime,
+	validate_email_address,
+)
+
+from clinic_network import api, audit, domains, lifecycle, passwords, provisioning, tenancy
+
+INVITE = "Clinic Staff Invite"
+PENDING, ACCEPTED, REVOKED, EXPIRED = "Pending", "Accepted", "Revoked", "Expired"
+CLINIC_ADMIN = domains.CLINIC_ADMIN
+AUDIT_ACTION = "staff"
+
+# Roles a clinic admin may give (spec 4.2: Marley's and ERPNext's standard clinic roles, the
+# clinic's own administration and audit roles). A clinical app adds its roles with the
+# `clinic_staff_roles` hook. Every role is also checked against what it can do: see _assignable.
+ASSIGNABLE_ROLES = (
+	CLINIC_ADMIN,
+	"Healthcare Administrator",
+	"Physician",
+	"Nursing User",
+	"Laboratory User",
+	"LabTest Approver",
+	"Accounts User",
+	"Clinic Auditor",
+)
+# A role with any DocPerm or Custom DocPerm on these could change accounts or permissions on the
+# shared site: never assignable (card B4: never rights on the User DocType).
+PROTECTED_DOCTYPES = (
+	"User",
+	"User Permission",
+	"Role",
+	"Role Profile",
+	"Module Profile",
+	"Has Role",
+	"DocPerm",
+	"Custom DocPerm",
+	"Custom Role",
+	"User Group",
+	"User Type",
+)
+INVITES_PER_HOUR = 20  # per clinic
+MAILS_PER_ADDRESS = 3  # invite emails (links or notices) per address per day, whatever the clinic
+RETENTION_DAYS = 30  # expired and revoked invites are deleted after this (data minimisation)
+
+
+# --- roles -----------------------------------------------------------------------------------------
+
+
+def _hooked_roles() -> list[str]:
+	return [r for r in frappe.get_hooks("clinic_staff_roles") or [] if isinstance(r, str)]
+
+
+def _forbidden() -> frozenset[str]:
+	return frozenset(AUTOMATIC_ROLES) | tenancy.SUPERUSER_ROLES | tenancy.PLATFORM_ROLES | tenancy.FLOW_ROLES
+
+
+def _managed() -> list[str]:
+	"""Roles this module gives and takes away: the allowlist and the hook's, never a forbidden one."""
+	return [r for r in dict.fromkeys([*ASSIGNABLE_ROLES, *_hooked_roles()]) if r not in _forbidden()]
+
+
+def _with_account_rights(roles: list[str]) -> set[str]:
+	if not roles:
+		return set()
+	filters = {"parent": ["in", PROTECTED_DOCTYPES], "role": ["in", roles]}
+	return set(frappe.get_all("DocPerm", filters=filters, pluck="role")) | set(
+		frappe.get_all("Custom DocPerm", filters=filters, pluck="role")
+	)
+
+
+def _assignable() -> list[str]:
+	"""Managed roles that exist, are enabled and have no right on an account or permission DocType.
+	Checked at each use, so a permission added to a role later makes it unassignable from then on."""
+	managed = _managed()
+	enabled = set(frappe.get_all("Role", filters={"name": ["in", managed], "disabled": 0}, pluck="name"))
+	risky = _with_account_rights(sorted(enabled))
+	return [r for r in managed if r in enabled and r not in risky]
+
+
+def _clean_roles(roles) -> list[str]:
+	if isinstance(roles, str):
+		try:
+			roles = json.loads(roles)
+		except ValueError:
+			roles = None
+	if not isinstance(roles, list | tuple) or not all(isinstance(r, str) for r in roles):
+		frappe.throw(_("Roles must be a list of role names."))
+	roles = list(dict.fromkeys(roles))
+	if not roles:
+		frappe.throw(_("Choose at least one role."))
+	allowed = set(_assignable())
+	for role in roles:
+		if role not in allowed:
+			frappe.throw(_("This role can't be given to clinic staff: {0}").format(escape_html(role)))
+	return roles
+
+
+# --- who and what -----------------------------------------------------------------------------------
+
+
+def _is_staff(user: str, company: str) -> bool:
+	return bool(frappe.db.exists("User Permission", {"user": user, "allow": "Company", "for_value": company}))
+
+
+def _clinic_admin() -> str:
+	"""The clinic of the request, if the session user is its admin (staff of that clinic only)."""
+	company = api.current_clinic()
+	user = frappe.session.user
+	if (
+		not company
+		or CLINIC_ADMIN not in frappe.get_roles(user)
+		or tenancy.user_clinics(user) != {company}
+		or not _is_staff(user, company)
+	):
+		frappe.throw(_("Only the clinic's administrator can manage its staff."), frappe.PermissionError)
+	return company
+
+
+def _require_write(company: str) -> None:
+	if not lifecycle.can(company, "write"):
+		frappe.throw(_("The clinic can't change its staff in its current status."), frappe.PermissionError)
+
+
+def _member(user, company: str):
+	"""A staff member of the clinic (a Company User Permission, and no other clinic); "not found"
+	for anyone else, including the clinic's portal clients and other clinics' staff."""
+	if (
+		not isinstance(user, str)
+		or user in ("Administrator", "Guest")
+		or not _is_staff(user, company)
+		or tenancy.user_clinics(user) != {company}
+	):
+		frappe.throw(_("Staff member not found."), frappe.DoesNotExistError)
+	return frappe.get_doc("User", user)
+
+
+def _own_invite(name, company: str):
+	found = (
+		frappe.db.get_value(INVITE, {"name": name, "company": company}, "name")
+		if isinstance(name, str)
+		else None
+	)
+	if not found:
+		frappe.throw(_("Invite not found."), frappe.DoesNotExistError)
+	return frappe.get_doc(INVITE, found, for_update=True)
+
+
+def _active_admins(company: str) -> set[str]:
+	members = frappe.get_all(
+		"User Permission", filters={"allow": "Company", "for_value": company}, pluck="user"
+	)
+	admins = frappe.get_all(
+		"Has Role",
+		filters={"role": CLINIC_ADMIN, "parenttype": "User", "parent": ["in", members or [""]]},
+		pluck="parent",
+	)
+	return set(frappe.get_all("User", filters={"name": ["in", admins or [""]], "enabled": 1}, pluck="name"))
+
+
+def _keep_an_admin(company: str, user: str) -> None:
+	if not _active_admins(company) - {user}:
+		frappe.throw(_("The clinic must keep at least one active administrator."))
+
+
+def _email(email) -> str:
+	email = email.strip().lower() if isinstance(email, str) else ""
+	if not email or validate_email_address(email) != email:
+		frappe.throw(_("Enter a valid email address."))
+	return email
+
+
+def _person_name(value, required: bool = False) -> str | None:
+	value = value.strip() if isinstance(value, str) else ""
+	if not value and not required:
+		return None
+	if not value or len(value) > 80 or not provisioning._PERSON_NAME.fullmatch(value):
+		frappe.throw(_("Enter a valid name."))
+	return value
+
+
+def _has_account(email: str) -> bool:
+	"""A User of that name or email: any clinic's staff or patient, a platform user, Administrator."""
+	return bool(frappe.db.exists("User", email) or frappe.db.exists("User", {"email": email}))
+
+
+def _invite_host(company: str) -> str:
+	"""The clinic's platform subdomain. Never its own domain: whoever controls that domain's DNS
+	would receive the token (as provisioning's activation link)."""
+	host = passwords.platform_subdomain(company)
+	if not host:
+		frappe.throw(_("This clinic can't send invitations yet: it has no platform address."))
+	return host
+
+
+def _roles_of(doc) -> list[str]:
+	return [r for r in (doc.roles or "").split("\n") if r]
+
+
+def _row(doc) -> dict:
+	return {
+		"name": doc.name,
+		"email": doc.email,
+		"first_name": doc.first_name,
+		"last_name": doc.last_name,
+		"roles": _roles_of(doc),
+		"status": doc.status,
+		"expires_on": doc.expires_on,
+		"invited_by": doc.invited_by,
+	}
+
+
+# --- clinic admin endpoints (the clinic comes from api.current_clinic(), never an argument) ------
+
+
+@frappe.whitelist(methods=["GET"])
+def assignable_roles() -> list[str]:
+	_clinic_admin()
+	return _assignable()
+
+
+@frappe.whitelist(methods=["GET"])
+def list_staff() -> dict:
+	company = _clinic_admin()
+	members = frappe.get_all(
+		"User Permission", filters={"allow": "Company", "for_value": company}, pluck="user"
+	)
+	users = frappe.get_all(
+		"User",
+		filters={"name": ["in", members or [""]]},
+		fields=["name", "full_name", "enabled"],
+		order_by="full_name asc",
+	)
+	held: dict[str, list[str]] = {}
+	for row in frappe.get_all(
+		"Has Role",
+		filters={
+			"parenttype": "User",
+			"parent": ["in", members or [""]],
+			"role": ["not in", AUTOMATIC_ROLES],
+		},
+		fields=["parent", "role"],
+		order_by="role asc",
+	):
+		held.setdefault(row.parent, []).append(row.role)
+	invites = frappe.get_all(
+		INVITE,
+		filters={"company": company},
+		fields=["name", "email", "first_name", "last_name", "roles", "status", "expires_on", "invited_by"],
+		order_by="creation desc",
+	)
+	return {
+		"staff": [
+			{"user": u.name, "full_name": u.full_name, "enabled": u.enabled, "roles": held.get(u.name, [])}
+			for u in users
+		],
+		"invites": [{**i, "roles": _roles_of(i)} for i in invites],
+	}
+
+
+@frappe.whitelist(methods=["POST"])
+def invite(email: str, first_name: str, roles: list[str] | str, last_name: str | None = None) -> dict:
+	"""Invite `email` to the admin's clinic. The answer and the listed invite are the same whatever
+	the email: an address that already has an account gets a notice instead of a link."""
+	company = _clinic_admin()
+	_require_write(company)
+	email = _email(email)
+	first_name, last_name = _person_name(first_name, required=True), _person_name(last_name)
+	roles = _clean_roles(roles)
+	host = _invite_host(company)
+	_limit_invites(company)
+	pending = frappe.db.get_value(INVITE, {"company": company, "email": email, "status": PENDING}, "name")
+	doc = frappe.get_doc(INVITE, pending, for_update=True) if pending else frappe.new_doc(INVITE)
+	doc.update(
+		{
+			"company": company,
+			"email": email,
+			"first_name": first_name,
+			"last_name": last_name,
+			"roles": "\n".join(roles),
+		}
+	)
+	_send(doc, company, host)
+	_audit(company, INVITE, doc.name, f"Invited {email} as {', '.join(roles)}")
+	return _row(doc)
+
+
+@frappe.whitelist(methods=["POST"])
+def resend_invite(invite: str) -> dict:
+	"""A new link for a pending invite (and a new expiry); the old link stops working."""
+	company = _clinic_admin()
+	_require_write(company)
+	doc = _own_invite(invite, company)
+	if doc.status != PENDING:
+		frappe.throw(_("Only a pending invite can be sent again."))
+	roles = _clean_roles(_roles_of(doc))
+	host = _invite_host(company)
+	_limit_invites(company)
+	_send(doc, company, host)
+	_audit(company, INVITE, doc.name, f"Invite to {doc.email} sent again as {', '.join(roles)}")
+	return _row(doc)
+
+
+@frappe.whitelist(methods=["POST"])
+def revoke_invite(invite: str) -> None:
+	"""Allowed whatever the clinic's status: it only removes access. `db_set`, not `save`: the
+	suspension backstop refuses saving clinic records of a clinic that can't write."""
+	company = _clinic_admin()
+	doc = _own_invite(invite, company)
+	if doc.status != PENDING:
+		frappe.throw(_("Only a pending invite can be revoked."))
+	doc.db_set({"status": REVOKED, "token_hash": None, "expires_on": None})
+	_audit(company, INVITE, doc.name, f"Invite to {doc.email} revoked")
+
+
+@frappe.whitelist(methods=["POST"])
+def set_roles(user: str, roles: list[str] | str) -> list[str]:
+	"""Replace the member's managed roles with `roles`; roles outside the managed set they hold
+	(given by a clinical app, say) are kept."""
+	company = _clinic_admin()
+	_require_write(company)
+	roles = _clean_roles(roles)
+	doc = _member(user, company)
+	managed = set(_managed())
+	old = [r.role for r in doc.roles if r.role in managed]
+	if CLINIC_ADMIN in old and CLINIC_ADMIN not in roles:
+		_keep_an_admin(company, doc.name)
+	if set(old) == set(roles):
+		return roles
+	kept = [r.role for r in doc.roles if r.role not in managed]
+	doc.set("roles", [{"role": role} for role in kept + roles])
+	# Reviewed: a clinic admin holds no right on User; this module checked the admin, the member
+	# (staff of the admin's clinic only) and every role (allowlist and permission check).
+	doc.save(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	_audit(company, "User", doc.name, f"Roles of {doc.name}: {', '.join(old)} -> {', '.join(roles)}")
+	return roles
+
+
+@frappe.whitelist(methods=["POST"])
+def deactivate(user: str) -> None:
+	"""Disable the member and end every session at once. Allowed whatever the clinic's status. The
+	User Permission stays: the account remains the clinic's former staff."""
+	company = _clinic_admin()
+	doc = _member(user, company)
+	if doc.name == frappe.session.user:
+		frappe.throw(_("You can't deactivate your own account."))
+	if not doc.enabled:
+		return
+	if CLINIC_ADMIN in {r.role for r in doc.roles}:
+		_keep_an_admin(company, doc.name)
+	doc.enabled = 0
+	# Reviewed: as in set_roles.
+	doc.save(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	_end_sessions(doc.name)
+	_audit(company, "User", doc.name, f"Deactivated {doc.name}")
+
+
+def _end_sessions(user: str) -> None:
+	"""Now, and again once the change commits: until then another connection can still load a
+	session from the database. Requests in between are refused by check_request."""
+	frappe.sessions.clear_sessions(user=user, force=True)
+	frappe.db.after_commit.add(lambda: frappe.sessions.clear_sessions(user=user, force=True))
+
+
+# --- accepting: provisioning's activation link --------------------------------------------------
+
+
+def accept(token: str) -> str:
+	"""`provisioning.activate` for a token that matches no signup (already rate-limited there):
+	create the member and return Frappe's set-password page. Every refusal is provisioning's one
+	answer and burns nothing."""
+	name = (
+		frappe.db.get_value(INVITE, {"token_hash": provisioning._hash(token), "status": PENDING}, "name")
+		if isinstance(token, str) and token
+		else None
+	)
+	if not name:
+		provisioning._invalid_link()
+	doc = frappe.get_doc(INVITE, name, for_update=True)
+	roles = _roles_of(doc)
+	clinic = tenancy.request_clinic() if tenancy.in_request() else None
+	if (
+		doc.status != PENDING
+		or not doc.token_hash
+		or not doc.expires_on
+		or get_datetime(doc.expires_on) < now_datetime()
+		or clinic != doc.company  # only on that clinic's address
+		or not lifecycle.can(doc.company, "write")
+		or _has_account(doc.email)  # one account per clinic: never adopt an existing user
+		or not roles
+		or not set(roles) <= set(_assignable())
+	):
+		provisioning._invalid_link()
+	user = _create_member(doc, roles)
+	doc.update({"status": ACCEPTED, "token_hash": None, "user": user.name, "accepted_on": now_datetime()})
+	_save(doc)
+	_audit(doc.company, "User", user.name, f"Invitation accepted by {doc.email} as {', '.join(roles)}")
+	return provisioning.set_password_page(user.name)
+
+
+def _create_member(doc, roles: list[str]):
+	# Reviewed: a guest holding a valid, unexpired token of this clinic, on its address; the roles
+	# were checked again just now. The User Permission makes them a member of exactly this clinic
+	# (tenancy.validate_user_permission refuses a second clinic).
+	user = frappe.get_doc(
+		{
+			"doctype": "User",
+			"email": doc.email,
+			"first_name": doc.first_name,
+			"last_name": doc.last_name,
+			"user_type": "System User",
+			"send_welcome_email": 0,
+			"roles": [{"role": role} for role in roles],  # never System Manager (ADR-002)
+		}
+	)
+	user.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	permission = frappe.get_doc(
+		{
+			"doctype": "User Permission",
+			"user": user.name,
+			"allow": "Company",
+			"for_value": doc.company,
+			"apply_to_all_doctypes": 1,
+			"is_default": 1,
+		}
+	)
+	permission.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	frappe.defaults.set_user_default("Company", doc.company, user.name)
+	tenancy.clear_membership_cache()
+	return user
+
+
+# --- requests of disabled members (auth_hooks) ----------------------------------------------------
+
+
+def check_request():
+	"""Refuse every authenticated request of a disabled clinic member, whatever the credential: a
+	session resumed while the deactivation was committing would otherwise outlive it."""
+	if not tenancy.in_request():
+		return
+	user = frappe.session.user
+	if user in (None, "", "Guest", "Administrator") or not tenancy.user_clinics(user):
+		return
+	if not frappe.db.get_value("User", user, "enabled"):
+		frappe.throw(_("This account is disabled."), frappe.AuthenticationError)
+
+
+# --- daily job ------------------------------------------------------------------------------------
+
+
+def expire_invites() -> None:
+	"""Close pending invites past their expiry; delete expired and revoked ones RETENTION_DAYS later
+	(an invitee's name and email). Accepted invites stay: the record of who invited whom."""
+	now = now_datetime()
+	for name in frappe.get_all(INVITE, filters={"status": PENDING, "expires_on": ["<", now]}, pluck="name"):
+		frappe.db.set_value(INVITE, name, {"status": EXPIRED, "token_hash": None})
+	cutoff = add_days(now, -RETENTION_DAYS)
+	for name in frappe.get_all(
+		INVITE, filters={"status": ["in", (EXPIRED, REVOKED)], "modified": ["<", cutoff]}, pluck="name"
+	):
+		# force: the clinic's audit rows name the invite; they keep their text
+		frappe.delete_doc(INVITE, name, force=True, delete_permanently=True)
+
+
+# --- internals -------------------------------------------------------------------------------------
+
+
+def _send(doc, company: str, host: str) -> None:
+	"""Store a new token (none for an address that has an account), save, and email the link or the
+	notice. The response and the stored invite look the same either way."""
+	days = cint(domains.settings().activation_days) or 7
+	token = None if _has_account(doc.email) else secrets.token_urlsafe(32)  # 256 bits
+	doc.update(
+		{
+			"status": PENDING,
+			"token_hash": provisioning._hash(token) if token else None,
+			"expires_on": add_to_date(now_datetime(), days=days),
+			"invited_by": frappe.session.user,
+		}
+	)
+	_save(doc)
+	if not _mail_allowed(doc.email):
+		return
+	clinic = frappe.db.get_value("Clinic Account", {"company": company}, "clinic_name") or company
+	inviter = escape_html(frappe.utils.get_fullname(frappe.session.user))
+	if token:
+		link = f"{provisioning._scheme()}://{host}/clinic-activate?token={token}"
+		message = _(
+			"{0} invited you to join {1} at {2}. Set your password to sign in: {3}<br><br>The link can be"
+			" used once, within {4} days. If you didn't expect this, ignore this email."
+		).format(
+			inviter,
+			escape_html(clinic),
+			f"{provisioning._scheme()}://{host}",
+			f'<a href="{link}">{link}</a>',
+			days,
+		)
+	else:
+		message = _(
+			"{0} at {1} invited this email address to join their clinic, but it already has an account on"
+			" this platform. Each clinic needs its own account: to join, ask them to invite another"
+			" address. If you didn't expect this, ignore this email."
+		).format(inviter, escape_html(clinic))
+	_send_mail(doc.email, _("Invitation to join {0}").format(clinic), message)
+
+
+def _save(doc) -> None:
+	# Reviewed: Clinic Staff Invite has no DocPerm for clinic roles; only this module changes it, for
+	# a clinic admin it checked or a guest whose token matched.
+	if doc.is_new():
+		doc.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	else:
+		doc.save(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+
+
+def _audit(company: str, doctype: str, name: str, reason: str) -> None:
+	"""One Clinic Audit Log row, written in the change's transaction: it commits or rolls back with it."""
+	audit.write_entries(
+		[
+			{
+				"company": company,
+				"user": frappe.session.user,
+				"ip": getattr(frappe.local, "request_ip", None),
+				"action": AUDIT_ACTION,
+				"reference_doctype": doctype,
+				"reference_name": name,
+				"reason": reason,
+				"timestamp": now_datetime(),
+			}
+		]
+	)
+
+
+def _limit_invites(company: str) -> None:
+	key = frappe.cache.make_key(f"clinic_network:staff_invites:{provisioning._hash(company)}")
+	frappe.cache.set(key, 0, ex=60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
+	if frappe.cache.incrby(key, 1) > INVITES_PER_HOUR:
+		frappe.throw(_("Too many invitations. Please try again later."), frappe.RateLimitExceededError)
+
+
+def _mail_allowed(email: str) -> bool:
+	key = frappe.cache.make_key(f"clinic_network:staff_mail:{provisioning._hash(email)}")
+	frappe.cache.set(key, 0, ex=24 * 60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
+	return frappe.cache.incrby(key, 1) <= MAILS_PER_ADDRESS
+
+
+def _send_mail(recipient: str, subject: str, message: str) -> None:
+	# Email Queue: sent only if the transaction commits.
+	frappe.sendmail(recipients=[recipient], subject=subject, message=message)

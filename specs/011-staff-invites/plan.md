@@ -62,7 +62,11 @@ Frappe/ERPNext v16.61.0, Marley v16.9.0, Python 3.14, MariaDB 11.8. No new depen
    `staff` on Clinic Audit Log (a 1-line change to `audit.py` and the DocType's options, outside
    the card's file list).
 6. **Lifecycle.** Adding access (invite, resend, role change, acceptance) needs `write`; removing it
-   (deactivate, revoke) doesn't, so a Suspended clinic can still remove a leaver.
+   (deactivate, revoke) doesn't, so a Suspended clinic can still remove a leaver. Revoking uses
+   `db_set` because suspension's backstop refuses saving a Suspended clinic's records. Known side
+   effect: saving the deactivated User makes Frappe queue its contact sync after commit, as the
+   admin; suspension refuses that Contact write, so in a Suspended clinic the job fails and is
+   logged after the deactivation has committed (no effect on access).
 7. **Last admin.** A clinic always keeps one active Clinic Admin; an admin can't deactivate
    themselves.
 

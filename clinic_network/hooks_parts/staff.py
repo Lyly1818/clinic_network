@@ -1,0 +1,12 @@
+"""Clinic staff invites (spec 3.1, 3.2, 3.4, 4.2, 7; specs/011-staff-invites)."""
+
+clinic_scope = {"direct": ["Clinic Staff Invite"]}
+
+# A disabled clinic member is refused on every request, whatever the credential.
+auth_hooks = ["clinic_network.staff.check_request"]
+
+scheduler_events = {"daily": ["clinic_network.staff.expire_invites"]}
+
+# A clinical app lets clinic admins give its roles through clinic_network.staff (contracts/staff.md);
+# each is still checked like the allowlist's:
+# clinic_staff_roles = ["<role>"]

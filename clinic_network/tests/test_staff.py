@@ -95,11 +95,12 @@ class Mailbox:
 
 	def links_to(self, recipient) -> list[tuple[str, str]]:
 		"""(host, token) of each activation link sent to `recipient`, oldest first."""
-		return [
-			found
+		found = [
+			link
 			for m in self.to(recipient)
-			for found in re.findall(r"https?://([^/\"']+)/clinic-activate\?token=([\w-]+)", m["message"])
+			for link in re.findall(r"https?://([^/\"']+)/clinic-activate\?token=([\w-]+)", m["message"])
 		]
+		return list(dict.fromkeys(found))  # each link is in the text and in its href
 
 	def token_for(self, recipient) -> str:
 		return self.links_to(recipient)[-1][1]
@@ -132,6 +133,10 @@ class StaffCase(IntegrationTestCase):
 		cls.S, cls.T = make_staff_clinic("S"), make_staff_clinic("T")
 
 	def setUp(self):
+		# each test from the same starting point (IntegrationTestCase rolls back only per class)
+		frappe.db.savepoint("staff_test")
+		self.addCleanup(tenancy.clear_membership_cache)
+		self.addCleanup(frappe.db.rollback, save_point="staff_test")
 		clear_limits()
 		tenancy.clear_membership_cache()
 		self.box = Mailbox()
@@ -140,7 +145,7 @@ class StaffCase(IntegrationTestCase):
 		self.addCleanup(mail.stop)
 
 	def invite(self, email=None, roles=("Physician",), admin=None, **kwargs):
-		email = email or new_email()
+		email = new_email() if email is None else email
 		with set_user(admin or self.S.admin):
 			return staff.invite(email, kwargs.pop("first_name", "Ina"), list(roles), **kwargs)
 
@@ -424,7 +429,8 @@ class TestAccept(StaffCase):
 		tenancy.clear_membership_cache()
 		self.assertEqual(tenancy.user_clinics(email), {self.S.company})
 		self.assertEqual(tenancy.access(email), (tenancy.CLINIC, self.S.company))
-		self.assertEqual(frappe.defaults.get_user_default("Company", email), self.S.company)
+		with set_user(email):
+			self.assertEqual(frappe.defaults.get_user_default("Company"), self.S.company)
 		invite = frappe.get_doc(INVITE, {"email": email})
 		self.assertEqual((invite.status, invite.user, invite.token_hash), ("Accepted", email, None))
 		self.assertTrue(invite.accepted_on)
@@ -448,7 +454,7 @@ class TestAccept(StaffCase):
 		frappe.clear_messages()
 		with patch("clinic_network.lifecycle.can", return_value=False):
 			self.assert_refused_link(token)  # the clinic can't write
-		with patch.object(staff, "assignable_roles", return_value=["Nursing User"]):
+		with patch.object(staff, "_assignable", return_value=["Nursing User"]):
 			self.assert_refused_link(token)  # a role no longer assignable
 		frappe.db.set_value(INVITE, {"email": email}, "expires_on", add_to_date(now_datetime(), hours=-1))
 		self.assert_refused_link(token)  # expired
@@ -598,7 +604,11 @@ class TestLifecycle(StaffCase):
 		user = self.make_member()
 		pending = self.invite()["name"]
 		can = lambda company, capability: capability != "write"  # noqa: E731  (a Suspended clinic)
-		with patch("clinic_network.lifecycle.can", side_effect=can), set_user(self.S.admin):
+		# Saving a User queues Frappe's contact sync after commit, as the acting user; in tests it runs
+		# inline. A Suspended clinic's admin may not write the member's Contact (suspension's rule),
+		# so in production that job fails on its own and is logged, after the deactivation committed.
+		sync = "frappe.core.doctype.user.user.create_contact"
+		with patch("clinic_network.lifecycle.can", side_effect=can), patch(sync), set_user(self.S.admin):
 			for name, call in {
 				"invite": lambda: staff.invite(new_email(), "Ina", ["Physician"]),
 				"resend_invite": lambda: staff.resend_invite(pending),
