@@ -33,3 +33,12 @@ Companies and domains. Tests first, failing before the implementation.
 
 - [X] T013 Ruff, import-linter, Semgrep (architecture and Frappe rules), full app suite
 - [X] T014 PR with spec sections and "Decisions for you"
+
+## Phase 4: After the security reviews
+
+- [X] T015 Commit guard during the build; regional Custom Fields ahead for the countries open for signup; test that forces DDL
+- [X] T016 Signup off by default, open countries, platform-wide caps (Held), IPv6 /64 limits, challenge hook, brand names, NFKC and mixed-script names, release and deletion of signups, re-queue of lost jobs
+- [X] T017 Clinic Domain Claim (first to verify wins), caps, rate limit, job budget, daily re-check with grace period
+- [X] T018 Healthcare Practitioner `user_id`: own clinic's staff only, one answer
+- [X] T019 Activation link: single-use hashed token on the clinic's host that hands over to Frappe's set-password page (tests first)
+- [X] T020 Re-review: practitioner guard without a company, permanent deletion of signups, resend activation, sticky commit guard, country re-checks and pinned conflict pairs, DNS outages not counted, domain immutable, attempt limit, bulk release

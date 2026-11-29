@@ -52,6 +52,11 @@ RESERVED_SLUGS = frozenset(
 _LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
 
 
+class DnsLookupFailed(Exception):
+	"""The lookup gave no answer either way (timeout, no name server): not evidence that a record
+	is missing. A `clinic_dns_resolver` hook may raise it too."""
+
+
 # --- host names ------------------------------------------------------------------------------------
 
 
@@ -116,6 +121,9 @@ def validate_clinic_domain(doc) -> None:
 		frappe.throw(_("{0} is reserved.").format(doc.domain))
 	if not doc.is_new() and doc.has_value_changed("company"):
 		frappe.throw(_("A domain can't move to another clinic."))
+	if not doc.is_new() and doc.has_value_changed("domain"):
+		# hosts resolve by this field: an edit would skip the checks above, made on insert
+		frappe.throw(_("A domain can't be renamed. Remove it and add the new one."))
 
 
 # --- verification tokens and DNS -------------------------------------------------------------------
@@ -142,8 +150,10 @@ def txt_records(name: str) -> list[str]:
 
 	try:
 		answers = dns.resolver.resolve(name, "TXT", lifetime=5)
-	except dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.NoNameservers, dns.exception.Timeout:
+	except dns.resolver.NXDOMAIN, dns.resolver.NoAnswer:
 		return []
+	except (dns.resolver.NoNameservers, dns.exception.Timeout) as e:
+		raise DnsLookupFailed(name) from e
 	return [b"".join(r.strings).decode(errors="replace") for r in answers]
 
 
@@ -158,7 +168,11 @@ def verify_claim(claim) -> bool:
 	if claim.status == CLAIM_VERIFIED:
 		return True
 	claim.last_checked_on = now_datetime()
-	if not _record_published(claim.company, claim.domain):
+	try:
+		published = _record_published(claim.company, claim.domain)
+	except DnsLookupFailed:
+		published = False  # checked again by the hourly job
+	if not published:
 		_save(claim)
 		return False
 	if frappe.db.exists("Clinic Domain", claim.domain):
@@ -242,6 +256,9 @@ def _describe_claim(claim) -> dict:
 		"tls_status": TLS_PENDING,
 		"txt_name": txt_name(claim.domain),
 		"txt_value": verification_token(claim.company, claim.domain),
+		"note": _(
+			"Keep this record published: it is checked every day, and the domain is removed if it disappears."
+		),
 	}
 
 
@@ -428,7 +445,12 @@ def _recheck(name: str) -> None:
 	claim = frappe.get_doc(CLAIM, name)
 	now = now_datetime()
 	claim.last_checked_on = now
-	if _record_published(claim.company, claim.domain):
+	try:
+		published = _record_published(claim.company, claim.domain)
+	except DnsLookupFailed:
+		_save(claim)  # a DNS outage is not a missing record: it doesn't count against the domain
+		return
+	if published:
 		claim.update({"failures": 0, "failing_since": None})
 		_save(claim)
 		return
@@ -448,6 +470,13 @@ def _withdraw(claim) -> None:
 		if was_primary and (subdomain := _platform_subdomain(claim.company)):
 			_make_primary(frappe.get_doc("Clinic Domain", subdomain))
 	_delete(CLAIM, claim.name)
+	notify_platform_admins(
+		_("{0} was withdrawn from {1}: remove its nginx entry and certificate.").format(
+			claim.domain, claim.company
+		),
+		"Company",
+		claim.company,
+	)
 	notify_clinic_admins(
 		claim.company,
 		_("{0} was removed from your clinic: its verification record is no longer published.").format(

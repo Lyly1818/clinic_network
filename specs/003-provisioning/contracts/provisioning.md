@@ -10,11 +10,15 @@ Internal to `clinic_network` (not part of `clinic_network.api`). Source spec: 3.
 | `clinic_network.provisioning.verify_signup` | POST | Guest | 10 / hour / IP (IPv6: /64) | `{"message": <text>}` |
 | `clinic_network.provisioning.retry` | POST | Platform Admin, System Manager | — | `None` (Held or Failed → Verified, queued) |
 | `clinic_network.provisioning.release` | POST | Platform Admin, System Manager | — | `None` (Held or Failed → Released, claims freed) |
+| `clinic_network.provisioning.release_held` | POST | Platform Admin, System Manager | — | number of Held signups released |
+| `clinic_network.provisioning.resend_activation` | POST | Platform Admin, System Manager | — | `None` (new activation link emailed; the old one stops working) |
 
 - **Off by default**: `signup_enabled` is 0 until a person switches it on.
 - **Countries**: only `signup_countries` (default United States) can sign up. Their ERPNext regional
-  Custom Fields are created on migrate and when the setting changes, never during a build. Italy,
-  South Africa and the UAE can't be open together (their regional setups rewrite each other's fields).
+  Custom Fields are created on migrate and when the setting changes, never during a build. The UAE
+  can't be open together with Italy or South Africa (their regional setups rewrite each other's
+  fields; a test pins the pairs against upstream). The country is checked again at confirmation and
+  in the job.
 - **IP**: `request_ip` is Frappe's: the first `X-Forwarded-For` value. **The proxy in front of the
   site must overwrite `X-Forwarded-For`** (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`),
   or a client can choose its own rate-limit bucket.
@@ -47,7 +51,11 @@ with `job_id = "clinic-provision-<signup>"`, deduplicated.
 
 Runs as Administrator. One transaction, holding the signup row lock. While it builds, a
 `before_commit` guard refuses any commit (upstream DDL commits first): the attempt then fails as a
-whole (`CommitDuringBuild`) instead of leaving part of a clinic committed.
+whole (`CommitDuringBuild`) instead of leaving part of a clinic committed. The guard puts itself
+back each time it fires, and the attempt fails even if the caller swallowed its error.
+
+Before building, the attempt is counted and that count committed. A signup whose job never
+finishes (a killed worker) is marked Failed after 3 attempts; `retry` starts the count again.
 
 1. Company (`company` name claimed at verification; an existing Company of that name is never
    adopted: the job fails instead).
@@ -61,8 +69,8 @@ whole (`CommitDuringBuild`) instead of leaving part of a clinic committed.
 5. First practitioner (the admin's name, `company`; not linked to the admin user, see the PR).
 6. Clinic admin user (`Clinic Admin`, `Healthcare Administrator`), Company User Permission,
    default Company; `Clinic Account.primary_contact` = that user.
-7. A set-password link on `<scheme>://<slug>.<platform domain>` is emailed (Email Queue, so it is
-   sent only if the transaction commits).
+7. An **activation link** `<scheme>://<slug>.<platform domain>/clinic-activate?token=...` is
+   emailed (Email Queue, so it is sent only if the transaction commits). See "Activation" below.
 
 Statuses of Clinic Signup: `Pending` → `Verified` (or `Held`, over the caps) → `Provisioned`, or
 `Failed` (job error), `Expired` (unconfirmed past `token_expires_on`), `Released` (a Platform Admin
@@ -73,6 +81,25 @@ whose job was lost.
 A failure rolls the whole attempt back (full rollback: queued after-commit jobs of listeners are
 dropped too), then records `Failed` with the error, an Error Log, and a Notification Log for every
 Platform Admin.
+
+### Activation (guest, the clinic's own host only)
+
+| Endpoint | Method | Who | Rate limit | Returns |
+| --- | --- | --- | --- | --- |
+| `clinic_network.provisioning.activate` | POST | Guest | 10 / hour / IP (IPv6: /64) | `"/update-password?key=<key>"` |
+
+- The token is 256 random bits (`secrets.token_urlsafe(32)`); only its SHA-256 is stored
+  (`Clinic Signup.activation_hash`). It expires after `activation_days` (default 7) and works once.
+- `/clinic-activate?token=...` is a page with a button that POSTs the token, so a link scanner's
+  GET burns nothing. The page exists only on clinic hosts.
+- `activate` checks the token, burns it, creates a fresh Frappe reset key for the admin and returns
+  Frappe's set-password page to go to. Frappe's own expiry (`reset_password_link_expiry_duration`,
+  20 minutes by default, unchanged) therefore starts at the click, not when the email was sent.
+- If the link expired or was lost, a Platform Admin sends a new one (`resend_activation`), as long
+  as the admin still has no password.
+- Refused, all with "This link is invalid or has expired." and without burning the token: unknown,
+  used or expired token; a request host that isn't that clinic's address; a disabled user; a user
+  who is no longer staff of that clinic (and only it); a user who already has a password.
 
 ### For listeners on the `Signup` lifecycle event (billing)
 
@@ -105,7 +132,10 @@ clinic; pending claims expire after `domain_claim_days` (7).
   a 240-second budget; removes claims older than `domain_claim_days`.
 - Daily job `domains.recheck_verified`: a verified custom domain whose record is missing on 3
   re-checks spanning at least 72 hours is withdrawn: its Clinic Domain is deleted, the platform
-  subdomain becomes primary again, and the clinic's admins are notified.
+  subdomain becomes primary again, and the clinic's admins and the Platform Admins (nginx entry,
+  certificate) are notified. The clinic must **keep the TXT record published** (the instructions
+  say so). A lookup that fails either way (timeout, no name server: `domains.DnsLookupFailed`)
+  doesn't count. Domains a Platform Admin created by hand have no claim and aren't re-checked.
 - On verification, `domains.request_certificate(domain)` is queued after commit.
 
 ### TLS adapter (hook point)
@@ -137,7 +167,8 @@ primary. Tests use a fake issuer; no ACME call is made.
 
 ## Healthcare Practitioner.user_id (before_validate)
 
-On a clinic's practitioner, `user_id` may name only staff of that clinic (a Company User Permission
+On a clinic's practitioner (or a clinic member's new one without a company yet), `user_id` may
+name only staff of that clinic (a Company User Permission
 for it and no other clinic). Every other case gets one message, before Marley's own check (which
 answers differently for missing, disabled and assigned users).
 
@@ -146,4 +177,4 @@ answers differently for missing, disabled and assigned users).
 - Host name syntax (labels of `a-z0-9-`, a dot, no IP address, ≤ 253 characters).
 - Not the platform domain itself; no reserved label (or brand name) directly under the platform
   domain, checked on insert.
-- `company` can't change after insert.
+- `company` and `domain` can't change after insert.

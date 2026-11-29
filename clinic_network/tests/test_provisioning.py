@@ -5,6 +5,9 @@ existing slugs and Companies, replay tokens and leave half-made clinics behind.
 """
 
 import hashlib
+import importlib
+import pkgutil
+from itertools import combinations
 from unittest.mock import patch
 
 import frappe
@@ -252,6 +255,8 @@ class TestSignup(ProvisioningCase):
 		doc = signup_by_slug(expired["slug"])
 		self.assertEqual((doc.status, doc.token_hash), ("Expired", None))
 		self.assertFalse(frappe.db.exists("Clinic Signup", {"slug": old["slug"]}))
+		# gone for good: no Deleted Document copy of the name, email, address and IP
+		self.assertFalse(frappe.get_all("Deleted Document", filters={"data": ["like", f"%{old['email']}%"]}))
 		self.assertEqual(signup_by_slug(fresh["slug"]).status, "Pending")
 
 
@@ -340,6 +345,16 @@ class TestConfirmation(ProvisioningCase):
 			provisioning.retry(held.name)
 		enqueue.assert_called_once()
 		self.assertEqual(signup_by_slug(second["slug"]).status, "Verified")
+
+	def test_a_country_closed_since_the_signup_cannot_confirm(self):
+		values = signup_values(country="Germany")
+		with mailbox() as box:
+			guest_signup(**values)
+			configure(signup_countries="United States")
+			with patch("frappe.enqueue") as enqueue, self.assertRaises(frappe.ValidationError):
+				guest_verify(box.token_for(values["email"]))
+		enqueue.assert_not_called()
+		self.assertEqual(signup_by_slug(values["slug"]).status, "Pending")
 
 	def test_an_existing_company_name_is_never_claimed(self):
 		with mailbox() as box:
@@ -455,14 +470,18 @@ class TestProvisioning(ProvisioningCase):
 		with self.assertRaises(crypto.ClinicDecryptionError):
 			api.decrypt(value, self.f.A.company)
 
-	def test_set_password_link_is_on_the_clinic_address(self):
+	def test_activation_link_is_on_the_clinic_address_and_only_its_hash_is_stored(self):
 		signup, box = self.provisioned()
-		host, key = box.reset_key_for(signup.email)
+		host, token = box.activation_for(signup.email)
 		self.assertEqual(host, f"{signup.slug}.{PLATFORM_DOMAIN}")
-		self.assertEqual(
-			frappe.db.get_value("User", signup.email, "reset_password_key"),
-			hashlib.sha256(key.encode()).hexdigest(),
-		)
+		self.assertGreaterEqual(len(token), 43)  # 256 bits, URL-safe base64
+		self.assertEqual(signup.activation_hash, hashlib.sha256(token.encode()).hexdigest())
+		self.assertNotIn(token, frappe.as_json(signup.as_dict()))
+		days_left = (frappe.utils.get_datetime(signup.activation_expires_on) - now_datetime()).days
+		self.assertIn(days_left, (6, 7))
+		# no Frappe reset key exists until the link is used: its 20 minutes start at the click
+		self.assertFalse(frappe.db.get_value("User", signup.email, "reset_password_key"))
+		self.assertNotIn("update-password", box.to(signup.email)[0]["message"])
 
 	def test_admin_sees_only_their_clinic(self):
 		signup, _box = self.provisioned()
@@ -519,8 +538,126 @@ class TestProvisioning(ProvisioningCase):
 		italy.assert_not_called()
 
 	def test_conflicting_regions_cannot_be_open_together(self):
-		with self.assertRaises(frappe.ValidationError):
-			configure(signup_countries="Italy\nUnited Arab Emirates")
+		for pair in ("Italy\nUnited Arab Emirates", "United States\nSouth Africa\nUnited Arab Emirates"):
+			with self.subTest(pair=pair), self.assertRaises(frappe.ValidationError):
+				configure(signup_countries=pair)
+		with patch.object(provisioning, "ensure_regional_fields"):  # no schema change in this test
+			configure(signup_countries="Italy\nSouth Africa")
+
+	def test_conflicting_regions_match_the_pinned_erpnext(self):
+		"""Upstream contract: which regional setups define the same Custom Field differently."""
+		from clinic_network.clinic_network.doctype.clinic_provisioning_settings.clinic_provisioning_settings import (
+			CONFLICTING_REGIONS,
+		)
+
+		def fields_of(module):
+			with patch.object(module, "create_custom_fields") as create:
+				module.make_custom_fields()
+			found = {}
+			for doctypes, fields in create.call_args.args[0].items():
+				for doctype in (doctypes,) if isinstance(doctypes, str) else doctypes:
+					for df in (fields,) if isinstance(fields, dict) else fields:
+						found[(doctype, df["fieldname"])] = dict(df)
+			return found
+
+		regional = importlib.import_module("erpnext.regional")
+		by_country = {}
+		for info in pkgutil.iter_modules(regional.__path__):
+			try:
+				module = importlib.import_module(f"erpnext.regional.{info.name}.setup")
+			except ImportError:
+				continue
+			if hasattr(module, "make_custom_fields"):
+				by_country[info.name.replace("_", " ").title()] = fields_of(module)
+		conflicts = {
+			frozenset({a, b})
+			for a, b in combinations(sorted(by_country), 2)
+			if any(
+				by_country[a][key] != by_country[b][key]
+				for key in by_country[a].keys() & by_country[b].keys()
+			)
+		}
+		self.assertEqual(conflicts, set(CONFLICTING_REGIONS))
+
+	def test_a_country_closed_since_the_confirmation_is_not_provisioned(self):
+		with mailbox() as box:
+			name = confirmed_signup(box, country="Germany")
+			configure(signup_countries="United States")
+			run_job(name)
+		self.assertEqual(frappe.db.get_value("Clinic Signup", name, "status"), "Failed")
+		self.assertFalse(frappe.db.exists("Company", frappe.db.get_value("Clinic Signup", name, "company")))
+
+	def test_the_commit_guard_fires_every_time_and_a_swallowed_error_still_fails_the_build(self):
+		original = provisioning._create_company
+
+		def swallowing(doc):
+			for _attempt in range(2):
+				try:
+					frappe.db.commit()
+				except provisioning.CommitDuringBuild:
+					frappe.clear_messages()
+				else:
+					raise AssertionError("a commit went through during the build")
+			return original(doc)
+
+		with mailbox() as box:
+			name = confirmed_signup(box)
+			with patch.object(provisioning, "_create_company", side_effect=swallowing):
+				run_job(name)
+		signup = frappe.get_doc("Clinic Signup", name)
+		self.assertEqual(signup.status, "Failed")
+		self.assertIn("CommitDuringBuild", signup.error)
+
+	def test_a_job_that_never_finishes_is_given_up_after_three_attempts(self):
+		with mailbox() as box:
+			name = confirmed_signup(box)
+		frappe.db.set_value("Clinic Signup", name, "attempts", provisioning.MAX_ATTEMPTS)  # killed workers
+		with patch.object(provisioning, "_build") as build:
+			run_job(name)
+		build.assert_not_called()
+		self.assertEqual(frappe.db.get_value("Clinic Signup", name, "status"), "Failed")
+		self.assertTrue(
+			frappe.db.exists("Notification Log", {"for_user": self.f.platform, "document_name": name})
+		)
+		with set_user(self.f.platform), patch("frappe.enqueue"):
+			provisioning.retry(name)  # a person looked: the count starts again
+		self.assertEqual(frappe.db.get_value("Clinic Signup", name, ["status", "attempts"]), ("Verified", 0))
+
+	def test_held_signups_can_be_released_together(self):
+		with mailbox() as box:
+			names = [confirmed_signup(box) for _ in range(2)]
+		for name in names:
+			frappe.db.set_value("Clinic Signup", name, "status", "Held")
+		with set_user(self.f.A.staff), self.assertRaises(frappe.PermissionError):
+			provisioning.release_held()
+		with set_user(self.f.platform):
+			self.assertGreaterEqual(provisioning.release_held(), 2)
+		for name in names:
+			self.assertEqual(
+				frappe.db.get_value("Clinic Signup", name, ["status", "claimed_slug"]), ("Released", None)
+			)
+
+	def test_platform_admin_resends_the_activation_link(self):
+		signup, box = self.provisioned()
+		_host, first = box.activation_for(signup.email)
+		with set_user(self.f.A.staff), self.assertRaises(frappe.PermissionError):
+			provisioning.resend_activation(signup.name)
+		with mailbox() as again, set_user(self.f.platform):
+			provisioning.resend_activation(signup.name)
+		host, second = again.activation_for(signup.email)
+		self.assertEqual(host, f"{signup.slug}.{PLATFORM_DOMAIN}")
+		self.assertNotEqual(first, second)
+		signup.reload()
+		self.assertEqual(
+			signup.activation_hash, hashlib.sha256(second.encode()).hexdigest()
+		)  # the old link is dead
+
+		from frappe.utils.password import update_password
+
+		update_password(signup.email, "Synthetic-Pass-4-Tests!")
+		with mailbox() as none, set_user(self.f.platform), self.assertRaises(frappe.ValidationError):
+			provisioning.resend_activation(signup.name)
+		self.assertEqual(none.sent, [])
 
 	def test_released_slug_can_be_signed_up_again_but_never_a_clinics(self):
 		from clinic_network.tests.fixtures import make_company
@@ -555,6 +692,9 @@ class TestProvisioning(ProvisioningCase):
 		frappe.db.set_value("Clinic Signup", name, "creation", old, update_modified=False)
 		provisioning.expire_signups()
 		self.assertFalse(frappe.db.exists("Clinic Signup", name))
+		self.assertFalse(
+			frappe.db.exists("Deleted Document", {"deleted_doctype": "Clinic Signup", "deleted_name": name})
+		)
 
 	def test_a_lost_job_is_queued_again(self):
 		with mailbox() as box:
@@ -578,24 +718,32 @@ class TestPractitionerUserGuard(ProvisioningCase):
 	"""Clinic admins hold Healthcare Administrator, which can write Healthcare Practitioner.user_id;
 	Marley's own check would tell them whether another clinic's user exists or is disabled."""
 
-	def link(self, user_id):
+	def link(self, user_id, company=...):
+		values = {
+			"doctype": "Healthcare Practitioner",
+			"first_name": f"Linked {frappe.generate_hash(length=6)}",
+			"user_id": user_id,
+		}
+		if company is not ...:
+			values["company"] = company
 		with set_user(self.f.A.staff):
-			return frappe.get_doc(
-				{
-					"doctype": "Healthcare Practitioner",
-					"first_name": f"Linked {frappe.generate_hash(length=6)}",
-					"company": self.f.A.company,
-					"user_id": user_id,
-				}
-			).insert()
+			return frappe.get_doc(values).insert()
 
 	def test_only_the_clinics_own_staff_can_be_linked_and_refusals_look_alike(self):
 		messages = []
-		for user_id in (self.f.B.staff, "nobody@nowhere.test", self.f.A.client, "Administrator"):
-			with self.subTest(user_id=user_id), self.assertRaises(frappe.PermissionError) as caught:
-				self.link(user_id)
-			messages.append(str(caught.exception))
-			frappe.clear_messages()
+		# Without a company the record is stamped only after the permission check; an empty string
+		# also skips Frappe's default from the user's Company permission.
+		companies = (self.f.A.company, ..., "", None)
+		for company in companies:
+			for user_id in (self.f.B.staff, "nobody@nowhere.test", self.f.A.client, "Administrator"):
+				with (
+					self.subTest(user_id=user_id, company=company),
+					self.assertRaises(frappe.PermissionError) as caught,
+				):
+					self.link(user_id, company)
+				messages.append(str(caught.exception))
+				frappe.clear_messages()
+		self.assertEqual(len(messages), 16)
 		self.assertEqual(len(set(messages)), 1)
 		# The clinic's own staff pass the guard. (Marley then adds a User Permission, which only a
 		# platform user may create, so the link itself is made by the platform for now.)

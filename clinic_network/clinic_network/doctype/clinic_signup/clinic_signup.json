@@ -26,6 +26,9 @@
   "token_expires_on",
   "verified_on",
   "provisioned_on",
+  "activation_hash",
+  "activation_expires_on",
+  "activated_on",
   "request_ip"
  ],
  "fields": [
@@ -184,6 +187,30 @@
    "no_copy": 1
   },
   {
+   "fieldname": "activation_hash",
+   "fieldtype": "Data",
+   "label": "Activation Token Hash",
+   "hidden": 1,
+   "print_hide": 1,
+   "report_hide": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "activation_expires_on",
+   "fieldtype": "Datetime",
+   "label": "Activation Link Expires On",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "activated_on",
+   "fieldtype": "Datetime",
+   "label": "Activated On",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
    "fieldname": "request_ip",
    "fieldtype": "Data",
    "label": "Request IP",
@@ -192,7 +219,7 @@
   }
  ],
  "links": [],
- "modified": "2026-11-29 10:00:00.000000",
+ "modified": "2026-11-29 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Signup",

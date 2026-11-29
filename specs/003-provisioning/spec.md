@@ -51,8 +51,11 @@ sign in there, and read the clinic's own practitioner but not another clinic's.
    exists before its Clinic Account.
 4. **Given** the provisioned clinic, **When** its data key is used, **Then** values encrypt and
    decrypt for it and fail for another clinic.
-5. **Given** the admin's password link, **When** it is used on the clinic's address, **Then** the
-   admin is signed in there; they can't sign in on the platform host or another clinic's address.
+5. **Given** the admin's activation link, **When** it is used on the clinic's address (even days
+   after the email), **Then** it is burned and the admin lands on the set-password page; setting
+   the password signs them in there. They can't sign in on the platform host or another clinic's
+   address. The link is refused, with one answer, once used or expired, on another host, for a
+   disabled or former staff user, or once a password is set.
 6. **Given** the new admin, **When** they list practitioners, **Then** they see their clinic's
    only; they never hold System Manager.
 
@@ -176,8 +179,9 @@ no record, another clinic's token, and the right token; a fake TLS issuer.
   `Signup`, `flags.lifecycle_reason`), primary verified platform subdomain, first location (HSU
   group with Address, or Virtual), first practitioner, clinic admin user (roles `Clinic Admin`,
   `Healthcare Administrator`; never System Manager) with a Company User Permission and default
-  Company, and emails a set-password link on the clinic's address. The data key is created by the
-  Clinic Account itself (`crypto.new_wrapped_key`).
+  Company, and emails a single-use activation link on the clinic's address (valid `activation_days`,
+  default 7; only its hash is stored) that hands over to Frappe's set-password page. The data key is
+  created by the Clinic Account itself (`crypto.new_wrapped_key`).
 - **FR-006**: The Clinic Account is inserted before any user of the clinic exists.
 - **FR-007**: The job is one transaction, and any commit during it (upstream DDL) aborts it: on
   failure everything is rolled back, the signup is Failed, an Error Log is written and Platform

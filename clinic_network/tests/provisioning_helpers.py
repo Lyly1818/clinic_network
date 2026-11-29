@@ -28,6 +28,7 @@ def configure(**values) -> None:
 			"max_clinics_per_day": 1000,
 			"brand_names": "",
 			"signup_countries": "United States\nGermany",
+			"activation_days": 7,
 			**values,
 		}
 	)
@@ -70,12 +71,12 @@ class Mailbox:
 		}
 		return token
 
-	def reset_key_for(self, recipient) -> tuple[str, str]:
-		"""(host, key) of the set-password link sent to `recipient`."""
+	def activation_for(self, recipient) -> tuple[str, str]:
+		"""(host, token) of the activation link sent to `recipient`."""
 		(match,) = {
 			found
 			for m in self.to(recipient)
-			for found in re.findall(r"https?://([^/\"']+)/update-password\?key=([\w-]+)", m["message"])
+			for found in re.findall(r"https?://([^/\"']+)/clinic-activate\?token=([\w-]+)", m["message"])
 		}
 		return match
 

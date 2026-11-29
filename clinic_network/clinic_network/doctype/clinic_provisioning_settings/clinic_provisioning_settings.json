@@ -12,6 +12,7 @@
   "signup_countries",
   "column_break_1",
   "verification_hours",
+  "activation_days",
   "domain_claim_days",
   "reserved_slugs",
   "limits_section",
@@ -54,7 +55,7 @@
    "fieldtype": "Small Text",
    "label": "Countries Open for Signup",
    "default": "United States",
-   "description": "One per line. Open a country only after its country review. Italy, South Africa and the United Arab Emirates can't be open together: ERPNext's regional setups for them conflict."
+   "description": "One per line. Open a country only after its country review. The United Arab Emirates can't be open together with Italy or South Africa: ERPNext's regional setups for them conflict."
   },
   {
    "fieldname": "column_break_1",
@@ -66,6 +67,14 @@
    "label": "Confirmation Link Valid (Hours)",
    "default": "24",
    "non_negative": 1
+  },
+  {
+   "fieldname": "activation_days",
+   "fieldtype": "Int",
+   "label": "Activation Link Valid (Days)",
+   "default": "7",
+   "non_negative": 1,
+   "description": "The \"clinic is ready\" link the new admin uses to set a password; single use."
   },
   {
    "fieldname": "domain_claim_days",
@@ -112,7 +121,7 @@
   }
  ],
  "links": [],
- "modified": "2026-11-29 10:00:00.000000",
+ "modified": "2026-11-29 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Provisioning Settings",

@@ -75,6 +75,7 @@ class TestAddingDomains(DomainCase):
 		self.assertEqual(result["txt_name"], f"_clinic-verify.{domain}")
 		self.assertEqual(result["txt_value"], domains.verification_token(self.f.A.company, domain))
 		self.assertTrue(result["txt_value"].startswith("clinic-verify="))
+		self.assertIn("Keep this record published", result["note"])
 		self.assertIsNone(tenancy.clinic_for_host(domain))
 
 	def test_tokens_differ_per_clinic_and_domain(self):
@@ -247,11 +248,27 @@ class TestRecheck(DomainCase):
 		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
 		self.assertFalse(frappe.db.exists(CLAIM, claim))
 		self.assertEqual(frappe.db.get_value("Clinic Domain", self.f.A.domain, "is_primary"), 1)
-		self.assertTrue(
-			frappe.db.exists(
-				"Notification Log", {"for_user": self.admin_a, "document_name": self.f.A.company}
-			)
+		for user in (self.admin_a, self.f.platform):  # the clinic, and the platform (nginx, certificate)
+			with self.subTest(user=user):
+				self.assertTrue(
+					frappe.db.exists(
+						"Notification Log", {"for_user": user, "document_name": self.f.A.company}
+					)
+				)
+
+	def test_a_dns_outage_does_not_count_against_a_domain(self):
+		domain, pending = self.verified("outage"), own_domain("outage-pending")
+		self.add(self.admin_a, pending)
+		claim = frappe.db.get_value(CLAIM, {"domain": domain}, "name")
+		failing_since = add_to_date(now_datetime(), hours=-(domains.RECHECK_GRACE_HOURS + 1))
+		frappe.db.set_value(
+			CLAIM, claim, {"failures": domains.RECHECK_FAILURES, "failing_since": failing_since}
 		)
+		with patch.object(domains, "txt_records", side_effect=domains.DnsLookupFailed("synthetic outage")):
+			domains.recheck_verified()
+			self.assertFalse(self.check(self.admin_a, pending)["dns_verified"])  # no error, just not verified
+		self.assertTrue(frappe.db.exists("Clinic Domain", domain))  # one more real failure would withdraw it
+		self.assertEqual(frappe.db.get_value(CLAIM, claim, "failures"), domains.RECHECK_FAILURES)
 
 	def test_a_republished_record_resets_the_count(self):
 		domain = self.verified("flaky")
@@ -319,6 +336,13 @@ class TestClinicDomainGuards(DomainCase):
 		doc.company = self.f.B.company
 		with self.assertRaises(frappe.ValidationError):
 			doc.save()
+
+	def test_domain_cannot_be_edited(self):
+		doc = self.insert(own_domain("fixed"))
+		for value in (f"www.{PLATFORM_DOMAIN}", PLATFORM_DOMAIN, own_domain("other")):
+			doc.domain = value
+			with self.subTest(value=value), self.assertRaises(frappe.ValidationError):
+				doc.save()
 
 	def test_platform_domain_and_reserved_labels_are_refused_for_everyone(self):
 		configure(brand_names="Lumen")

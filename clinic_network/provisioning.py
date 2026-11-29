@@ -30,8 +30,10 @@ QUEUED = (VERIFIED, PROVISIONED, FAILED)  # confirmations that count against the
 CLINIC_ADMIN_ROLES = (domains.CLINIC_ADMIN, "Healthcare Administrator")
 SIGNUPS_PER_HOUR = 5  # per IP (IPv6: per /64)
 CONFIRMATIONS_PER_HOUR = 10  # per IP (IPv6: per /64)
+ACTIVATIONS_PER_HOUR = 10  # per IP (IPv6: per /64)
 MAILS_PER_ADDRESS = 3  # per day
 SIGNUP_RETENTION_DAYS = 30  # unconfirmed signups are deleted after this (data minimisation)
+MAX_ATTEMPTS = 3  # provisioning attempts before a person has to look (a job that kills its worker)
 
 _SLUG = re.compile(r"[a-z0-9][a-z0-9-]{1,38}[a-z0-9]")
 _CLINIC_NAME = re.compile(r"[^\W_][\w .,&'()-]{1,79}")
@@ -136,8 +138,7 @@ def _clean(clinic_name, email, first_name, last_name, country, address_line1, ci
 			frappe.throw(_("Enter your first and last name."))
 		names[field] = value or None
 	country = country or domains.settings().default_country or "United States"
-	if country not in allowed_countries() or not frappe.db.exists("Country", country):
-		frappe.throw(_("Sign-up isn't open for this country yet. Choose a country from the list."))
+	_require_open_country(country)
 	address = {"address_line1": address_line1, "city": city, "pincode": pincode}
 	address = {k: " ".join((v or "").split()) or None for k, v in address.items()}
 	if any(address.values()) and not (address["address_line1"] and address["city"]):
@@ -147,6 +148,11 @@ def _clean(clinic_name, email, first_name, last_name, country, address_line1, ci
 	if any(len(v) > 140 or "<" in v or ">" in v for v in address.values() if v):
 		frappe.throw(_("Enter a plain street address."))
 	return {"clinic_name": clinic_name, "email": email, **names, "country": country, **address}
+
+
+def _require_open_country(country: str | None) -> None:
+	if country not in allowed_countries() or not frappe.db.exists("Country", country):
+		frappe.throw(_("Sign-up isn't open for this country yet. Choose a country from the list."))
 
 
 def scripts_of(text: str) -> set[str]:
@@ -253,6 +259,7 @@ def verify_signup(token: str) -> str:
 			)
 		)
 	check_slug(doc.slug)
+	_require_open_country(doc.country)  # the list may have changed since the signup
 	doc.update(
 		{
 			"claimed_slug": doc.slug,  # unique: a concurrent confirmation of the same slug fails here
@@ -325,10 +332,34 @@ def retry(signup: str) -> None:
 	doc = frappe.get_doc(SIGNUP, signup, for_update=True)
 	if doc.status not in (FAILED, HELD):
 		frappe.throw(_("Only a held or failed signup can be provisioned."))
-	doc.status = VERIFIED
-	doc.error = None
+	doc.update({"status": VERIFIED, "error": None, "attempts": 0})
 	_save(doc)
 	_enqueue(doc.name)
+
+
+@frappe.whitelist(methods=["POST"])
+def release_held() -> int:
+	"""Platform Admin: release every Held signup (after a flood, say). Returns how many."""
+	frappe.only_for(domains.PLATFORM_ADMIN_ROLES)
+	names = frappe.get_all(SIGNUP, filters={"status": HELD}, pluck="name")
+	for name in names:
+		release(name)
+	return len(names)
+
+
+@frappe.whitelist(methods=["POST"])
+def resend_activation(signup: str) -> None:
+	"""Platform Admin: email a new activation link (the old one stops working) to a clinic admin who
+	never set a password, for example after the link expired."""
+	frappe.only_for(domains.PLATFORM_ADMIN_ROLES)
+	doc = frappe.get_doc(SIGNUP, signup, for_update=True)
+	if doc.status != PROVISIONED or not _awaits_activation(doc):
+		frappe.throw(_("This signup's admin has no activation pending."))
+	primary = frappe.db.get_value(
+		"Clinic Domain", {"company": doc.company, "is_primary": 1, "dns_verified": 1}
+	)
+	_send_activation(doc, primary or f"{doc.claimed_slug}.{domains.platform_domain()}")
+	_save(doc)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -356,14 +387,18 @@ def provision(signup: str) -> None:
 	All or nothing: a failure rolls everything back (including what Signup listeners did) and
 	marks the signup Failed. Running it again is safe."""
 	with _as_administrator():
+		if not _count_attempt(signup):
+			return
 		doc = frappe.get_doc(SIGNUP, signup, for_update=True)
 		if doc.status != VERIFIED:
 			return
-		doc.attempts = cint(doc.attempts) + 1
 		frappe.flags.clinic_provisioning_build = True
+		frappe.flags.clinic_provisioning_commit_refused = False
 		frappe.db.before_commit.add(_refuse_commit)
 		try:
 			_build(doc)
+			if frappe.flags.get("clinic_provisioning_commit_refused"):
+				_commit_attempted()  # someone swallowed the guard's error: still fail the attempt
 		except Exception as e:
 			error, traceback = f"{type(e).__name__}: {e}"[:1000], frappe.get_traceback()
 			_rollback()
@@ -376,17 +411,47 @@ def provision(signup: str) -> None:
 		_commit()
 
 
+def _count_attempt(signup: str) -> bool:
+	"""Count the attempt and commit the count before building: a job that kills its worker leaves
+	no other trace, and would be queued again every hour for ever. After MAX_ATTEMPTS the signup is
+	Failed and waits for a Platform Admin."""
+	doc = frappe.get_doc(SIGNUP, signup, for_update=True)
+	if doc.status != VERIFIED:
+		return False
+	doc.attempts = cint(doc.attempts) + 1
+	gave_up = doc.attempts > MAX_ATTEMPTS
+	if gave_up:
+		doc.update({"status": FAILED, "error": f"Gave up after {MAX_ATTEMPTS} attempts that never finished."})
+	_save(doc)
+	if gave_up:
+		domains.notify_platform_admins(
+			_("Provisioning of {0} never finished in {1} attempts.").format(doc.clinic_name, MAX_ATTEMPTS),
+			SIGNUP,
+			signup,
+		)
+	_commit()
+	return not gave_up
+
+
+def _commit_attempted():
+	frappe.throw(_("A commit was attempted while the clinic was being built."), CommitDuringBuild)
+
+
 def _refuse_commit() -> None:
 	"""before_commit while a clinic is being built: anything that commits (upstream DDL commits
 	first) would make part of the clinic permanent and release the signup's lock. Abort instead;
-	provision() then rolls the whole attempt back."""
+	provision() then rolls the whole attempt back. Frappe removes a callback before calling it, so
+	the guard puts itself back, and it sets a flag in case the caller swallows the error."""
 	if frappe.flags.get("clinic_provisioning_build"):
-		frappe.throw(_("A commit was attempted while the clinic was being built."), CommitDuringBuild)
+		frappe.flags.clinic_provisioning_commit_refused = True
+		frappe.db.before_commit.add(_refuse_commit)
+		_commit_attempted()
 
 
 def _build(doc) -> None:
 	if not domains.platform_domain():
 		frappe.throw(_("The platform domain is not configured."))
+	_require_open_country(doc.country)  # the list may have changed since the confirmation
 	host = f"{doc.claimed_slug}.{domains.platform_domain()}"
 	if frappe.db.exists("Company", doc.company):
 		frappe.throw(
@@ -403,7 +468,7 @@ def _build(doc) -> None:
 	account = frappe.get_doc("Clinic Account", company)
 	account.primary_contact = user.name
 	account.save()
-	_send_activation(doc, user, host)
+	_send_activation(doc, host)
 
 
 def _create_company(doc) -> str:
@@ -535,25 +600,74 @@ def _create_admin(doc, company: str):
 	return user
 
 
-def _send_activation(doc, user, host: str) -> None:
-	"""A set-password link on the clinic's own address (the admin signs in only there)."""
-	key = parse_qs(urlparse(user._reset_password()).query)["key"][0]
-	link = f"{_scheme()}://{host}/update-password?key={key}"
+def _send_activation(doc, host: str) -> None:
+	"""Email a single-use activation link on the clinic's own address (the admin signs in only
+	there). Only the token's hash is kept; Frappe's short-lived reset key is made at the click."""
+	token = secrets.token_urlsafe(32)  # 256 bits
+	days = cint(domains.settings().activation_days) or 7
+	doc.update(
+		{"activation_hash": _hash(token), "activation_expires_on": add_to_date(now_datetime(), days=days)}
+	)  # saved with the signup when the build succeeds
+	link = f"{_scheme()}://{host}/clinic-activate?token={token}"
 	message = _(
-		"Your clinic {0} is ready at {1}. Set your password to sign in: {2}<br><br>The link works for a"
-		" limited time. If it has expired, use Forgot Password on {3}."
-	).format(
-		escape_html(doc.clinic_name),
-		f"{_scheme()}://{host}",
-		f'<a href="{link}">{link}</a>',
-		f"{_scheme()}://{host}/login",
-	)
+		"Your clinic {0} is ready at {1}. Set your password to sign in: {2}<br><br>The link can be used"
+		" once, within {3} days."
+	).format(escape_html(doc.clinic_name), f"{_scheme()}://{host}", f'<a href="{link}">{link}</a>', days)
 	_send_mail(doc.email, _("Your clinic is ready"), message)
+
+
+# Reviewed guest endpoint (specs/003 US1): rate-limited, the clinic's own host only, single-use
+# hashed token, one error text.
+@frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
+def activate(token: str) -> str:
+	"""The new clinic admin's "clinic is ready" link: burn the token, make a fresh Frappe reset key
+	and return the set-password page to go to. Frappe's short expiry starts now, not at the email."""
+	_limit_per_ip("activate", ACTIVATIONS_PER_HOUR)
+	name = (
+		frappe.db.get_value(SIGNUP, {"activation_hash": _hash(token), "status": PROVISIONED}, "name")
+		if token
+		else None
+	)
+	if not name:
+		_invalid_link()
+	doc = frappe.get_doc(SIGNUP, name, for_update=True)
+	clinic = tenancy.request_clinic() if tenancy.in_request() else None
+	if (
+		not doc.activation_hash
+		or get_datetime(doc.activation_expires_on) < now_datetime()
+		or clinic != doc.company  # only on that clinic's address
+		or not _awaits_activation(doc)
+	):
+		_invalid_link()
+	doc.update({"activation_hash": None, "activation_expires_on": None, "activated_on": now_datetime()})
+	_save(doc)
+	key = parse_qs(urlparse(frappe.get_doc("User", doc.email)._reset_password()).query)["key"][0]
+	return f"/update-password?key={key}"
+
+
+def _awaits_activation(doc) -> bool:
+	"""The signup's admin is enabled, still staff of that clinic (and only it), and has no password."""
+	return bool(
+		frappe.db.get_value("User", doc.email, "enabled")
+		and tenancy.user_clinics(doc.email) == {doc.company}
+		and not _has_password(doc.email)
+	)
+
+
+def _has_password(user: str) -> bool:
+	auth = frappe.qb.Table("__Auth")
+	return bool(
+		frappe.qb.from_(auth)
+		.select(auth.name)
+		.where((auth.doctype == "User") & (auth.name == user) & (auth.fieldname == "password"))
+		.limit(1)
+		.run()
+	)
 
 
 def _record_failure(signup: str, error: str, traceback: str) -> None:
 	doc = frappe.get_doc(SIGNUP, signup, for_update=True)
-	doc.update({"status": FAILED, "error": error, "attempts": cint(doc.attempts) + 1})
+	doc.update({"status": FAILED, "error": error})
 	_save(doc)
 	frappe.log_error(
 		title=f"Clinic provisioning failed: {signup}",
@@ -595,15 +709,19 @@ def _commit() -> None:
 # --- guards on records clinics edit -----------------------------------------------------------------
 
 
-def _practitioner_user_allowed(doc) -> bool:
-	"""`user_id` may name only staff of the practitioner's own clinic."""
-	user, company = doc.get("user_id"), doc.get("company")
-	if not user or company not in tenancy.clinic_companies():
+def _practitioner_user_allowed(doc, user: str | None = None) -> bool:
+	"""`user_id` may name only staff of the practitioner's own clinic. A clinic member's new
+	practitioner without a company yet gets the member's clinic (it is stamped after the permission
+	check)."""
+	kind, clinic = tenancy.access(user)
+	linked = doc.get("user_id")
+	company = doc.get("company") or (clinic if kind == tenancy.CLINIC else None)
+	if not linked or company not in tenancy.clinic_companies():
 		return True  # nothing linked, or not a clinic's practitioner: upstream behaviour
-	if not doc.is_new() and user == frappe.db.get_value("Healthcare Practitioner", doc.name, "user_id"):
+	if not doc.is_new() and linked == frappe.db.get_value("Healthcare Practitioner", doc.name, "user_id"):
 		return True  # unchanged
-	staff = frappe.db.exists("User Permission", {"user": user, "allow": "Company", "for_value": company})
-	return bool(staff) and tenancy.user_clinics(user) == {company}
+	staff = frappe.db.exists("User Permission", {"user": linked, "allow": "Company", "for_value": company})
+	return bool(staff) and tenancy.user_clinics(linked) == {company}
 
 
 def _refuse_practitioner_user(exception=None):
@@ -616,7 +734,7 @@ def practitioner_has_permission(doc, ptype=None, user=None, debug=False) -> bool
 	disabled, already assigned), which would let any clinic admin probe other clinics' accounts
 	through `user_id`. Every refusal gets one answer."""
 	if ptype in ("create", "write") and tenancy.access(user)[0] != tenancy.ALL:
-		if not _practitioner_user_allowed(doc):
+		if not _practitioner_user_allowed(doc, user):
 			_refuse_practitioner_user(frappe.PermissionError)
 	return True
 
@@ -648,7 +766,9 @@ def expire_signups() -> None:
 		filters={"status": ["in", (PENDING, EXPIRED, RELEASED)], "creation": ["<", cutoff]},
 		pluck="name",
 	):
-		frappe.delete_doc(SIGNUP, name)  # scheduler: runs as Administrator
+		# scheduler: runs as Administrator. Permanently: no Deleted Document copy of the name,
+		# email, address and IP.
+		frappe.delete_doc(SIGNUP, name, delete_permanently=True)
 
 
 def requeue_stale() -> None:
