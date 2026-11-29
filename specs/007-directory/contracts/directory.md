@@ -80,8 +80,10 @@ Suspended clinic can't write otherwise).
 **Consent notice.** When the consenting account holds Clinic Admin, or was linked to the
 practitioner less than `LINK_NOTICE_DAYS` (30) days ago, `give_consent` emails (Email Queue, sent on
 commit, one email per recipient) the practitioner's own address on file (`Healthcare
-Practitioner.email_id`, from their primary contact, not the linked account) and the clinic's other
-enabled Clinic Admins (Company User Permission for that clinic). The consent records
+Practitioner.email_id`, from their primary contact, not the linked account), the account linked
+to the practitioner before the consenting one (its own User email, from the Version that relinked
+it: a clinic's only admin can change the contact's address, not that account's) and the clinic's
+other enabled Clinic Admins (Company User Permission for that clinic). The consent records
 `by_clinic_admin`, `user_linked_on` and `notified`; the clinic's Clinic Admins see them in the
 Clinic Directory Consent list. If outgoing email isn't set up, the consent still goes through, an
 Error Log is written and `notified` says so.
@@ -168,9 +170,10 @@ session's CSRF token.
 
 - **Value**: `clinic_network:directory` = `{"generation": g, "built": [...]}`, 10 minutes.
 - **Fresh snapshot**: MariaDB runs at REPEATABLE READ, so after reading the generation and before
-  building, `_fresh_snapshot` rolls back a transaction that hasn't written (a Guest GET has nothing
-  to keep): the build's first read then sees what is committed now. A transaction that has written
-  keeps its snapshot and its build is not cached (in tests it is, since the test's transaction
+  building, `_fresh_snapshot` rolls back a transaction that hasn't written and has no before- or
+  after-commit callbacks queued (the checks of `frappe.db.read_only()`; a Guest GET has nothing to
+  keep): the build's first read then sees what is committed now. Any other transaction keeps its
+  snapshot and its build is not cached (in tests it is, since the test's transaction
   always holds the fixtures' writes).
 - **Generation**: `clinic_network:directory:generation`, a Redis counter (`INCR`). A cached value is
   served only when its `generation` equals the counter now. A rebuild reads the counter *before*

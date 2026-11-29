@@ -236,8 +236,8 @@ on the next view.
   Virtual, languages and booking link are shown in the consent text as set by the clinic and need no
   fresh consent.
 - **FR-011**: A consent given by an account that holds Clinic Admin, or by an account linked to the
-  practitioner in the last 30 days, is emailed to the practitioner's own address on file and to the
-  clinic's other Clinic Admins, and the consent records that (and who was told). The clinic's Clinic
+  practitioner in the last 30 days, is emailed to the practitioner's own address on file, to the
+  account linked to the practitioner before it, and to the clinic's other Clinic Admins, and the consent records that (and who was told). The clinic's Clinic
   Admins can read their clinic's consents (who, when, linked since when), never write them.
 
 ### Key Entities

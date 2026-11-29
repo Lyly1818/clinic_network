@@ -301,13 +301,20 @@ def _fresh_snapshot() -> bool:
 	that read anything before a withdrawal committed would see the withdrawn provider and be
 	tagged with the generation bumped after that commit (served for up to CACHE_SECONDS).
 
-	A transaction that hasn't written has nothing to keep: it is rolled back, and the build's first
-	read starts a new snapshot. One that has written keeps its snapshot (and its writes), and its
-	build is not cached. Returns whether the build may be cached. In tests the test's own
+	A transaction that hasn't written and has no commit callbacks queued has nothing to keep: it is
+	rolled back, and the build's first read starts a new snapshot. Any other keeps its snapshot (and
+	its writes and callbacks), and its build is not cached. Returns whether the build may be cached. In tests the test's own
 	transaction always holds the fixtures' writes; the build is cached there so the cache can be
 	tested (TestPageEndToEnd covers the rollback with a second connection)."""
-	if not frappe.db.transaction_writes:
-		frappe.db.rollback()
+	db = frappe.db
+	if not (
+		db.transaction_writes
+		or len(db.after_commit)  # a rollback would drop them (as frappe.db.read_only() checks)
+		or len(db.before_commit)
+		or db._disable_transaction_control
+		or db.in_read_only_transaction
+	):
+		db.rollback()
 		return True
 	return bool(frappe.flags.in_test)
 
@@ -517,10 +524,14 @@ def give_consent() -> dict:
 			"consent_text": proposal.consent_text,
 		}
 	)
-	doc.user_linked_on = linked_on(proposal.practitioner, proposal.user)
+	doc.user_linked_on, previous_user = link_history(proposal.practitioner, proposal.user)
 	doc.by_clinic_admin = int(ADMIN_ROLE in frappe.get_roles(proposal.user))
 	reason = notice_reason(doc)
-	recipients = notice_recipients(proposal.company, proposal.practitioner, proposal.user) if reason else []
+	recipients = (
+		notice_recipients(proposal.company, proposal.practitioner, proposal.user, previous_user)
+		if reason
+		else []
+	)
 	doc.notified = "\n".join(recipients) or None
 	doc.flags.directory_consent = True
 	# The practitioner's own record, written for them (no role may create it; see the controller).
@@ -539,11 +550,11 @@ def give_consent() -> dict:
 # the clinic's other Clinic Admins, and recorded on the consent.
 
 
-def linked_on(practitioner: str, user: str):
-	"""When `user` was last linked to the practitioner: the newest Version of the practitioner that
-	set user_id to them. Without one (linked when the record was created), its creation. A link set
-	without document hooks (db.set_value; no clinic user can do that) leaves no Version and reads as
-	the creation."""
+def link_history(practitioner: str, user: str) -> tuple:
+	"""(when `user` was last linked to the practitioner, the account linked before them or None):
+	from the newest Version of the practitioner that set user_id to them. Without one (linked when
+	the record was created), (its creation, None). A link set without document hooks (db.set_value;
+	no clinic user can do that) leaves no Version and reads as the creation."""
 	for version in frappe.get_all(
 		"Version",
 		filters={"ref_doctype": PRACTITIONER, "docname": practitioner, "data": ["like", '%"user_id"%']},
@@ -551,9 +562,10 @@ def linked_on(practitioner: str, user: str):
 		order_by="creation desc",
 	):
 		changed = (frappe.parse_json(version.data or "{}") or {}).get("changed") or []
-		if any(c[0] == "user_id" and len(c) > 2 and c[2] == user for c in changed):
-			return version.creation
-	return frappe.db.get_value(PRACTITIONER, practitioner, "creation")
+		for change in changed:
+			if change[0] == "user_id" and len(change) > 2 and change[2] == user:
+				return version.creation, change[1] or None
+	return frappe.db.get_value(PRACTITIONER, practitioner, "creation"), None
 
 
 def notice_reason(doc) -> str | None:
@@ -567,13 +579,21 @@ def notice_reason(doc) -> str | None:
 	return None
 
 
-def notice_recipients(company: str, practitioner: str, user: str) -> list[str]:
-	"""The practitioner's own address on file (their primary contact's, not the linked account's)
-	and the clinic's other enabled Clinic Admins."""
+def notice_recipients(
+	company: str, practitioner: str, user: str, previous_user: str | None = None
+) -> list[str]:
+	"""The practitioner's own address on file (their primary contact's, not the linked account's),
+	the account linked to the practitioner before the consenting one (its own address: a clinic's
+	only admin can change the contact's address before relinking, not that account's), and the
+	clinic's other enabled Clinic Admins."""
 	recipients = []
 	own = frappe.db.get_value(PRACTITIONER, practitioner, "email_id")
 	if own:
 		recipients.append(own.strip())
+	if previous_user and previous_user != user:
+		previous = frappe.db.get_value("User", previous_user, "email")
+		if previous and previous not in recipients:
+			recipients.append(previous)
 	admins = set(
 		frappe.get_all("Has Role", filters={"role": ADMIN_ROLE, "parenttype": "User"}, pluck="parent")
 	)

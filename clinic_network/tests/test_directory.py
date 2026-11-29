@@ -594,6 +594,20 @@ class TestPageEndToEnd(EndToEndCase):
 			other.close()
 			directory()._invalidate()
 
+	def test_no_rollback_while_commit_callbacks_are_queued(self):
+		"""A rollback would drop them: keep the snapshot instead (as frappe.db.read_only())."""
+		frappe.db.commit()
+		calls = []
+		frappe.db.after_commit.add(lambda: calls.append("ran"))
+		with patch.object(frappe.db, "rollback") as rollback:
+			directory()._fresh_snapshot()
+		rollback.assert_not_called()
+		frappe.db.commit()
+		self.assertEqual(calls, ["ran"])
+		with patch.object(frappe.db, "rollback") as rollback:
+			self.assertTrue(directory()._fresh_snapshot())
+		rollback.assert_called_once()
+
 	def test_guest_rest_reads_return_nothing(self):
 		for path in (
 			f"/api/resource/{LISTING}",
@@ -986,13 +1000,32 @@ class TestConsentNotice(DirectoryCase):
 		self.assertEqual(consent.notified.splitlines(), mail["recipients"])
 		frappe.db.set_value("Healthcare Practitioner", self.a2, "user_id", None)
 
+	def test_the_previously_linked_account_is_told_too(self):
+		"""A clinic's only admin can point the practitioner's contact address at themselves before
+		relinking; the account that was linked before is told at its own address."""
+		previous = practitioner_user(self.a2, self.f.A.company)
+		frappe.db.set_value("Healthcare Practitioner", self.a2, "user_id", None)
+		doc = frappe.get_doc("Healthcare Practitioner", self.a2)
+		doc.user_id = previous
+		doc.save(ignore_version=False)  # linked through a normal save: a Version
+		frappe.db.set_value("Healthcare Practitioner", self.a2, "email_id", self.admin_a)
+		doc.reload()
+		doc.user_id = self.admin_a
+		doc.save(ignore_version=False)  # relinked to the admin: a Version with the previous account
+		with as_user(self.admin_a):
+			directory().give_consent()
+		[mail] = self.sent
+		self.assertIn(previous, mail["recipients"])
+		self.assertIn(self.admin_a, mail["recipients"])  # the (changed) address on file
+		frappe.db.set_value("Healthcare Practitioner", self.a2, "user_id", None)
+
 	def test_a_recently_linked_account_is_notified(self):
 		doc = frappe.get_doc("Healthcare Practitioner", self.a2)
 		doc.user_id = practitioner_user(self.a2, self.f.A.company)
 		frappe.db.set_value("Healthcare Practitioner", self.a2, "user_id", None)
 		doc.reload()
 		doc.user_id = f"dir-{frappe.scrub(self.a2)}@practitioners.test"
-		doc.save()
+		doc.save(ignore_version=False)
 		with as_user(doc.user_id):
 			directory().give_consent()
 		consent = self.consent()
@@ -1004,6 +1037,7 @@ class TestConsentNotice(DirectoryCase):
 		)
 
 	def test_an_account_linked_long_ago_is_not_notified(self):
+		frappe.db.delete("Version", {"ref_doctype": "Healthcare Practitioner", "docname": self.a2})
 		user = practitioner_user(self.a2, self.f.A.company)  # no Version: reads as the record's creation
 		old = frappe.utils.add_days(frappe.utils.now_datetime(), -60)
 		creation = frappe.db.get_value("Healthcare Practitioner", self.a2, "creation")

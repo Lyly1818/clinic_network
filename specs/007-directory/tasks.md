@@ -55,3 +55,5 @@ lifecycle tests were written first and failed before `directory.py` existed.
   practitioner's own address and the other admins, recorded on the consent (FR-011); fresh snapshot
   before a rebuild (test with a second connection, fails without it); Clinic Admin reads the
   clinic's consents (test)
+- [X] T020 Re-check of #18: the notice also goes to the previously linked account's own address;
+  no rollback while commit callbacks are queued (tests)
