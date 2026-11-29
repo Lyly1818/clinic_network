@@ -1,0 +1,64 @@
+# Data model: Provisioning and subdomains
+
+## Clinic Signup (new, platform scope)
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| clinic_name | Data, reqd | 2–80 characters: letters, digits, spaces, `& ' . , - ( )` |
+| slug | Data, reqd | requested subdomain label |
+| email | Data (Email), reqd | lower-cased; becomes the admin user |
+| first_name, last_name | Data | the admin (and first practitioner) |
+| country | Link Country | Company country; currency from Frappe's country info |
+| address_line1, city, pincode | Data | optional; none → Virtual location |
+| status | Select, read-only | Pending, Verified, Held, Provisioned, Failed, Expired, Released |
+| claimed_slug | Data, unique | set at confirmation |
+| company | Data, unique | Company name claimed at confirmation |
+| token_hash | Data, hidden | SHA-256 of the confirmation token; cleared at confirmation |
+| token_expires_on | Datetime | |
+| verified_on, provisioned_on | Datetime | |
+| activation_hash | Data, hidden | SHA-256 of the activation token; cleared when used |
+| activation_expires_on, activated_on | Datetime | |
+| attempts | Int | provisioning attempts |
+| error | Small Text | last failure (exception type and message) |
+| request_ip | Data | abuse handling; deleted with the signup (permanently: no Deleted Document copy) |
+
+Permissions: Platform Admin and System Manager read and delete; nobody creates or writes from
+Desk (the endpoints and the job do). Autoname: hash.
+
+## Clinic Provisioning Settings (new single, platform scope)
+
+| Field | Default | Rule |
+| --- | --- | --- |
+| platform_domain | — | host name; subdomains are `<slug>.<platform_domain>` |
+| url_scheme | https | https or http (http only for local benches) |
+| signup_enabled | 0 | a person switches it on |
+| signup_countries | United States | one per line; not the UAE together with Italy or South Africa |
+| max_clinics_per_hour | 10 | confirmations beyond are held |
+| max_clinics_per_day | 50 | |
+| brand_names | — | one per line; refused in slugs and clinic names |
+| verification_hours | 24 | ≥ 1 |
+| activation_days | 7 | ≥ 1; validity of the "clinic is ready" link |
+| reserved_slugs | — | extra reserved labels, one per line |
+| default_country | United States | |
+| domain_claim_days | 7 | ≥ 1; unverified custom domains are removed after this |
+
+## Clinic Domain Claim (new, platform scope)
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| domain | Data | the claimed host name |
+| company | Link Company | the claiming clinic |
+| status | Select | Pending, Verified |
+| last_checked_on | Datetime | hourly (pending) or daily (verified) check |
+| failures, failing_since | Int, Datetime | failed daily re-checks of a verified domain |
+
+Name: a hash of company and domain (one claim per clinic and domain). Several clinics may claim
+the same domain; the Clinic Domain goes to the first that verifies.
+
+## Healthcare Service Unit.is_virtual (new Custom Field, module Clinic Network)
+
+Check, label "Virtual Location", after `is_group`.
+
+## Role Clinic Admin (new)
+
+Desk access. Held by each clinic's admin; checked by the domain endpoints.
