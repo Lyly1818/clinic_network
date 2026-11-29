@@ -676,7 +676,11 @@ def activate(token: str) -> str:
 	_limit_per_ip("activate", ACTIVATIONS_PER_HOUR)
 	name = _signup_by_activation(token)
 	if not name:
-		_invalid_link()
+		# A clinic staff invite's link (specs/011-staff-invites): the same page, endpoint, rate limit
+		# and answers.
+		from clinic_network import staff
+
+		return staff.accept(token)
 	doc = frappe.get_doc(SIGNUP, name, for_update=True)
 	if (
 		# compared again under the row lock: a resend may have replaced the token since the lookup
@@ -688,7 +692,13 @@ def activate(token: str) -> str:
 		_invalid_link()
 	doc.update({"activation_hash": None, "activation_expires_on": None, "activated_on": now_datetime()})
 	_save(doc)
-	key = parse_qs(urlparse(frappe.get_doc("User", doc.email)._reset_password()).query)["key"][0]
+	return set_password_page(doc.email)
+
+
+def set_password_page(user: str) -> str:
+	"""Frappe's set-password page with a fresh reset key (`_reset_password` sends no email), so
+	Frappe's short expiry starts now, not when the activation email was sent."""
+	key = parse_qs(urlparse(frappe.get_doc("User", user)._reset_password()).query)["key"][0]
 	return f"/update-password?key={key}"
 
 

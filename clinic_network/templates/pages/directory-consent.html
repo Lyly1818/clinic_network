@@ -1,0 +1,51 @@
+{% extends "templates/web.html" %}
+
+{# Every value is escaped: Frappe's Jinja environment doesn't auto-escape. #}
+{% block title %}{{ _("Directory consent") }}{% endblock %}
+
+{% block page_content %}
+<div class="directory-consent">
+	<h1>{{ _("Directory consent") }}</h1>
+	{% if proposal %}
+		{% if proposal.covered %}
+		<p class="directory-consent-status">{{ _("You are listed in the public directory with the text below. You consented on {0}.").format(consented_on)|e }}</p>
+		{% elif proposal.consent %}
+		<p class="directory-consent-status">{{ _("Your clinic changed your public name or specialty since you consented, so you are not listed. Read the new text and consent again if you agree.")|e }}</p>
+		{% else %}
+		<p class="directory-consent-status">{{ _("Your clinic proposes to list you in the public directory. You are not listed unless you consent.")|e }}</p>
+		{% endif %}
+		<div class="directory-consent-text" style="white-space: pre-wrap">{{ proposal.consent_text|e }}</div>
+		{% if not proposal.covered %}
+		<button class="btn btn-primary btn-sm" data-directory-action="give_consent">{{ _("I agree") }}</button>
+		{% endif %}
+	{% else %}
+		<p>{{ _("Your clinic doesn't propose to list you in the public directory.") }}</p>
+	{% endif %}
+	{% if given %}
+	<h2>{{ _("Your consents") }}</h2>
+	<ul>
+		{% for c in given %}
+		<li>{{ c.published_name|e }} ({{ c.clinic_name|e }})</li>
+		{% endfor %}
+	</ul>
+	<button class="btn btn-default btn-sm" data-directory-action="withdraw_consent">{{ _("Withdraw my consent") }}</button>
+	{% endif %}
+</div>
+<script>
+document.querySelectorAll("[data-directory-action]").forEach((button) => {
+	button.addEventListener("click", async () => {
+		button.disabled = true;
+		const response = await fetch("/api/method/clinic_network.directory." + button.dataset.directoryAction, {
+			method: "POST",
+			headers: { "X-Frappe-CSRF-Token": frappe.csrf_token, Accept: "application/json" },
+		});
+		if (response.ok) {
+			window.location.reload();
+		} else {
+			button.disabled = false;
+			alert({{ _("That didn't work. Please reload the page and try again.")|tojson }});
+		}
+	});
+});
+</script>
+{% endblock %}
