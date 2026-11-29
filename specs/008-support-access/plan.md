@@ -48,11 +48,12 @@ Frappe v16.61.0, ERPNext v16.61.0, Marley v16.9.0, Python 3.14, MariaDB 11.8 (pi
 7. **Platform subdomain only** (review R1). A grant applies only when the request's host is the
    clinic's `<slug>.<platform domain>` (`passwords.platform_subdomain`, the rule main already uses
    for reset links). Checked inside `granted_clinic`, so `tenancy.py` needs no further change and
-   sign-in, requests and reset keys follow the same rule.
+   sign-in, requests and reset keys follow the same rule. Decided by the user (2026-11-29).
 8. **Dedicated support accounts** (review R2). The grantee holds `Platform Support` and no
    platform, superuser or Clinic Admin role, so no platform method (`frappe.only_for`) and no
    clinic-admin method (billing portal, domains, grants) is reachable under a grant, and outside a
-   grant the account has no access at all.
+   grant the account has no access at all. Decided by the user (2026-11-29), over Platform Admins
+   acting as support users behind a block-list of platform methods.
 9. **No realtime under a grant** (review R3): `frappe.realtime.*` refused in `log_request`.
 10. **The clinic reads the log** (review R4): `grant_activity(grant)` for the clinic's admin; each
     step of a grant is also a row.

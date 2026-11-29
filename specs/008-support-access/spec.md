@@ -223,8 +223,8 @@ activity with `grant_activity()`; its auditors read the rows like any other audi
 - The end time is proposed by the platform at request and approved as is; maximum 72 hours.
 - The support user acts with their own Frappe roles; the grant opens the clinic boundary only.
 - Support users are dedicated accounts (`Platform Support`, no platform or Clinic Admin role), the
-  review's R2; whether to keep it so is decision 2 in the PR.
-- Grants work only on the platform subdomain (review R1); decision 1 in the PR.
+  review's R2. **Decided by the user (2026-11-29).**
+- Grants work only on the platform subdomain (review R1). **Decided by the user (2026-11-29).**
 - Audit rows use the existing `cross_clinic` action with `reference_doctype = Support Access Grant`
   (a new action value would edit `audit.py` and the Clinic Audit Log DocType, outside the card).
 - No UI and no notification in this PR: endpoints only.
