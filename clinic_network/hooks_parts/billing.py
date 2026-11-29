@@ -1,0 +1,14 @@
+"""Subscription billing (spec 3.5, 3.6, 8; specs/004-billing/contracts/billing.md)."""
+
+clinic_scope = {"platform": ["Clinic Billing Settings", "Clinic Billing Profile", "Clinic Billing Event"]}
+
+doc_events = {
+	"Clinic Lifecycle Event": {"after_insert": "clinic_network.billing.on_lifecycle_event"},
+	"Clinic Billing Event": {
+		"validate": "clinic_network.audit.refuse_change",
+		"on_trash": "clinic_network.audit.refuse_delete",
+	},
+	"Sales Invoice": {"on_submit": "clinic_network.billing.queue_charge"},
+}
+
+scheduler_events = {"daily": ["clinic_network.billing.daily"]}

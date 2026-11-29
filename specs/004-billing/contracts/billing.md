@@ -1,0 +1,141 @@
+# Contract: Subscription billing (`clinic_network.billing`)
+
+Internal to `clinic_network` (not part of `clinic_network.api`). Source spec: 3.5 (Billing), 3.6,
+8 (Platform billing; rules for every adapter), 12 Phase 2. Builds on the
+[lifecycle contract](../../002-clinic-account-lifecycle/contracts/lifecycle.md): billing changes a
+clinic's status only through `lifecycle.payment_succeeded`, `payment_failed` and `cancel`.
+
+## Money flow
+
+```text
+Clinic Account inserted ──(lifecycle event, source Signup)──▶ billing.on_lifecycle_event
+        │ enqueue after commit
+        ▼
+billing.setup_clinic(company)       Customer (platform Company) · Clinic Account.customer
+                                    Subscription (plan, trial = trial_days) · Clinic Billing Profile
+        │ enqueue after commit
+        ▼
+billing.ensure_gateway_customer      adapter.create_customer → profile.gateway_customer
+
+ERPNext Process Subscription ─▶ Sales Invoice (platform Company, clinic's Customer) submitted
+        │ doc_events on_submit → enqueue after commit
+        ▼
+billing.charge_invoice(invoice)      adapter.charge(idempotency_key="invoice:<name>")
+
+Gateway ──POST──▶ /api/method/clinic_network.billing.webhook.receive
+        │ adapter.parse_webhook: signature + timestamp tolerance (else 401)
+        ▼
+billing.apply_event(event)           dedup (event id) · lock profile · ownership, amount, currency
+                                     · Payment Entry · ordering · lifecycle.payment_* · Clinic Billing Event
+```
+
+## Gateway adapter (`clinic_network.billing.gateway`)
+
+```python
+class Gateway:                      # one per payment provider
+	name: str
+	def create_customer(self, *, reference: str, name: str, email: str | None) -> str
+	def payment_method_url(self, *, customer: str, return_url: str) -> str
+	def charge(self, *, customer: str, amount: int, currency: str, reference: str,
+	           idempotency_key: str) -> str           # gateway payment id; outcome by webhook
+	def parse_webhook(self, body: bytes, headers) -> GatewayEvent   # raises WebhookRejected
+
+@dataclass(frozen=True)
+class GatewayEvent:
+	id: str            # gateway event id: the dedup key
+	type: str          # PAYMENT_SUCCEEDED | PAYMENT_FAILED | PAYMENT_METHOD_ATTACHED | other
+	created: int       # gateway time, Unix seconds: the ordering key
+	customer: str      # gateway customer id: how the clinic is found
+	invoice: str | None   # our Sales Invoice name (sent as `reference` with the charge)
+	payment: str | None   # gateway payment id
+	amount: int | None    # minor units (cents)
+	currency: str | None
+	reason: str | None    # failure reason, for the record (no card data)
+```
+
+- `gateway.get()` returns the adapter named in Clinic Billing Settings. Only `TestGateway`
+  ("Test") ships: Stripe-like, no network calls, keeps charges in memory, and can build signed
+  webhooks for tests and staging (`TestGateway.signed(event_dict)` → `(body, headers)`).
+- Secrets come from site config only: `clinic_billing_webhook_secret` (and, for a real adapter,
+  its API key). With no secret, every webhook is refused.
+- A real adapter is added by a person (see "Decisions for you"): a subclass registered in
+  `gateway.GATEWAYS`, with its own contract tests against the provider's documented signature
+  scheme.
+
+### Test gateway signature (Stripe-like)
+
+Header `Clinic-Billing-Signature: t=<unix seconds>,v1=<hex>` where
+`v1 = HMAC-SHA256(secret, f"{t}.".encode() + body)`. Refused (`WebhookRejected`, HTTP 401) when
+the header is missing or malformed, `v1` doesn't match (constant-time compare), or `|now − t|` >
+`webhook_tolerance` (Clinic Billing Settings, default 300 s). Body: JSON
+`{"id", "type", "created", "data": {"customer", "invoice", "payment", "amount", "currency", "reason"}}`.
+
+## Webhook endpoint
+
+`POST /api/method/clinic_network.billing.webhook.receive` (Guest; POST only).
+
+| Result | HTTP | Recorded |
+| --- | --- | --- |
+| Bad or missing signature, expired timestamp, no secret configured, malformed body | 401 | nothing |
+| Event id seen before | 200 `{"outcome": "Duplicate"}` | nothing new |
+| Processed | 200 `{"outcome": <outcome>}` | one Clinic Billing Event |
+| Unexpected error | 500 | nothing (rolled back; the gateway retries) |
+
+The clinic comes from the payload (`customer` → Clinic Billing Profile), never from the host.
+
+## Applying an event (`billing.apply_event`)
+
+Runs as a system user inside `api.cross_clinic("billing: verified payment webhook")`, after the
+signature check. In order:
+
+1. **Dedup**: a Clinic Billing Event named `<gateway>:<event id>` exists → `Duplicate`.
+2. **Clinic**: Clinic Billing Profile with that `gateway_customer`, row locked (`for_update`)
+   so concurrent events for one clinic apply one after the other. None → `Ignored`.
+3. **Type**: `payment_method.attached` → `payment_method_on_file = 1`, unpaid invoices queued for
+   charging → `Applied`. Unknown type → `Ignored`.
+4. **Invoice**: must be a submitted Sales Invoice of the platform Company for the profile's
+   Customer. Otherwise → `Rejected`.
+5. **Succeeded**: amount (minor units) and currency must equal the invoice's grand total and
+   currency, else `Rejected`. A Payment Entry is submitted against the invoice (once per gateway
+   payment id; skipped if the invoice is already paid).
+6. **Failed** for an invoice already paid → `Stale`.
+7. **Ordering**: key = (`created`, 1 for success / 0 for failure). If not greater than the
+   profile's last applied key → `Stale` (a booked payment stays booked). Otherwise the profile
+   records the key and status, and the lifecycle is called:
+   `payment_succeeded(company, reason)` or `payment_failed(company, reason)`. A success for a
+   Cancelled/Archived clinic raises `IllegalTransition` in the lifecycle → `Ignored` (payment kept,
+   no reactivation).
+8. One **Clinic Billing Event** row with the outcome.
+
+Outcomes: `Applied`, `Stale`, `Ignored`, `Rejected` (and `Duplicate`, not stored).
+
+## Lifecycle listener (`billing.on_lifecycle_event`, doc_events after_insert)
+
+| Event | Billing does |
+| --- | --- |
+| New account (`from_status` empty) | enqueue `setup_clinic(company)` after commit (if billing enabled) |
+| → Cancelled | cancel the clinic's Subscription (stops invoicing) |
+| Cancelled → Active (reactivated by a person) | restart the Subscription |
+
+Listeners never raise for a billing problem: a failure is logged (Error Log) and repaired by the
+daily reconciliation, so billing can't block a signup or a cancellation.
+
+## Clinic admin endpoints (`clinic_network.billing.portal`)
+
+Clinic = `api.current_clinic()`; the caller must be a member of that clinic who holds `Clinic
+Admin` or is the account's `primary_contact`. No argument names a clinic.
+
+| Method | Returns / does |
+| --- | --- |
+| `overview()` (GET) | `status`, lifecycle `deadlines`, `payment_method_on_file`, `last_payment_status`, `invoices`: `name, posting_date, from_date, to_date, grand_total, outstanding_amount, currency, status` |
+| `payment_method_url()` (POST) | the gateway's hosted page to add a card |
+| `cancel_terms()` (GET) | the confirmation text, stating the 90-day export window and its end date |
+| `cancel_subscription(acknowledge_export_window)` (POST) | refuses unless acknowledged; `lifecycle.cancel(company, reason, "Clinic")` |
+
+Desk page `clinic-billing` shows these.
+
+## Scheduled
+
+- `billing.daily` (daily): `setup_clinic` for every Trial/Active/Past due/Suspended clinic without
+  a complete profile; `ensure_gateway_customer` for profiles without one.
+- Invoices themselves come from ERPNext's own Subscription processing.
