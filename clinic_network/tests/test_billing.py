@@ -1395,15 +1395,23 @@ class TestDeadlockInAListenerDuringTheDailyRun(IntegrationTestCase):
 	@classmethod
 	def tearDownClass(cls):
 		for company in cls.companies:
-			for doctype in ("Clinic Lifecycle Event", "Clinic Account"):
+			for doctype in (
+				"Clinic Billing Event",
+				"Clinic Billing Profile",
+				"Clinic Lifecycle Event",
+				"Clinic Account",
+			):
 				frappe.db.delete(doctype, {"company": company})
 		frappe.db.commit()
 		tenancy.clear_membership_cache()
 		super().tearDownClass()
 
 	def setUp(self):
-		for company in self.companies:
-			fresh_account(company, "Active")
+		# Billing stays off here, so the committed clinics get no Customer, Subscription or
+		# invoices that would outlive the class.
+		with patch.object(billing, "enabled", return_value=False):
+			for company in self.companies:
+				fresh_account(company, "Active")
 		frappe.db.commit()
 
 	def deadlocked_listener(self, company):
