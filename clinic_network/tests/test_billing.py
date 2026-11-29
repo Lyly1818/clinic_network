@@ -17,7 +17,7 @@ from frappe.tests.classes.context_managers import freeze_time, set_user
 from frappe.tests.test_api import FrappeAPITestCase, make_request
 from frappe.utils import add_days, add_months, date_diff, get_test_client, getdate, today
 
-from clinic_network import billing, lifecycle, tenancy
+from clinic_network import billing, lifecycle, tenancy, transaction
 from clinic_network.billing import gateway, portal, webhook
 from clinic_network.billing.gateway import (
 	PAYMENT_FAILED,
@@ -620,23 +620,22 @@ class TestCancelledClinicsAreNotCharged(BillingTestCase):
 			billing.queue_charge(frappe.get_doc("Sales Invoice", self.invoice))
 		enqueue.assert_not_called()
 
-	def test_a_rolled_back_step_drops_its_after_commit_jobs(self):
+	def test_a_failed_listener_step_drops_what_it_queued(self):
+		"""transaction.atomic: the step's after-commit jobs and realtime messages go with it."""
 		queued = frappe.db.after_commit._functions
 
 		def job():
 			pass
 
-		with self.assertRaises(frappe.ValidationError), billing._savepoint("billing_probe"):
-			frappe.db.after_commit.add(job)
-			raise frappe.ValidationError("synthetic")
-		self.assertNotIn(job, queued)
-
 		def failing_step():
 			frappe.db.after_commit.add(job)
+			frappe.publish_realtime("clinic_billing_probe", {"step": "failed"}, after_commit=True)
 			raise frappe.ValidationError("synthetic")
 
 		billing._safely(failing_step)  # logged, not raised; Error Log may queue its own callbacks
 		self.assertNotIn(job, queued)
+		messages = getattr(frappe.local, "_realtime_log", None) or []
+		self.assertFalse([m for m in messages if "clinic_billing_probe" in str(m)])
 
 	def test_billing_cant_be_enabled_while_erpnext_cancels_unpaid_subscriptions(self):
 		frappe.db.set_single_value("Subscription Settings", "cancel_after_grace", 1)
@@ -775,6 +774,8 @@ class TestSettingsAndHardening(BillingTestCase):
 				with self.subTest(code=code):
 					self.assertEqual(webhook.retryable(e), expected)
 		self.assertFalse(webhook.retryable(WebhookRejected()))
+		# what transaction.atomic raises after a deadlock: a fresh transaction can try again
+		self.assertTrue(webhook.retryable(transaction.TransactionLost(rolled_back=True)))
 
 	def test_system_work_refused_in_a_signed_in_users_request(self):
 		with set_user(self.f.A.staff), patch.object(tenancy, "in_request", return_value=True):
@@ -817,13 +818,15 @@ class TestPaidUpAndOldDebt(BillingTestCase):
 		self.assertEqual(status(self.one), lifecycle.PAST_DUE)
 
 	def test_lost_transaction_in_a_listener_step_is_raised_not_logged(self):
-		import MySQLdb
+		def lost():
+			raise transaction.TransactionLost(rolled_back=False)
 
-		def deadlocked():
-			raise MySQLdb.OperationalError(1213, "Deadlock found when trying to get lock")
-
-		with self.assertRaises(MySQLdb.OperationalError):
-			billing._safely(deadlocked)
+		frappe.db._disable_transaction_control += 1  # as Frappe runs a doc-event listener
+		try:
+			with self.assertRaises(transaction.TransactionLost):
+				billing._safely(lost)
+		finally:
+			frappe.db._disable_transaction_control -= 1
 
 	def test_a_lock_wait_timeout_in_a_listener_step_is_only_logged(self):
 		# Only the statement failed; the transaction (a clinic admin's cancel) goes on.
@@ -835,22 +838,31 @@ class TestPaidUpAndOldDebt(BillingTestCase):
 		billing._safely(timed_out)
 
 	def test_lost_transaction_in_a_daily_step_doesnt_stop_the_other_clinics(self):
-		import MySQLdb
+		ran = []
 
-		real_rollback, full_rollbacks, ran = frappe.db.rollback, [], []
+		def lost_and_rolled_back():
+			raise transaction.TransactionLost(rolled_back=True)  # atomic() already rolled back
+
+		billing._daily_step("Clinic One", lost_and_rolled_back)
+		billing._daily_step("Clinic Two", lambda: ran.append(1))
+		self.assertEqual(ran, [1])
+
+	def test_a_dead_connection_stops_the_daily_run(self):
+		"""Only when even a full rollback fails (the connection is gone) does the run stop."""
+		real_rollback = frappe.db.rollback
 
 		def rollback(*args, **kwargs):
 			if kwargs.get("save_point"):
 				return real_rollback(*args, **kwargs)
-			full_rollbacks.append(1)  # the test's own data stays
+			raise ConnectionError("synthetic: connection lost")
 
-		def deadlocked():
-			raise MySQLdb.OperationalError(1213, "Deadlock found when trying to get lock")
+		def lost_in_a_doc_event():
+			raise transaction.TransactionLost(rolled_back=False)
 
 		with patch.object(frappe.db, "rollback", side_effect=rollback):
-			billing._daily_step("Clinic One", deadlocked)
-			billing._daily_step("Clinic Two", lambda: ran.append(1))
-		self.assertEqual((full_rollbacks, ran), ([1], [1]))
+			with self.assertRaises(transaction.TransactionLost) as raised:
+				billing._daily_step("Clinic One", lost_in_a_doc_event)
+		self.assertFalse(raised.exception.rolled_back)
 
 	def test_daily_makes_a_clinic_paid_by_hand_active(self):
 		deliver(event(PAYMENT_FAILED, self.one, invoice=self.invoice))
@@ -1364,3 +1376,64 @@ class TestWebhookChangesStatusEndToEnd(FrappeAPITestCase):
 		)
 		self.assertEqual(status(self.company), lifecycle.ACTIVE)
 		self.assertEqual(frappe.db.get_value("Sales Invoice", self.invoice, "status"), "Paid")
+
+
+class TestDeadlockInAListenerDuringTheDailyRun(IntegrationTestCase):
+	"""Re-review R6: a real deadlock inside a lifecycle listener (a doc event, where Frappe won't
+	roll back) during the daily run costs only that clinic's step; the run goes on. Real
+	rollbacks, so the clinics are committed and removed afterwards."""
+
+	CLINICS = (("Deadlock Clinic One (Test)", "DL1T"), ("Deadlock Clinic Two (Test)", "DL2T"))
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		ensure_master_key()
+		cls.companies = [make_company(*c) for c in cls.CLINICS]
+		frappe.db.commit()
+
+	@classmethod
+	def tearDownClass(cls):
+		for company in cls.companies:
+			for doctype in (
+				"Clinic Billing Event",
+				"Clinic Billing Profile",
+				"Clinic Lifecycle Event",
+				"Clinic Account",
+			):
+				frappe.db.delete(doctype, {"company": company})
+		frappe.db.commit()
+		tenancy.clear_membership_cache()
+		super().tearDownClass()
+
+	def setUp(self):
+		# Billing stays off here, so the committed clinics get no Customer, Subscription or
+		# invoices that would outlive the class.
+		with patch.object(billing, "enabled", return_value=False):
+			for company in self.companies:
+				fresh_account(company, "Active")
+		frappe.db.commit()
+
+	def deadlocked_listener(self, company):
+		frappe.db.sql("rollback")  # as the server does on a deadlock: transaction and savepoints gone
+		raise frappe.QueryDeadlockError("synthetic: deadlock in the listener")
+
+	def run_steps(self, runner):
+		one, two = self.companies
+		with patch.object(billing, "_cancel_subscription", side_effect=self.deadlocked_listener):
+			runner(one, lifecycle.cancel, one, "synthetic: auto-cancel", "Scheduler")
+			runner(two, lifecycle.payment_failed, two, "synthetic: next clinic")
+		frappe.db.rollback()  # read what the steps committed
+		return status(one), status(two)
+
+	def test_the_lifecycle_daily_run_goes_on(self):
+		self.assertEqual(
+			self.run_steps(lambda company, fn, *args: lifecycle._isolated(company, fn, *args)),
+			(lifecycle.ACTIVE, lifecycle.PAST_DUE),
+		)
+
+	def test_the_billing_daily_run_goes_on(self):
+		self.assertEqual(
+			self.run_steps(lambda company, fn, *args: billing._daily_step(company, fn, *args)),
+			(lifecycle.ACTIVE, lifecycle.PAST_DUE),
+		)

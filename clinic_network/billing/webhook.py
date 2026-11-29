@@ -7,6 +7,7 @@ from frappe.utils import cint
 
 from clinic_network import billing
 from clinic_network.billing import gateway
+from clinic_network.transaction import TransactionLost
 
 
 # Reviewed: gateways call it without a session; nothing is read or changed before the signature
@@ -44,7 +45,9 @@ def process_with_retry(body: bytes, headers) -> str:
 
 
 def retryable(error: BaseException | None) -> bool:
-	return billing.db_error_code(error) in RETRYABLE
+	"""A deadlock surfaces as transaction.TransactionLost (atomic() found its savepoint gone, and
+	outside a doc event has already rolled back); a changed record as the database error itself."""
+	return isinstance(error, TransactionLost) or billing.db_error_code(error) in RETRYABLE
 
 
 def process(body: bytes, headers) -> str:
