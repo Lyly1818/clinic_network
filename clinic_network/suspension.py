@@ -16,7 +16,7 @@ from frappe.utils import date_diff, formatdate, getdate, today
 from werkzeug.exceptions import HTTPException
 from werkzeug.utils import redirect
 
-from clinic_network import api, lifecycle, tenancy
+from clinic_network import api, dispatch, lifecycle, tenancy
 from clinic_network.scope import DIRECT, VIA_PARENT, scope_of
 from clinic_network.tenancy import ALL, CLINIC
 
@@ -178,7 +178,6 @@ WRITE_DOC_METHODS = frozenset(
 		"Studio App.enable_app_export",
 	}
 )
-RUN_DOC_METHOD = frozenset({"run_doc_method", "runserverobj", "frappe.handler.run_doc_method"})
 # Whitelisted methods that call another whitelisted method named in one of their arguments: the
 # request needs what that method needs.
 DISPATCHER_ARGS = {
@@ -426,59 +425,16 @@ def export_methods() -> set[str]:
 	return set(frappe.get_hooks("clinic_export_methods") or [])
 
 
-def _json(value) -> dict:
-	if isinstance(value, str):
-		try:
-			value = frappe.parse_json(value)
-		except ValueError:
-			return {}
-	return value if isinstance(value, dict) else {}
-
-
-def _doctype_module(doctype: str) -> str | None:
-	"""The module /api/v2/method/<doctype>/<method> runs from (as frappe.api.v2.handle_rpc_call:
-	load_doctype_module, which class overrides don't change)."""
-	from frappe.modules.utils import load_doctype_module
-
-	try:
-		return load_doctype_module(doctype).__name__
-	except Exception:
-		return None
-
-
-def requested_method(path: str, args: dict | None = None) -> tuple[str | None, str | None]:
-	"""(dotted method, "DocType.method") a request calls; either may be None. Mirrors the routes of
-	frappe.api.v1 and v2 (pinned by test_suspension.TestDispatchRoutes)."""
-	args = args or {}
-	parts = [p for p in path.split("/") if p]
-	if parts[:1] != ["api"]:
-		return None, None
-	v2 = parts[1:2] == ["v2"]
-	if parts[1:2] in (["v1"], ["v2"]):
-		parts = parts[:1] + parts[2:]
-	kind = parts[1] if len(parts) > 1 else None
-	if v2 and kind == "document" and len(parts) >= 6 and parts[-2] == "method":
-		return None, f"{parts[2]}.{parts[-1]}"  # /document/<doctype>/<path:name>/method/<method>
-	if not v2 and kind == "resource" and len(parts) >= 4 and args.get("run_method"):
-		return None, f"{parts[2]}.{args.get('run_method')}"  # v1 execute_doc_method (GET or POST)
-	if kind != "method" or len(parts) < 3:
-		return None, None
-	if v2 and len(parts) >= 4:  # /method/<doctype>/<method>: a function of the DocType's module
-		module = _doctype_module(parts[2])
-		return (f"{module}.{parts[3]}" if module else None), None
-	method = parts[2]  # v1 keeps only the first segment of /method/<path:method>
-	if method in RUN_DOC_METHOD:
-		doc = _json(args.get("docs")) or _json(args.get("document"))
-		doctype = args.get("dt") or doc.get("doctype")
-		return method, (f"{doctype}.{args.get('method')}" if doctype and args.get("method") else None)
-	return method, None
-
-
-def request_needs(path: str, cmd: str | None = None, args: dict | None = None) -> tuple[str, ...]:
+def request_needs(
+	path: str, cmd: str | None = None, args: dict | None = None, http_method: str = "GET"
+) -> tuple[str, ...]:
 	"""Capabilities a request to `path` needs (the order is the order they are checked in)."""
-	# frappe.app dispatches on form_dict.cmd before looking at the path, so cmd wins
-	method, doc_method = requested_method(f"/api/method/{cmd}", args) if cmd else requested_method(path, args)
+	if cmd:  # frappe.app dispatches on form_dict.cmd before looking at the path, so cmd wins
+		args = {**(args or {}), "cmd": cmd}
+	method, doc_method = dispatch.requested_method(path, args, http_method)
 	page = "/" + path.strip("/")
+	if method == dispatch.UNRESOLVED:  # an API route the resolver doesn't know may run anything
+		return ("sign_in", "read", "write", "export")
 	if doc_method in WRITE_DOC_METHODS:
 		return ("sign_in", "read", "write")
 	if method:
@@ -528,7 +484,7 @@ def check_request():
 		return
 	request = frappe.local.request
 	form_dict = frappe.local.form_dict
-	needs = request_needs(request.path, form_dict.get("cmd"), form_dict)
+	needs = request_needs(request.path, form_dict.get("cmd"), form_dict, request.method)
 	missing = [c for c in needs if not lifecycle.can(clinic, c)]
 	if not missing:
 		return
