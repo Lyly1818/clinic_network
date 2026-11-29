@@ -18,7 +18,7 @@ from frappe.tests.test_api import FrappeAPITestCase, make_request
 from frappe.utils import add_to_date, get_test_client, now_datetime
 from frappe.utils.password import check_password, update_password
 
-from clinic_network import support_access, tenancy
+from clinic_network import audit, support_access, tenancy
 from clinic_network.tests.fixtures import grant_clinic, make_two_clinics, make_user
 from clinic_network.tests.suspension_harness import make_clinic_s, put_in
 
@@ -94,8 +94,24 @@ class SupportAccessCase(FrappeAPITestCase):
 		self.addCleanup(patcher.stop)
 		super().setUp()
 		frappe.db.delete(GRANT)
-		frappe.db.commit()
+		self.new_support_token()  # an ended grant clears the account's API key
 		frappe.cache.delete_keys("rl:")
+
+	def new_support_token(self):
+		secret = generate_keys(self.support)["api_secret"]
+		self.tokens[self.support] = f"token {frappe.db.get_value('User', self.support, 'api_key')}:{secret}"
+		frappe.db.commit()
+
+	def set_roles(self, *add, remove=()):
+		user = frappe.get_doc("User", self.support)
+		if add:
+			user.add_roles(*add)
+		if remove:
+			user.remove_roles(*remove)
+		frappe.db.commit()
+
+	def is_support(self, response) -> bool:
+		return response.status_code == 200 and response.json.get("message") == self.support
 
 	# --- requests ---------------------------------------------------------------------------------
 
@@ -306,6 +322,11 @@ class TestOnlyOnThePlatformSubdomain(SupportAccessCase):
 
 
 class TestNoPlatformPowers(SupportAccessCase):
+	def test_the_support_role_signs_in_with_a_second_factor(self):
+		frappe.db.set_value("Role", "Platform Support", "two_factor_auth", 0)
+		support_access.ensure_role()
+		self.assertEqual(frappe.db.get_value("Role", "Platform Support", "two_factor_auth"), 1)
+
 	def test_support_users_are_dedicated_accounts(self):
 		for i, roles in enumerate([[role] for role in NOT_FOR_SUPPORT] + [[]]):
 			with self.subTest(roles=roles):
@@ -380,10 +401,23 @@ class TestEndOfGrant(SupportAccessCase):
 			self.assertEqual(self.whoami(SUBDOMAIN["A"], headers=cookie).status_code, 403)
 			self.assertEqual(self.support_on(SUBDOMAIN["A"]), 403)
 			self.assertEqual(self.login(self.support, SUBDOMAIN["A"]).status_code, 401)
-			self.approve(self.request_grant(self.f.A.company, hours=1), expect=200)  # a new one can be had
-		self.assertEqual(self.status_of(grant), "Approved")
+		self.assertEqual(self.status_of(grant), "Approved")  # display only: access ended at expires_on
 		with freeze_time(add_to_date(now_datetime(), hours=2)):
 			support_access.expire_grants()
+		self.assertEqual(self.status_of(grant), "Expired")
+		# its session and API key ended with it: neither works under a new grant
+		self.live_grant("A")
+		self.assertFalse(self.is_support(self.whoami(SUBDOMAIN["A"], headers=cookie)))
+		self.assertIn(self.support_on(SUBDOMAIN["A"]), (401, 403))
+
+	def test_a_new_grant_never_revives_an_old_sign_in(self):
+		"""The expiry job hasn't run yet: approving the next grant ends the last one's sign-ins."""
+		grant = self.live_grant("A", hours=1)
+		cookie = self.session(self.support, SUBDOMAIN["A"])
+		with freeze_time(add_to_date(now_datetime(), hours=2)):
+			self.approve(self.request_grant(self.f.A.company, hours=1))
+			self.assertFalse(self.is_support(self.whoami(SUBDOMAIN["A"], headers=cookie)))
+			self.assertIn(self.support_on(SUBDOMAIN["A"]), (401, 403))
 		self.assertEqual(self.status_of(grant), "Expired")
 
 	def test_approval_after_the_end_time_is_refused(self):
@@ -398,19 +432,24 @@ class TestEndOfGrant(SupportAccessCase):
 		response = self.as_(self.admin["A"], "post", M + "revoke", self.own["A"], json={"grant": grant})
 		self.assertEqual(response.status_code, 200, response.data)
 		self.assertEqual(self.status_of(grant), "Revoked")
-		self.assertEqual(self.whoami(SUBDOMAIN["A"], headers=cookie).status_code, 403)
-		self.assertEqual(self.support_on(SUBDOMAIN["A"]), 403)
+		self.assertFalse(self.is_support(self.whoami(SUBDOMAIN["A"], headers=cookie)))
+		self.assertIn(self.support_on(SUBDOMAIN["A"]), (401, 403))
+		# the session and API key ended with the grant: not valid again under a new one
+		self.live_grant("A")
+		self.assertFalse(self.is_support(self.whoami(SUBDOMAIN["A"], headers=cookie)))
+		self.assertIn(self.support_on(SUBDOMAIN["A"]), (401, 403))
 
 	def test_revoked_by_the_platform_or_the_support_user(self):
 		grant = self.live_grant("A")
 		response = self.as_(self.f.platform, "post", M + "revoke", PLATFORM_HOST, json={"grant": grant})
 		self.assertEqual(response.status_code, 200, response.data)
-		self.assertEqual(self.support_on(SUBDOMAIN["A"]), 403)
+		self.assertIn(self.support_on(SUBDOMAIN["A"]), (401, 403))
 
 		grant = self.live_grant("A")
+		self.new_support_token()  # the platform issues a new key for the new grant
 		response = self.as_(self.support, "post", M + "revoke", SUBDOMAIN["A"], json={"grant": grant})
 		self.assertEqual(response.status_code, 200, response.data)
-		self.assertEqual(self.support_on(SUBDOMAIN["A"]), 403)
+		self.assertIn(self.support_on(SUBDOMAIN["A"]), (401, 403))
 
 	def test_others_cannot_revoke(self):
 		grant = self.live_grant("A")
@@ -428,7 +467,55 @@ class TestEndOfGrant(SupportAccessCase):
 		self.assertEqual(self.support_on(SUBDOMAIN["A"]), 403)
 
 
+class TestApprovedRoles(SupportAccessCase):
+	"""The clinic approves a person with given roles: only clinic working roles are allowed, and the
+	roles are recorded on the grant, shown to the approving admin and signed."""
+
+	def tearDown(self):
+		self.set_roles(remove=("Nursing User", "Website Manager", "Clinic Auditor"))
+		super().tearDown()
+
+	def test_the_clinic_sees_the_roles_it_approves(self):
+		self.request_grant(self.f.A.company)
+		listed = self.as_(self.admin["A"], "get", M + "clinic_grants", self.own["A"])
+		self.assertEqual(listed.status_code, 200, listed.data)
+		self.assertEqual(listed.json["message"][0]["roles"], "Physician")
+
+	def test_a_role_gained_during_a_grant_ends_it(self):
+		self.live_grant("A")
+		self.assertEqual(self.support_on(SUBDOMAIN["A"]), 200)
+		self.set_roles("Nursing User")  # an allowed role, but not the one the clinic approved
+		self.assertEqual(self.support_on(SUBDOMAIN["A"]), 403)
+		self.set_roles(remove=("Nursing User",))
+		self.assertEqual(self.support_on(SUBDOMAIN["A"]), 200)
+
+	def test_roles_changed_before_approval_refuse_it(self):
+		grant = self.request_grant(self.f.A.company)
+		self.set_roles("Nursing User")
+		self.approve(grant, expect=417)
+		self.set_roles(remove=("Nursing User",))
+		self.approve(grant)
+
+	def test_only_clinic_working_roles(self):
+		for role in ("Website Manager", "Clinic Auditor"):
+			self.set_roles(role)
+			self.request_grant(self.f.A.company, expect=403)
+			self.set_roles(remove=(role,))
+		self.live_grant("A")
+		self.set_roles("Website Manager")  # gained during a grant: site-wide pages, so nothing
+		self.assertEqual(self.support_on(SUBDOMAIN["A"]), 403)
+
+
 class TestForgedApproval(SupportAccessCase):
+	def test_roles_edited_in_the_database_give_nothing(self):
+		grant = self.live_grant("A")
+		try:
+			frappe.db.set_value(GRANT, grant, "roles", "Nursing User\nPhysician")
+			self.set_roles("Nursing User")
+			self.assertEqual(self.support_on(SUBDOMAIN["A"]), 403)  # the signature covers the roles
+		finally:
+			self.set_roles(remove=("Nursing User",))
+
 	def test_saving_approval_fields_through_the_api(self):
 		grant = self.request_grant(self.f.A.company)
 		forged = {"status": "Approved", "approved_by": self.admin["A"], "approved_on": str(now_datetime())}
@@ -485,7 +572,7 @@ class TestForgedApproval(SupportAccessCase):
 		self.assertEqual(response.status_code, 200, response.data)
 		frappe.db.commit()
 		frappe.db.set_value(GRANT, grant, {"status": "Approved", "ended_by": None, "ended_on": None})
-		frappe.db.commit()
+		self.new_support_token()  # the revocation removed the key; a valid one must still get nothing
 		self.assertEqual(self.support_on(SUBDOMAIN["A"]), 403)
 
 	def test_the_approver_must_still_be_a_clinic_admin(self):
@@ -743,7 +830,7 @@ class TestAudit(SupportAccessCase):
 			self.assertEqual((entry["company"], entry["user"]), (self.f.A.company, self.support))
 			self.assertEqual((entry["action"], entry["reference_doctype"]), ("cross_clinic", GRANT))
 		reasons = [e["reason"] for e in queued]
-		self.assertEqual(reasons[0], "Support access: POST /api/method/login")
+		self.assertEqual(reasons[0], "Support access: POST /api/method/login args=usr")
 		self.assertIn(f"Support access: GET /api/resource/Patient/{self.f.B.patient}", reasons[3])
 
 	def test_rows_name_the_records_a_request_touches(self):
@@ -766,6 +853,22 @@ class TestAudit(SupportAccessCase):
 		self.assertIn("Patient/(another clinic)", queued[2]["reason"])
 		self.assertNotIn(self.f.B.patient, queued[2]["reason"])
 		self.assertIsNone(queued[2]["patient"])
+
+	def test_rows_name_what_a_list_call_read_without_its_values(self):
+		grant = self.live_grant("A")
+		args = {
+			"doctype": "Patient",
+			"fields": '["name", "sex"]',
+			"filters": '{"patient_name": "Synthetic Secret"}',
+		}
+		with self.audit_queue(grant) as queued:
+			path = "/api/method/frappe.client.get_list"
+			self.as_(self.support, "get", path, SUBDOMAIN["A"], query_string=args)
+		reason = queued[0]["reason"]
+		self.assertIn(" doctype=Patient", reason)
+		self.assertIn(" args=doctype,fields,filters", reason)
+		for value in ("Synthetic Secret", "sex", "patient_name"):
+			self.assertNotIn(value, reason)
 
 	def test_rows_are_written_to_the_clinics_audit_log(self):
 		grant = self.live_grant("A")
@@ -831,3 +934,27 @@ class TestAudit(SupportAccessCase):
 		kwargs = enqueue.call_args.kwargs
 		self.assertEqual(enqueue.call_args.args[0], "clinic_network.audit.write_entries")
 		self.assertFalse(kwargs.get("enqueue_after_commit"))
+
+	def test_the_queued_row_is_written_by_a_job_running_as_the_support_user(self):
+		"""The worker runs the job as the user who queued it, outside any request (no grant)."""
+		grant = self.live_grant("A")
+		entry = {
+			"company": self.f.A.company,
+			"user": self.support,
+			"action": "cross_clinic",
+			"reference_doctype": GRANT,
+			"reference_name": grant,
+			"reason": "Support access: GET /job-test",
+			"timestamp": now_datetime(),
+		}
+		with set_user(self.support):
+			self.assertEqual(tenancy.access(self.support)[0], tenancy.NOBODY)
+			audit.write_entries([entry])
+		self.assertEqual([r.reason for r in self.rows(grant)], ["Support access: GET /job-test"])
+
+	def test_a_row_names_at_most_fifty_records(self):
+		pairs = [("Patient", f"Synthetic {i}") for i in range(60)]
+		with patch.object(tenancy, "named_records", return_value=pairs):
+			shown, _patient = support_access._records(self.f.A.company, {}, "/api/method/x")
+		self.assertEqual(len(shown), support_access.MAX_LOGGED_RECORDS + 1)
+		self.assertEqual(shown[-1], "(and 10 more)")

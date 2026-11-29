@@ -203,6 +203,11 @@ activity with `grant_activity()`; its auditors read the rows like any other audi
 - **FR-012**: A grant MUST apply only on the clinic's platform subdomain
   (`passwords.platform_subdomain`), for sign-in, requests and password-reset keys alike.
 - **FR-013**: Under a grant, `frappe.realtime.*` methods MUST be refused (no realtime rooms).
+- **FR-015**: A support account MUST hold only `Platform Support` and roles from an allow-list of
+  clinic working roles (review, 2026-11-29). Its roles MUST be recorded on the grant at request,
+  shown to the approving admin, signed, and re-checked on every request: a role gained since
+  approval ends the grant.
+- **FR-016**: When an Approved grant ends, the support account's sessions and API key MUST end too.
 - **FR-014**: A grant MUST be read-only (decided by the user, 2026-11-29). Under a grant:
   - every request except signing in or out and ending the grant MUST run in a read-only database
     transaction, so no write lands, whatever route made it;

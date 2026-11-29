@@ -11,12 +11,13 @@ access), 5.1 (Support Access Grant), 7 (Platform and support access). Feature sp
 | `company` | `request_grant` | the one clinic the grant covers; immutable |
 | `platform_user` | `request_grant` | the support account; immutable |
 | `reason` | `request_grant` | required; shown to the clinic |
+| `roles` | `request_grant` | the support account's roles then (newline-separated, sorted, less `Platform Support` and Frappe's automatic roles); shown to the clinic; signed |
 | `expires_on` | `request_grant` | end time (Datetime, seconds); `now < expires_on ≤ now + 72 h`; immutable |
 | `status` | the module | `Pending` → `Approved` / `Denied`; `Approved` → `Revoked` / `Expired`; `Pending` → `Expired` |
 | `requested_by`, `requested_on` | `request_grant` | the session user, server time |
 | `approved_by`, `approved_on` | `approve` | the clinic admin, server time |
 | `ended_by`, `ended_on` | `deny`, `revoke`, `expire` | who ended it (empty for expiry) |
-| `signature` | `approve` | HMAC-SHA256 over a canonical JSON of name, company, platform_user, approved_by, approved_on, expires_on; key `crypto.derived_key("support-access-grant:v2")` |
+| `signature` | `approve` | HMAC-SHA256 over a canonical JSON of name, company, platform_user, approved_by, approved_on, expires_on, roles; key `crypto.derived_key("support-access-grant:v2")` |
 
 - Only this module writes the record (`flags.from_support_access`); any other insert or save is
   refused with `frappe.PermissionError`, for every user including Administrator. Delete is always
@@ -39,11 +40,13 @@ Errors are `frappe.PermissionError` (403) or `frappe.ValidationError` (417).
 | `grant_activity(grant, start=0)` | GET | Clinic Admin member, for a grant of that clinic | that clinic's |
 
 - `request_grant` refuses a second pending request for the same clinic and person.
+- `approve` refuses a grant whose support account's roles differ from those recorded at the
+  request. It first expires the support account's past-due grants (ending their sign-ins, below).
 - `approve` refuses a grant that isn't Pending, has expired, whose clinic can't sign in
   (`lifecycle.can(company, "sign_in")`), or whose platform user already holds a live grant
   (Approved, not expired) for any clinic. It re-checks the platform user's eligibility.
 - `clinic_grants()` returns, newest first: `name, platform_user, reason, status, requested_by,
-  requested_on, expires_on, approved_by, approved_on, ended_by, ended_on` (status `Expired`
+  requested_on, expires_on, approved_by, approved_on, ended_by, ended_on, roles` (status `Expired`
   computed when the end time has passed).
 - `grant_activity()` returns the grant's Clinic Audit Log rows (its steps and every request made
   under it), oldest first, 500 at a time from `start`: `timestamp, user, ip, reason, patient`.
@@ -54,9 +57,10 @@ Errors are `frappe.PermissionError` (403) or `frappe.ValidationError` (417).
 ## Eligibility
 
 - **Support account** (`eligible_support_user`): enabled System User; holds `Platform Support`;
-  holds none of `Platform Admin`, `Platform Billing`, `Clinic Admin`, `System Manager`,
-  `Administrator`, and isn't Administrator or Guest; belongs to no clinic (`tenancy.user_clinics`
-  empty). `Platform Support` is not a platform role: outside a grant its holder has access class
+  otherwise holds only roles from the allow-list `SUPPORT_CLINIC_ROLES` (Physician, Nursing User,
+  Healthcare Administrator, Sales User; Frappe's automatic roles aside), so never a platform,
+  superuser, Clinic Admin, Clinic Auditor, Website Manager or Script Manager role; isn't
+  Administrator or Guest; belongs to no clinic (`tenancy.user_clinics` empty). `Platform Support` is not a platform role: outside a grant its holder has access class
   `nobody` and can't sign in anywhere. It is created on install and migrate
   (`support_access.ensure_role`) and has no DocType permissions of its own; the account's other
   roles (Physician, say) decide what it may do inside the clinic.
@@ -74,7 +78,8 @@ all of:
    (two live grants, for any clinics, give nothing);
 3. `approved_on ≤ now`, `ended_on` is empty, and its signature verifies;
 4. `clinic` is a clinic (has a Clinic Account) that can sign in (`lifecycle.can`);
-5. the platform user and the approver are eligible (above), checked now;
+5. the platform user and the approver are eligible (above), checked now, and the platform user's
+   roles are a subset of the grant's signed `roles` (a role gained since the approval ends it);
 6. the clinic's audit log records no end of the grant (`Support access ended: …`), so a database
    edit that sets a revoked grant back to Approved gives nothing.
 
@@ -111,12 +116,15 @@ platform roles (`frappe.only_for`), which a support account never holds.
   `company`, `user`, `ip`, `action = "cross_clinic"`, `reference_doctype = "Support Access Grant"`,
   `reference_name = <grant>`, `patient`, `timestamp` and
   `reason = "Support access: <METHOD> <path>[ cmd=<cmd>][ records: <doctype>/<name>, ...]"`.
-  - The records are the document route's (`/api/resource/<doctype>/<name>`) and those
+  - The records (at most 50, then `(and N more)`) are the document route's (`/api/resource/<doctype>/<name>`) and those
     `tenancy.named_records` finds in the arguments; raw arguments are never logged. Another
     clinic's record is shown as `<doctype>/(another clinic)` (the request is refused, and the name
     is that clinic's data).
   - `patient` is the clinic's Patient the request names, directly or through a named record's
     `patient` field.
+- A list, report or search call's row also names the DocType it asks for (`doctype=` or `dt=`,
+  when it is a DocType) and its argument names, never their values: `... doctype=Patient
+  args=doctype,fields,filters`.
 - Each step of a grant is a row once it commits (`enqueue_after_commit`), by the user who took it:
   `Support access requested: for <user> until <end>. <reason>`, `Support access approved: …`,
   `Support access ended: Denied | Revoked | Expired`.
@@ -147,6 +155,14 @@ email, print, export, import. A refused write is 403 from that check, or 503 ("T
 read-only transaction") when the database refuses it first (a save locks its row before it
 checks). Either way nothing is written. Reads work, including the desk's POST reads.
 
+## Sign-ins end with the grant
+
+When an Approved grant ends (revoked, or expired by the hourly job), the support account's
+sessions are cleared (`frappe.sessions.clear_sessions(force=True)`) and its API key is removed, so
+neither is valid again under a later grant; the platform issues a new key for the next one.
+`approve` expires the account's past-due grants first, so a new approval never revives a sign-in
+from before the hourly job ran.
+
 ## Known limits
 
 - **Background jobs** the support user queues (prepared reports, bulk actions) run outside a
@@ -161,4 +177,8 @@ checks). Either way nothing is written. Reads work, including the desk's POST re
 - **Audit action**: `cross_clinic` until a dedicated `support_access` action is added to Clinic
   Audit Log (outside this card).
 - **Revocation and the database**: a database writer could still delete the audit row that ends a
-  grant; the clinic's seal chain (`audit.verify_chain`) shows the deletion.
+  grant. Once the row is sealed (the nightly seal), the clinic's seal chain (`audit.verify_chain`)
+  shows the deletion; before that, nothing does, but `ended_on` on the grant still ends it.
+- **The end-row check** (point 6) queries the clinic's audit log on each request under a grant,
+  filtered by `company` and `timestamp` (both indexed) and `reference_name` (not indexed: the
+  Clinic Audit Log DocType is outside this card).

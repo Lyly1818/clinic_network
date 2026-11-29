@@ -17,7 +17,9 @@ import re
 
 import frappe
 from frappe import _
+from frappe.permissions import ALL_USER_ROLE, GUEST_ROLE, SYSTEM_USER_ROLE
 from frappe.rate_limiter import rate_limit
+from frappe.sessions import clear_sessions
 from frappe.utils import add_to_date, cint, get_datetime, now_datetime
 
 from clinic_network import api, crypto, domains, lifecycle, passwords, scope, tenancy
@@ -28,13 +30,17 @@ CLINIC_ADMIN = domains.CLINIC_ADMIN
 # The role that marks a dedicated support account. Not a platform role: outside a grant its holder
 # has no access at all (access class `nobody`).
 SUPPORT_ROLE = "Platform Support"
-# Roles a support account never holds: under a grant they would act on the platform, or as the
-# clinic's admin, from inside the clinic (lifecycle, domains, provisioning, billing).
-NOT_FOR_SUPPORT = tenancy.PLATFORM_ROLES | tenancy.SUPERUSER_ROLES | {CLINIC_ADMIN}
+# The only roles a support account may hold besides the support role (an allow-list): the clinic's
+# working roles. Anything else (platform, superuser, Clinic Admin, Clinic Auditor, Website Manager,
+# Script Manager, ...) makes the account ineligible. The roles are recorded on the grant when it is
+# requested, shown to the approving admin and signed; a role gained since ends the grant.
+SUPPORT_CLINIC_ROLES = frozenset({"Physician", "Nursing User", "Healthcare Administrator", "Sales User"})
+AUTOMATIC_ROLES = frozenset({GUEST_ROLE, ALL_USER_ROLE, SYSTEM_USER_ROLE})
 REQUESTER_ROLES = frozenset({"Platform Admin", "System Manager"})
 MAX_HOURS = 72
 REQUESTS_PER_HOUR = 20
 ACTIVITY_PAGE = 500
+MAX_LOGGED_RECORDS = 50  # records named in one audit row (each is looked up)
 PENDING, APPROVED, DENIED, REVOKED, EXPIRED = "Pending", "Approved", "Denied", "Revoked", "Expired"
 CACHE = "clinic_support_grants"
 SIGNATURE_LABEL = "support-access-grant:v2"
@@ -53,6 +59,7 @@ LIST_FIELDS = [
 	"approved_on",
 	"ended_by",
 	"ended_on",
+	"roles",
 ]
 ACTIVITY_FIELDS = ["timestamp", "user", "ip", "reason", "patient"]
 # Read-only grants (decided by the user, 2026-11-29). The permission types a grant leaves; every
@@ -83,14 +90,19 @@ _SIGNED = [
 	"approved_on",
 	"expires_on",
 	"ended_on",
+	"roles",
 	"signature",
 ]
 
 
 def ensure_role():
-	"""after_install / after_migrate: the support role exists (no DocType permissions of its own)."""
+	"""after_install / after_migrate: the support role exists (no DocType permissions of its own),
+	and its holders sign in with a second factor whenever the site has two-factor sign-in on."""
 	if not frappe.db.exists("Role", SUPPORT_ROLE):
-		frappe.get_doc({"doctype": "Role", "role_name": SUPPORT_ROLE, "desk_access": 1}).insert()
+		role = {"doctype": "Role", "role_name": SUPPORT_ROLE, "desk_access": 1, "two_factor_auth": 1}
+		frappe.get_doc(role).insert()
+	elif not frappe.db.get_value("Role", SUPPORT_ROLE, "two_factor_auth"):
+		frappe.db.set_value("Role", SUPPORT_ROLE, "two_factor_auth", 1)
 
 
 # --- who may hold, approve and request -----------------------------------------------------------
@@ -102,15 +114,24 @@ def _enabled(user: str | None) -> bool:
 	return bool(frappe.db.get_value("User", user, "enabled"))
 
 
+def support_roles(user: str) -> list[str]:
+	"""The roles a grant gives `user` in the clinic: their own, less the support role and Frappe's
+	automatic ones. Sorted: recorded on the grant and signed."""
+	return sorted(set(frappe.get_roles(user)) - AUTOMATIC_ROLES - {SUPPORT_ROLE})
+
+
 def eligible_support_user(user: str | None) -> bool:
-	"""A dedicated support account: enabled System User, holds the support role and none of the
-	platform, superuser or Clinic Admin roles, belongs to no clinic."""
+	"""A dedicated support account: enabled System User, holds the support role and otherwise only
+	roles from SUPPORT_CLINIC_ROLES, belongs to no clinic."""
 	if not _enabled(user) or frappe.db.get_value("User", user, "user_type") != "System User":
 		return False
-	roles = set(frappe.get_roles(user))
-	if SUPPORT_ROLE not in roles or roles & NOT_FOR_SUPPORT:
+	if SUPPORT_ROLE not in frappe.get_roles(user) or not set(support_roles(user)) <= SUPPORT_CLINIC_ROLES:
 		return False
 	return not tenancy.user_clinics(user)
+
+
+def _roles_of(grant) -> set[str]:
+	return {role for role in (grant.roles or "").split("\n") if role}
 
 
 def is_clinic_admin(user: str | None, company: str) -> bool:
@@ -145,6 +166,7 @@ def _sign(grant) -> str:
 			"approved_by": grant.approved_by or "",
 			"approved_on": _ts(grant.approved_on),
 			"expires_on": _ts(grant.expires_on),
+			"roles": sorted(_roles_of(grant)),
 		},
 		sort_keys=True,
 		separators=(",", ":"),
@@ -220,6 +242,8 @@ def _find_active_grant(user: str, clinic: str) -> str | None:
 		return None
 	if not eligible_support_user(user) or not lifecycle.can(clinic, "sign_in"):
 		return None
+	if not set(support_roles(user)) <= _roles_of(grant):
+		return None  # a role gained since the clinic approved: not what it approved
 	if _ended_in_audit_log(grant):
 		return None
 	return grant.name
@@ -254,16 +278,14 @@ def _lock(grant: str):
 
 
 def _other_live_grants(doc) -> list[str]:
-	return frappe.get_all(
-		GRANT,
-		filters={
-			"platform_user": doc.platform_user,
-			"status": APPROVED,
-			"expires_on": [">", now_datetime()],
-			"name": ["!=", doc.name],
-		},
-		pluck="name",
-	)
+	filters = {
+		"platform_user": doc.platform_user,
+		"status": APPROVED,
+		"expires_on": [">", now_datetime()],
+		"name": ["!=", doc.name],
+	}
+	# a locking read: sees an approval another transaction has just committed
+	return [row[0] for row in frappe.db.get_values(GRANT, filters, "name", for_update=True)]
 
 
 def _log_step(doc, reason: str) -> None:
@@ -312,10 +334,15 @@ def request_grant(company: str, platform_user: str, reason: str, expires_on: str
 			"status": PENDING,
 			"requested_by": frappe.session.user,
 			"requested_on": now,
+			"roles": "\n".join(support_roles(platform_user)),
 		}
 	)
 	_write(doc)
-	_log_step(doc, f"Support access requested: for {platform_user} until {_ts(ends)}. {doc.reason}")
+	roles = ", ".join(support_roles(platform_user)) or _("none")
+	_log_step(
+		doc,
+		f"Support access requested: for {platform_user} (roles: {roles}) until {_ts(ends)}. {doc.reason}",
+	)
 	return doc.name
 
 
@@ -338,8 +365,11 @@ def approve(grant: str) -> str:
 		frappe.throw(_("This request has expired."))
 	if not eligible_support_user(doc.platform_user):
 		frappe.throw(_("This person can no longer be given support access."))
+	if set(support_roles(doc.platform_user)) != _roles_of(doc):
+		frappe.throw(_("This person's roles have changed since the request; ask for a new one."))
 	if not lifecycle.can(doc.company, "sign_in"):
 		frappe.throw(_("Nobody can sign in to this clinic in its current status."))
+	_expire_due(doc.platform_user)  # an earlier grant's sign-ins end before a new one begins
 	if _other_live_grants(doc):
 		frappe.throw(_("This person already has support access to a clinic."))
 	doc.status, doc.approved_by, doc.approved_on = APPROVED, frappe.session.user, now
@@ -369,6 +399,9 @@ def _may_revoke(doc) -> bool:
 @frappe.whitelist(methods=["POST"])
 def revoke(grant: str) -> str:
 	"""Ends a pending or approved grant now: the clinic's admin, a Platform Admin or its own user."""
+	exists = isinstance(grant, str) and frappe.db.exists(GRANT, grant)
+	if not exists or not _may_revoke(frappe.get_doc(GRANT, grant)):  # before taking any lock
+		frappe.throw(_("You can't revoke this support access."), frappe.PermissionError)
 	doc = _lock(grant)
 	if not doc or not _may_revoke(doc):
 		frappe.throw(_("You can't revoke this support access."), frappe.PermissionError)
@@ -379,10 +412,22 @@ def revoke(grant: str) -> str:
 
 
 def _end(doc, status: str, by: str | None = None) -> None:
+	was_live = doc.status == APPROVED
 	doc.status, doc.ended_on = status, now_datetime().replace(microsecond=0)
 	doc.ended_by = frappe.session.user if by is None else by or None
 	_write(doc)
 	_log_step(doc, f"{ENDED_ROW}{status}")
+	if was_live:
+		_end_sign_ins(doc.platform_user)
+
+
+def _end_sign_ins(user: str) -> None:
+	"""A grant's sessions and API key end with it, so none is valid again under a later grant. The
+	platform issues a new key for the next one."""
+	clear_sessions(user, force=True)
+	if frappe.db.get_value("User", user, "api_key"):
+		frappe.db.set_value("User", user, "api_key", None, update_modified=False)
+		frappe.clear_document_cache("User", user)
 
 
 @frappe.whitelist(methods=["GET"])
@@ -417,12 +462,16 @@ def grant_activity(grant: str, start: int = 0) -> list[dict]:
 
 
 def expire_grants() -> None:
-	"""Hourly: mark grants past their end time (display only; access already stops at expires_on)."""
-	due = frappe.get_all(
-		GRANT,
-		filters={"status": ["in", (PENDING, APPROVED)], "expires_on": ["<=", now_datetime()]},
-		pluck="name",
-	)
+	"""Hourly: mark grants past their end time and end their sign-ins (access already stops at
+	expires_on)."""
+	_expire_due()
+
+
+def _expire_due(user: str | None = None) -> None:
+	filters = {"status": ["in", (PENDING, APPROVED)], "expires_on": ["<=", now_datetime()]}
+	if user:
+		filters["platform_user"] = user
+	due = frappe.get_all(GRANT, filters=filters, pluck="name")
 	for name in due:
 		doc = frappe.get_doc(GRANT, name)
 		_end(doc, EXPIRED, by="")
@@ -489,8 +538,9 @@ def _records(clinic: str, form_dict, path: str) -> tuple[list[str], str | None]:
 	pairs = list(tenancy.named_records(form_dict))
 	if record := _path_record(path):
 		pairs.insert(0, record)
+	pairs = list(dict.fromkeys(pairs))
 	shown, patient = [], None
-	for doctype, name in dict.fromkeys(pairs):
+	for doctype, name in pairs[:MAX_LOGGED_RECORDS]:
 		owner = name if doctype == "Company" else scope.company_of(doctype, name)
 		if owner and owner != clinic:
 			shown.append(f"{doctype}/(another clinic)")
@@ -500,7 +550,22 @@ def _records(clinic: str, form_dict, path: str) -> tuple[list[str], str | None]:
 			candidate = _patient_of(doctype, name)
 			if candidate and scope.company_of("Patient", candidate) == clinic:
 				patient = candidate
+	if len(pairs) > MAX_LOGGED_RECORDS:
+		shown.append(f"(and {len(pairs) - MAX_LOGGED_RECORDS} more)")
 	return shown, patient
+
+
+def _listing(form_dict) -> str:
+	"""What a list, report or search call asked for, without its values: the DocType it names and
+	the argument names (so the clinic sees that its patient list was read, never the filters)."""
+	out = ""
+	doctype = next((form_dict.get(k) for k in ("doctype", "dt") if isinstance(form_dict.get(k), str)), None)
+	if doctype and len(doctype) <= 140 and frappe.db.exists("DocType", doctype):
+		out += f" doctype={doctype}"
+	keys = sorted(str(k)[:40] for k in form_dict if k != "cmd")[:20]
+	if keys:
+		out += " args=" + ",".join(keys)
+	return out
 
 
 def log_request():
@@ -523,6 +588,7 @@ def log_request():
 	records, patient = _records(clinic, args, request.path)
 	if records:
 		reason += " records: " + ", ".join(records)
+	reason += _listing(args)
 	_queue_audit(grant, clinic, user, reason, patient=patient)
 	if function and function.startswith("frappe.realtime."):
 		frappe.throw(_("Realtime updates aren't available under support access."), frappe.PermissionError)

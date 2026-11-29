@@ -75,6 +75,13 @@ Frappe v16.61.0, ERPNext v16.61.0, Marley v16.9.0, Python 3.14, MariaDB 11.8 (pi
       check only the role table, so the print pages and methods whose name says print, pdf, export
       or download are refused in `log_request` (after the row is queued).
     The desk reads by POST, so a blanket refusal of unsafe HTTP methods was not used.
+14. **Approved roles** (second review): eligibility is an allow-list (`SUPPORT_CLINIC_ROLES`), not
+    a deny-list. The account's roles are recorded on the grant, listed in `clinic_grants()`,
+    included in the signature, compared at approval and checked as a subset on every request.
+15. **Sign-ins end with the grant** (second review): ending an Approved grant clears the account's
+    sessions and removes its API key; `approve` expires past-due grants of the account first.
+16. **List calls name what they read** (second review): the DocType and the argument names, not
+    their values.
 
 ## Files
 

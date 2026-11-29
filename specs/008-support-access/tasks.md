@@ -64,3 +64,12 @@ description: "Task list for Support Access Grants (Wave 2, batch B3)"
 - [X] T019 `log_request`: read-only transaction (ended by `end_read_only`, `after_request`); print
   and export refused by route; `has_permission["*"]` leaves only read, select and report
 - [X] T020 The lifecycle test reads on a Suspended clinic (writes are refused by the grant now)
+
+## Phase 7: Second independent review (head 692363a)
+
+- [X] T021 Tests first: roles shown to the clinic, a role gained mid-grant, roles changed before
+  approval, roles outside the allow-list, roles edited in the database; an ended grant's session
+  and API key not valid under a new grant (revoked, expired by the job, expired before the job);
+  list-call rows name the DocType and argument names only
+- [X] T022 Role allow-list, `roles` field (recorded, listed, signed, subset check); sign-ins ended
+  in `_end`; `approve` expires past-due grants first; `_listing`; `_other_live_grants` locking read
