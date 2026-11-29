@@ -11,11 +11,11 @@ never). None holds clinic clinical data.
 | `enabled` | Check | Off: signup creates nothing billing-related |
 | `platform_company` | Link Company | Required when enabled; must not have a Clinic Account |
 | `monthly_price` | Currency | Default 25; > 0; kept on the Subscription Plan |
-| `currency` | Link Currency | Default USD |
+| `currency` | Link Currency | Default USD; the platform Company's currency, two decimals |
 | `gateway` | Select | `Test` (only adapter shipped) |
 | `webhook_tolerance` | Int | Seconds, default 300, 30–3600 |
 | `sales_tax_template` | Link Sales Taxes and Charges Template | Optional; on every Subscription |
-| `deposit_account` | Link Account | Optional; where payments land (default: the Company's default bank/cash account) |
+| `deposit_account` | Link Account | Optional, of the platform Company; where payments land (default: its default bank/cash account) |
 | `item` | Link Item | Read-only; created on enable ("Clinic Network Subscription", non-stock) |
 | `plan` | Link Subscription Plan | Read-only; created on enable (Fixed Rate, monthly, `monthly_price`) |
 
@@ -62,7 +62,7 @@ Named `<gateway>:<gateway event id>` (the primary key is the dedup key).
   `Clinic Account.customer` points to it.
 - **Subscription** (party = that Customer; `company` = platform Company; plan × 1;
   `generate_invoice_at` = Beginning of the current subscription period; `submit_invoice` = 1;
-  trial dates per FR-003).
+  `start_date` = `trial_ends_on` for a Trial clinic, else today; no ERPNext trial fields, FR-003).
 - **Item**, **Subscription Plan**: global reference data (classified already).
 - **Sales Invoice**, **Payment Entry**: `company` = platform Company. These are `direct` DocTypes,
   so clinic members never match them (their clinic ≠ the platform Company).
