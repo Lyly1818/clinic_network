@@ -562,18 +562,16 @@ class TestWhatAGrantNeverGives(SupportAccessCase):
 		)
 		self.assertEqual(response.status_code, 403, response.data)
 
-	def test_the_clinics_lifecycle_applies(self):
+	def test_a_suspended_clinic_stays_readable(self):
 		put_in(self.s.company, "Active")  # whatever an earlier module left it in
 		frappe.db.commit()
 		self.live_grant("S")
-		new_patient = {"first_name": "Synthetic New", "sex": "Female"}
-		write = self.as_(self.support, "post", "/api/resource/Patient", SUBDOMAIN["S"], json=new_patient)
-		self.assertEqual(write.status_code, 200, write.data)  # Active: the support user may write
 		put_in(self.s.company, "Suspended")
 		frappe.db.commit()
 		try:
 			read = self.as_(self.support, "get", f"/api/resource/Patient/{self.s.patient}", SUBDOMAIN["S"])
 			self.assertEqual(read.status_code, 200, read.data)
+			new_patient = {"first_name": "Synthetic New", "sex": "Female"}
 			write = self.as_(self.support, "post", "/api/resource/Patient", SUBDOMAIN["S"], json=new_patient)
 			self.assertEqual(write.status_code, 403, write.data)
 		finally:
@@ -591,6 +589,129 @@ class TestWhatAGrantNeverGives(SupportAccessCase):
 		finally:
 			put_in(self.s.company, "Active")
 			frappe.db.commit()
+
+
+@frappe.whitelist()
+def write_without_checks(patient: str):
+	"""Test-only route (called by TestReadOnly as the support user): a write that skips every
+	permission check and commits, as some upstream methods do. Only the database can stop it."""
+	frappe.db.set_value("Patient", patient, "first_name", "Written without checks")
+	frappe.db.commit()
+
+
+# A write under a grant: 403 from the permission check, or 503 ("This runs in a read-only
+# transaction") when the database refuses it first (a save locks its row before checking).
+REFUSED_WRITE = (403, 503)
+
+
+class TestReadOnly(SupportAccessCase):
+	"""A grant is read-only (decided by the user, 2026-11-29): the support user reads the clinic's
+	records and nothing else. No create, change or delete (the permission check refuses them, and
+	the database refuses any write that skips it); no print, export or email."""
+
+	def setUp(self):
+		super().setUp()
+		self.grant = self.live_grant("A")
+		self.patient = self.f.A.patient
+		self.first_name = frappe.db.get_value("Patient", self.patient, "first_name")
+		self.addCleanup(self.restore)
+
+	def restore(self):
+		"""Other modules find the fixture patient by its first name: put it back whatever happened."""
+		frappe.db.set_value("Patient", self.patient, "first_name", self.first_name)
+		frappe.db.commit()
+
+	def unchanged(self):
+		frappe.db.commit()  # see what the requests committed
+		self.assertEqual(frappe.db.get_value("Patient", self.patient, "first_name"), self.first_name)
+
+	def test_reads_work(self):
+		read = self.as_(self.support, "get", f"/api/resource/Patient/{self.patient}", SUBDOMAIN["A"])
+		self.assertEqual(read.status_code, 200, read.data)
+		# the desk reads by POST: allowed, and still writes nothing
+		args = {"doctype": "Patient", "name": self.patient}
+		desk = self.as_(self.support, "post", "/api/method/frappe.client.get", SUBDOMAIN["A"], json=args)
+		self.assertEqual(desk.status_code, 200, desk.data)
+
+	def test_no_create_change_or_delete(self):
+		host, doc = SUBDOMAIN["A"], f"/api/resource/Patient/{self.patient}"
+		patients = frappe.db.count("Patient")
+		new_patient = {"first_name": "Synthetic By Support", "sex": "Female"}
+		created = self.as_(self.support, "post", "/api/resource/Patient", host, json=new_patient)
+		self.assertIn(created.status_code, REFUSED_WRITE, created.data)
+		changed = self.as_(self.support, "put", doc, host, json={"first_name": "Changed by support"})
+		self.assertIn(changed.status_code, REFUSED_WRITE, changed.data)
+		value = self.as_(
+			self.support,
+			"post",
+			"/api/method/frappe.client.set_value",
+			host,
+			json={"doctype": "Patient", "name": self.patient, "fieldname": "first_name", "value": "X"},
+		)
+		self.assertIn(value.status_code, REFUSED_WRITE, value.data)
+		deleted = self.as_(self.support, "delete", doc, host)
+		self.assertIn(deleted.status_code, REFUSED_WRITE, deleted.data)
+		self.unchanged()
+		self.assertTrue(frappe.db.exists("Patient", self.patient))
+		self.assertEqual(frappe.db.count("Patient"), patients)
+
+	def test_the_database_refuses_writes_that_skip_permission_checks(self):
+		path = "/api/method/clinic_network.tests.test_support_access.write_without_checks"
+		for method in ("post", "get"):
+			response = self.as_(self.support, method, path, SUBDOMAIN["A"], json={"patient": self.patient})
+			self.assertNotEqual(response.status_code, 200, response.data)
+			self.unchanged()
+		# the same route, next, for the clinic's own staff writes: the test above isn't empty, and the
+		# read-only state ended with the support user's request
+		staff = self.as_(self.f.A.staff, "post", path, self.own["A"], json={"patient": self.patient})
+		self.assertEqual(staff.status_code, 200, staff.data)
+		frappe.db.commit()
+		self.assertEqual(frappe.db.get_value("Patient", self.patient, "first_name"), "Written without checks")
+
+	def test_no_print_export_or_email(self):
+		host, name = SUBDOMAIN["A"], self.patient
+		with self.audit_queue(self.grant) as queued:
+			for path, args in (
+				("/printview", {"doctype": "Patient", "name": name}),
+				("/printpreview", {"doctype": "Patient", "name": name}),
+				("/api/method/frappe.utils.print_format.download_pdf", {"doctype": "Patient", "name": name}),
+				("/api/method/frappe.www.printview.get_html_and_style", {"doc": "Patient", "name": name}),
+				(
+					"/api/method/frappe.desk.reportview.export_query",
+					{"doctype": "Patient", "file_format_type": "CSV", "fields": '["name"]'},
+				),
+				(
+					"/api/method/frappe.core.doctype.data_export.exporter.export_data",
+					{"doctype": "Patient", "select_columns": "{}", "with_data": 1, "file_type": "CSV"},
+				),
+			):
+				response = self.as_(self.support, "get", path, host, query_string=args)
+				self.assertEqual(response.status_code, 403, (path, response.status_code))
+			email = self.as_(
+				self.support,
+				"post",
+				"/api/method/frappe.core.doctype.communication.email.make",
+				host,
+				json={
+					"doctype": "Patient",
+					"name": name,
+					"recipients": "someone@example.test",
+					"subject": "Synthetic",
+					"content": "Synthetic",
+					"send_email": 0,
+				},
+			)
+			self.assertEqual(email.status_code, 403, email.data)
+		self.assertEqual(len(queued), 7, queued)  # each attempt is in the clinic's audit trail
+		frappe.db.commit()
+		self.assertFalse(frappe.db.exists("Communication", {"reference_name": name, "subject": "Synthetic"}))
+
+	def test_the_support_user_still_signs_in_and_ends_their_grant(self):
+		cookie = self.session(self.support, SUBDOMAIN["A"])  # the sign-in writes the session
+		self.assertEqual(self.whoami(SUBDOMAIN["A"], headers=cookie).status_code, 200)
+		response = self.as_(self.support, "post", M + "revoke", SUBDOMAIN["A"], json={"grant": self.grant})
+		self.assertEqual(response.status_code, 200, response.data)
+		self.assertEqual(self.status_of(self.grant), "Revoked")
 
 
 class TestAudit(SupportAccessCase):

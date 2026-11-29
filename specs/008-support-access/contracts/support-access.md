@@ -127,11 +127,34 @@ platform roles (`frappe.only_for`), which a support account never holds.
   room. Upstream publishes `docinfo_update` with a comment's or email's full content to a
   record's room, and a socket in it would keep receiving those after the grant ends, unlogged.
 
+## Read-only (decided by the user, 2026-11-29)
+
+Under a grant the support user only reads. After the request's row is queued, `log_request`:
+
+- refuses **print and export** by route: the `/printview` and `/printpreview` pages, and any
+  method whose name contains `print`, `pdf`, `export` or `download` (Frappe lets whoever may read
+  a record print it, and exports check only the role table, so neither is a permission check a
+  hook can refuse). 403.
+- runs the rest of the request in a **read-only transaction** (`frappe.db.read_only()`, with
+  `frappe.flags.read_only`, as Frappe's maintenance mode does); `end_read_only` (`after_request`)
+  ends it. The database refuses every write, including writes made with `ignore_permissions`,
+  `db.set_value` and explicit commits. Only `login`, `logout`, `web_logout` and this module's
+  `revoke` may write.
+
+`has_permission["*"]` (`support_access.has_permission`) refuses, under a grant, every permission
+type except `read`, `select` and `report`: create, write, delete, submit, cancel, amend, share,
+email, print, export, import. A refused write is 403 from that check, or 503 ("This runs in a
+read-only transaction") when the database refuses it first (a save locks its row before it
+checks). Either way nothing is written. Reads work, including the desk's POST reads.
+
 ## Known limits
 
 - **Background jobs** the support user queues (prepared reports, bulk actions) run outside a
   request, where no grant applies, so they fail closed.
 - **No realtime** under a grant: forms and lists don't refresh live; the support user reloads.
+- **Read-only**: writes Frappe defers past the request (`deferred_insert`, such as error logs) still
+  land; they are Frappe's own records, not the clinic's. Reading many records through the API is
+  still reading: every request is logged. Attachments (`/private/files/`) can be opened, as a read.
 - **Encrypted fields**: a clinical app that decrypts a field for whoever may read the record will
   decrypt it for the support user too. The grant never exposes key material (Clinic Account is
   platform scope).

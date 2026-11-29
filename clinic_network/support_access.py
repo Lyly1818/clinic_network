@@ -5,13 +5,15 @@ Platform staff hold no clinic access. A Support Access Grant, requested by the p
 approved by an admin of the clinic, lets one dedicated support account act on one clinic's platform
 subdomain until it expires or is revoked. `tenancy.access()` asks `granted_clinic()` on each of that
 user's own requests, so under a grant they are held by every clinic-member rule (isolation, argument
-guard, lifecycle). Every request under a grant, and every step of the grant, is written to the
-clinic's Clinic Audit Log, which the clinic's admin reads with `grant_activity()`.
+guard, lifecycle). A grant is read-only: no create, change or delete, no print, export or email.
+Every request under a grant, and every step of the grant, is written to the clinic's Clinic Audit
+Log, which the clinic's admin reads with `grant_activity()`.
 """
 
 import hashlib
 import hmac
 import json
+import re
 
 import frappe
 from frappe import _
@@ -53,6 +55,26 @@ LIST_FIELDS = [
 	"ended_on",
 ]
 ACTIVITY_FIELDS = ["timestamp", "user", "ip", "reason", "patient"]
+# Read-only grants (decided by the user, 2026-11-29). The permission types a grant leaves; every
+# other one (write, create, delete, submit, cancel, amend, share, email, print, export, import) is
+# refused by `has_permission`.
+READ_RIGHTS = frozenset({"read", "select", "report"})
+# Frappe lets whoever may read a record print it, and exports check only the role table, so print
+# and export are refused by route: the print pages, and any method whose name says so.
+NO_FILE_PAGES = frozenset({"printview", "printpreview"})
+NO_FILE_METHODS = re.compile(r"print|pdf|export|download", re.IGNORECASE)
+# The only requests under a grant that write: signing in and out (the session) and the support
+# user ending their own grant. Every other request runs in a read-only database transaction.
+MAY_WRITE = frozenset(
+	{
+		"login",
+		"logout",
+		"web_logout",
+		"frappe.handler.logout",
+		"frappe.handler.web_logout",
+		f"{__name__}.revoke",
+	}
+)
 _SIGNED = [
 	"name",
 	"company",
@@ -482,9 +504,9 @@ def _records(clinic: str, form_dict, path: str) -> tuple[list[str], str | None]:
 
 
 def log_request():
-	"""auth_hooks: every request under a grant is logged for the clinic. Realtime rooms are refused:
-	a socket that joined a record's room keeps receiving its comments and emails after the grant
-	ends, and those messages are never logged."""
+	"""auth_hooks: every request under a grant is logged for the clinic, then held to what a grant
+	allows: reading. Realtime rooms are refused: a socket that joined a record's room keeps receiving
+	its comments and emails after the grant ends, and those messages are never logged."""
 	if not tenancy.in_request():
 		return
 	user, clinic = frappe.session.user, tenancy.request_clinic()
@@ -504,3 +526,40 @@ def log_request():
 	_queue_audit(grant, clinic, user, reason, patient=patient)
 	if function and function.startswith("frappe.realtime."):
 		frappe.throw(_("Realtime updates aren't available under support access."), frappe.PermissionError)
+	page = [p for p in request.path.split("/") if p][:1]
+	if (page and page[0] in NO_FILE_PAGES) or (function and NO_FILE_METHODS.search(function)):
+		frappe.throw(
+			_("Printing and exporting aren't available under support access."), frappe.PermissionError
+		)
+	if function not in MAY_WRITE:
+		_begin_read_only(user)
+
+
+def _begin_read_only(user: str) -> None:
+	"""The rest of the request runs in a read-only transaction (Frappe's own, as in maintenance
+	mode): the database refuses every write, including writes that skip permission checks and
+	explicit commits. Ended by `end_read_only` after the request."""
+	db = frappe.db
+	if db.transaction_writes or len(db.after_commit):
+		db.commit()  # this request's audit row, when the queue runs in place (tests)
+	frappe.flags.read_only = True  # Frappe skips its own bookkeeping writes (views, sessions)
+	state = db.read_only()
+	state.__enter__()
+	frappe.local.support_access_read_only = (user, state)
+
+
+def end_read_only(response=None, request=None):
+	"""after_request: the connection leaves the read-only state with the request."""
+	user_state = getattr(frappe.local, "support_access_read_only", None)
+	if user_state:
+		frappe.local.support_access_read_only = None
+		user_state[1].__exit__(None, None, None)
+
+
+def has_permission(doc, ptype=None, user=None, debug=False) -> bool:
+	"""has_permission["*"]: under a grant, only reading. Refuses with a permission error before the
+	database would (writes), and covers what the database can't see (email)."""
+	if (ptype or "read") in READ_RIGHTS:
+		return True
+	user_state = getattr(frappe.local, "support_access_read_only", None)
+	return not user_state or user_state[0] != (user or frappe.session.user)

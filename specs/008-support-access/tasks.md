@@ -53,3 +53,14 @@ description: "Task list for Support Access Grants (Wave 2, batch B3)"
   `requested_by` listed, one pending request per clinic and person, `request_grant` rate limit,
   `domains.CLINIC_ADMIN` reused, approval refused when the clinic can't sign in, lifecycle test
   shows the write succeeding on an Active clinic
+
+## Phase 6: Read-only grants (decided by the user, 2026-11-29)
+
+- [X] T018 Tests first (`TestReadOnly`): reads work (including a desk POST read); create, change,
+  `set_value` and delete refused and nothing written; a write that skips permission checks and
+  commits is refused by the database, and the same route still writes for clinic staff on the next
+  request; print pages, PDF, export and email refused, each attempt logged; sign-in and the support
+  user's own revoke still work. Each layer shown to fail its tests when reverted.
+- [X] T019 `log_request`: read-only transaction (ended by `end_read_only`, `after_request`); print
+  and export refused by route; `has_permission["*"]` leaves only read, select and report
+- [X] T020 The lifecycle test reads on a Suspended clinic (writes are refused by the grant now)

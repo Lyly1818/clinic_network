@@ -61,6 +61,20 @@ Frappe v16.61.0, ERPNext v16.61.0, Marley v16.9.0, Python 3.14, MariaDB 11.8 (pi
     clinic's record without its name; `patient` where derivable.
 12. **Revocation sticks** (review suggestion): `ended_on` must be empty and no end row may exist
     in the clinic's sealed audit log.
+13. **Read-only grants** (decided by the user, 2026-11-29). Three layers, each with a test that
+    fails without it:
+    - **The database**: after the request's audit row, `log_request` enters Frappe's read-only
+      transaction (`frappe.db.read_only()`, the one maintenance mode uses, with
+      `frappe.flags.read_only`), and an `after_request` hook leaves it. The database refuses every
+      write, including writes that skip permission checks and explicit commits. Signing in and out
+      and the support user's own `revoke` are the only requests that may write.
+    - **The permission check**: a `has_permission["*"]` hook refuses every permission type but
+      read, select and report, so most writes get a 403 before reaching the database, and email
+      (a permission type, not only a write) is refused.
+    - **Print and export by route**: Frappe lets whoever may read a record print it, and exports
+      check only the role table, so the print pages and methods whose name says print, pdf, export
+      or download are refused in `log_request` (after the row is queued).
+    The desk reads by POST, so a blanket refusal of unsafe HTTP methods was not used.
 
 ## Files
 

@@ -36,8 +36,8 @@ A clinic asks the platform for help with a problem only visible in its own data.
 requests access for one named support person (a dedicated support account), with a reason and an
 end time. The clinic's admin sees the request and approves it. Until the end time, that person can
 sign in on the clinic's platform subdomain (`<slug>.<platform domain>`, never the clinic's own
-domain) and work there as if they were clinic staff with their own roles, limited to that clinic's
-records.
+domain) and read there as if they were clinic staff with their own roles, limited to that clinic's
+records. A grant is read-only: no create, change or delete, no print, export or email.
 
 **Why this priority**: it is the only lawful way for platform staff to see clinic data (spec 7);
 without it, support means asking clinics to share screens or passwords.
@@ -66,6 +66,9 @@ expiry or revocation, with the same session cookie.
 8. **Given** an approved grant, **When** the support user signs in, or uses a session, API key or
    password-reset key, on the clinic's own domain, **Then** it is refused: whoever controls that
    domain's DNS could serve it themselves and collect the support person's credentials.
+9. **Given** an approved grant, **When** the support user creates, changes or deletes a record
+   (through any route, including one that skips permission checks), prints, exports or emails,
+   **Then** it is refused and nothing is written; reads, including the desk's POST reads, work.
 
 ---
 
@@ -185,7 +188,7 @@ activity with `grant_activity()`; its auditors read the rows like any other audi
 - **FR-007**: Under a grant, the support user MUST have access class `clinic` for that clinic, for
   their own requests on that clinic's address only, so every Wave 1 isolation rule and every
   lifecycle (suspension) rule applies to them as to clinic staff. Their roles are their own; the
-  grant adds none.
+  grant adds none, and under a grant they only read (FR-014).
 - **FR-008**: Every request (and sign-in) under a grant MUST write a Clinic Audit Log row for the
   clinic, outside the request's transaction, naming the records the request names
   (`tenancy.named_records`, never raw arguments) and the patient where it can be derived. Each
@@ -200,6 +203,12 @@ activity with `grant_activity()`; its auditors read the rows like any other audi
 - **FR-012**: A grant MUST apply only on the clinic's platform subdomain
   (`passwords.platform_subdomain`), for sign-in, requests and password-reset keys alike.
 - **FR-013**: Under a grant, `frappe.realtime.*` methods MUST be refused (no realtime rooms).
+- **FR-014**: A grant MUST be read-only (decided by the user, 2026-11-29). Under a grant:
+  - every request except signing in or out and ending the grant MUST run in a read-only database
+    transaction, so no write lands, whatever route made it;
+  - permission types other than read, select and report MUST be refused;
+  - print and export MUST be refused (the print pages, and methods whose name says print, pdf,
+    export or download), and email MUST be refused.
 
 ### Key Entities
 
@@ -221,7 +230,9 @@ activity with `grant_activity()`; its auditors read the rows like any other audi
 
 - "Clinic admin" is the `Clinic Admin` role (as billing and provisioning use it) plus membership.
 - The end time is proposed by the platform at request and approved as is; maximum 72 hours.
-- The support user acts with their own Frappe roles; the grant opens the clinic boundary only.
+- The support user acts with their own Frappe roles, for reading only; the grant opens the clinic
+  boundary only.
+- Grants are read-only: no delete, print, email or export. **Decided by the user (2026-11-29).**
 - Support users are dedicated accounts (`Platform Support`, no platform or Clinic Admin role), the
   review's R2. **Decided by the user (2026-11-29).**
 - Grants work only on the platform subdomain (review R1). **Decided by the user (2026-11-29).**

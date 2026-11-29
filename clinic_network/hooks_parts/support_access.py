@@ -6,6 +6,10 @@ clinic_scope = {"platform": ["Support Access Grant"]}
 # has succeeded), before the other parts' checks run (parts merge alphabetically), so requests they
 # refuse are in the clinic's audit trail too.
 auth_hooks = ["clinic_network.support_access.log_request"]
+# A grant is read-only: the request after the log runs in a read-only transaction, ended here; the
+# permission check leaves only reading.
+after_request = ["clinic_network.support_access.end_read_only"]
+has_permission = {"*": "clinic_network.support_access.has_permission"}
 
 _CHANGED = "clinic_network.support_access.clear_cache"
 doc_events = {
