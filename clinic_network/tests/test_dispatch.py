@@ -45,10 +45,11 @@ def on_controller(name: str, target: str):
 
 
 @contextmanager
-def request(path: str, method: str = "POST", **form):
+def request(path: str, http: str = "POST", **form):
+	"""A stand-in request; `http` is its HTTP method (`method` is a form argument of run_doc_method)."""
 	saved = getattr(frappe.local, "request", None), frappe.local.form_dict
-	environ = EnvironBuilder(path=path, method=method).get_environ()
-	frappe.local.request = frappe._dict(path=path, method=method, host="platform.test", environ=environ)
+	environ = EnvironBuilder(path=path, method=http).get_environ()
+	frappe.local.request = frappe._dict(path=path, method=http, host="platform.test", environ=environ)
 	frappe.local.form_dict = frappe._dict(form)
 	try:
 		yield
@@ -117,8 +118,8 @@ class TestResolver(SuspensionCase):
 class TestAgentClosureSeesTheCalledFunction(SuspensionCase):
 	"""tenancy.is_agent_interface_request: a Flow function is closed whatever name reaches it."""
 
-	def closed(self, path, method="POST", **form) -> bool:
-		with request(path, method, **form):
+	def closed(self, path, http="POST", **form) -> bool:
+		with request(path, http, **form):
 			return tenancy.is_agent_interface_request()
 
 	def test_v2_doctype_route_to_a_reexported_flow_function(self):
@@ -188,7 +189,7 @@ class TestFlowCallbackSeesTheCalledFunction(SuspensionCase):
 class TestSupportAccessWritesOnlyWhatFrappeRuns(SuspensionCase):
 	"""support_access.log_request: MAY_WRITE and the realtime refusal use the same resolver."""
 
-	def read_only(self, path, method="POST", **form) -> bool:
+	def read_only(self, path, http="POST", **form) -> bool:
 		begin = MagicMock()
 		with (
 			patch.object(support_access, "active_grant", return_value="synthetic-grant"),
@@ -197,27 +198,27 @@ class TestSupportAccessWritesOnlyWhatFrappeRuns(SuspensionCase):
 			patch.object(support_access, "_begin_read_only", begin),
 			patch.object(tenancy, "request_clinic", return_value=self.f.A.company),
 			set_user(self.f.platform),
-			request(path, method, **form),
+			request(path, http, **form),
 		):
 			support_access.log_request()
 		return begin.called
 
 	def test_may_write_only_what_frappe_runs(self):
-		for path, method, form in (
+		for path, http, form in (
 			("/api/method/logout", "POST", {}),
 			("/api/v2/method/logout", "POST", {}),
 			("/api/method/frappe.auth.get_logged_user", "POST", {"cmd": "logout"}),
 			(f"/api/method/{support_access.__name__}.revoke", "POST", {}),
 		):
 			with self.subTest(path=path, form=form):
-				self.assertFalse(self.read_only(path, method, **form))
-		for path, method, form in (
+				self.assertFalse(self.read_only(path, http, **form))
+		for path, http, form in (
 			("/api/v2/method/logout/anything", "POST", {}),  # a DocType's module function, not logout
 			("/api/method/logout", "POST", {"cmd": "frappe.client.set_value"}),  # cmd wins
 			("/api/method/frappe.client.set_value", "POST", {}),
 		):
 			with self.subTest(path=path, form=form):
-				self.assertTrue(self.read_only(path, method, **form))
+				self.assertTrue(self.read_only(path, http, **form))
 
 	def test_an_overridden_logout_is_read_only(self):
 		hooks = {"override_whitelisted_methods": {"frappe.handler.logout": ["frappe.client.set_value"]}}
