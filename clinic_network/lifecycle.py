@@ -7,11 +7,13 @@ Every change inserts a Clinic Lifecycle Event in the caller's transaction; other
 to it with ordinary doc_events (after_insert) in their own hooks part.
 """
 
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 
 import frappe
 from frappe import _
 from frappe.utils import add_days, cint, formatdate, get_datetime, getdate, now_datetime, today
+
+from clinic_network import transaction
 
 # --- states and transitions ------------------------------------------------------------------------
 
@@ -37,6 +39,7 @@ TRANSITIONS = {
 
 SOURCES = ("Signup", "Billing", "Scheduler", "Platform Admin", "Clinic", "Migration")
 TRANSITION, PURGE_NOTICE, PURGED = "Transition", "Purge notice", "Purged"
+BACKFILL = "Backfill"  # the migration patch only: an existing clinic got its dates, status unchanged
 
 PURGE_AFTER_DAYS = 90  # contractual (spec 3.6), not a setting
 PURGE_NOTICE_DAYS = (30, 7)  # plus the notice at cancellation
@@ -77,6 +80,10 @@ DEFAULTS = {"trial_days": 30, "grace_days": 14, "cancel_after_suspended_days": 0
 
 class IllegalTransition(frappe.ValidationError):
 	pass
+
+
+class StaleStatus(frappe.ValidationError):
+	"""The clinic's status changed after the caller read it (change_status)."""
 
 
 # --- questions -------------------------------------------------------------------------------------
@@ -197,10 +204,21 @@ def mark_purged(company: str, reason: str, source: str = "Scheduler"):
 
 
 @frappe.whitelist(methods=["POST"])
-def change_status(company: str, status: str, reason: str) -> str | None:
-	"""Desk: a platform admin changes a clinic's status by hand (allowed transitions only)."""
+def change_status(company: str, status: str, reason: str, expected_from: str) -> str | None:
+	"""Desk: a platform admin changes a clinic's status by hand (allowed transitions only).
+	`expected_from` is the status the admin saw: if the clinic moved on since (it paid while the
+	admin was cancelling it), nothing changes and the admin is told to reload."""
 	frappe.only_for(("Platform Admin", "System Manager"))
-	event = transition(company, status, reason, "Platform Admin")
+	_check_arguments(status, reason, "Platform Admin", expected_from)
+	current = _locked(company).status
+	if current != expected_from:
+		frappe.throw(
+			_("This clinic is now {0}, not {1}. Reload the form and decide again.").format(
+				_(current), _(expected_from)
+			),
+			StaleStatus,
+		)
+	event = transition(company, status, reason, "Platform Admin", expected_from=expected_from)
 	return event.name if event else None
 
 
@@ -312,54 +330,44 @@ def _check_arguments(to_status, reason, source, expected_from=None) -> None:
 		frappe.throw(_("Unknown lifecycle source {0}").format(source))
 
 
-def _savepoint() -> str:
-	# Unique, so a listener may itself call transition() without breaking the outer savepoint.
-	return f"clinic_lifecycle_{frappe.generate_hash(length=12)}"
-
-
 @contextmanager
 def _atomic(company: str):
 	"""A change and its event (with its listeners) succeed or fail together, even when the caller
-	catches the error and carries on."""
-	savepoint = _savepoint()
-	frappe.db.savepoint(savepoint)
+	catches the error and carries on: the writes and the after-commit work they queued are undone."""
 	try:
-		yield
+		with transaction.atomic("clinic_lifecycle"):
+			yield
 	except Exception:
-		# After a deadlock or lock timeout the server has already rolled the transaction back and
-		# the savepoint is gone; the original error is the one to raise.
-		with suppress(Exception):
-			frappe.db.rollback(save_point=savepoint)
 		frappe.clear_document_cache("Clinic Account", company)
 		raise
-	else:
-		frappe.db.release_savepoint(savepoint)
 
 
 def _isolated(company: str, fn, *args) -> None:
-	"""Run one account's daily step: a failure is logged and undone without touching the other
-	accounts, and each account's result is committed on its own (releasing its row lock)."""
-	savepoint = _savepoint()
-	frappe.db.savepoint(savepoint)
+	"""Run one account's daily step: a failure is logged and undone (with the after-commit work it
+	queued) without touching the other accounts, and each account's result is committed on its own
+	(releasing its row lock)."""
 	try:
-		fn(*args)
+		with transaction.atomic("clinic_lifecycle"):
+			fn(*args)
+	except transaction.TransactionLost as lost:
+		# Rolled back in full, the transaction held only this account's step (the previous account
+		# was committed), so the job may go on; otherwise nothing more can be committed on it.
+		if not lost.rolled_back:
+			raise
+		_log_failure(company)
 	except Exception:
-		try:
-			frappe.db.rollback(save_point=savepoint)
-		except Exception:
-			# The transaction is already gone (deadlock, timeout); everything since the previous
-			# account's commit belongs to this account.
-			frappe.db.rollback()
-		frappe.clear_document_cache("Clinic Account", company)
-		frappe.clear_messages()
-		frappe.log_error(
-			title=f"Clinic lifecycle: daily job failed for {company}",
-			reference_doctype="Clinic Account",
-			reference_name=company,
-		)
-	else:
-		frappe.db.release_savepoint(savepoint)
+		_log_failure(company)
 	_commit()
+
+
+def _log_failure(company: str) -> None:
+	frappe.clear_document_cache("Clinic Account", company)
+	frappe.clear_messages()
+	frappe.log_error(
+		title=f"Clinic lifecycle: daily job failed for {company}",
+		reference_doctype="Clinic Account",
+		reference_name=company,
+	)
 
 
 def _commit() -> None:

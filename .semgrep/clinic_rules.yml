@@ -60,9 +60,10 @@ rules:
       transition table, the Clinic Lifecycle Event and its listeners
       (specs/002-clinic-account-lifecycle/contracts/lifecycle.md). Other Clinic Account fields:
       use doc.save(), or frappe.db.set_value with a literal field name.
-    # Known limits (contracts/lifecycle.md): frappe.qb.update(<variable>), doc.db_update(), raw SQL
-    # inside cross_clinic, and a doctype name held in a variable. ClinicAccount.db_set refuses
-    # lifecycle fields at runtime, whatever the field name expression.
+    # Known limits (contracts/lifecycle.md): frappe.qb.update(<variable>), frappe.qb.into(...),
+    # raw SQL inside cross_clinic, a doctype name or flag name held in a variable,
+    # and copying a document's flags wholesale. ClinicAccount.db_set refuses lifecycle fields at
+    # runtime, whatever the field name expression.
     paths:
       exclude: ["clinic_network/lifecycle.py", "**/patches/**", "**/tests/**", "**/test_*.py"]
     pattern-either:
@@ -95,5 +96,27 @@ rules:
       - pattern: '$X.flags.from_lifecycle = $V'
       - pattern: '$X.flags["lifecycle_change"] = $V'
       - pattern: '$X.flags["from_lifecycle"] = $V'
-      - pattern: '$X.flags.update({..., "lifecycle_change": $V, ...})'
-      - pattern: '$X.flags.update({..., "from_lifecycle": $V, ...})'
+      - patterns:
+          - pattern-either:
+              - pattern: '$X.flags.update({..., "$K": $V, ...})'
+              - pattern: 'setattr($X.flags, "$K", ...)'
+              - pattern: '$X.flags.setdefault("$K", ...)'
+              - pattern: '$X.flags = {..., "$K": $V, ...}'
+              - pattern: '$X.flags = frappe._dict({..., "$K": $V, ...})'
+          - metavariable-regex:
+              metavariable: $K
+              regex: ^(lifecycle_change|from_lifecycle)$
+      - pattern: '$X.flags.update(..., lifecycle_change=$V, ...)'
+      - pattern: '$X.flags.update(..., from_lifecycle=$V, ...)'
+      - pattern: '$X.flags = frappe._dict(..., lifecycle_change=$V, ...)'
+      - pattern: '$X.flags = frappe._dict(..., from_lifecycle=$V, ...)'
+      # Clinic Lifecycle Events are written by the lifecycle only (a backdated purge notice could
+      # unlock an early purge); db_insert() skips every controller check, this one included
+      - pattern: 'frappe.get_doc({..., "doctype": "Clinic Lifecycle Event", ...}, ...)'
+      - pattern: 'frappe.get_doc(..., doctype="Clinic Lifecycle Event", ...)'
+      - pattern: 'frappe.new_doc("Clinic Lifecycle Event", ...)'
+      - pattern: 'frappe.db.bulk_insert("Clinic Lifecycle Event", ...)'
+      - pattern: '$D.db_insert(...)'
+      # db_update() skips validate and ClinicAccount.db_set: a Clinic Account saved that way
+      # keeps whatever status and dates were set on it
+      - pattern: '$D.db_update(...)'
