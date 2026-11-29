@@ -34,6 +34,15 @@ def without_built_assets():
 	return patch("frappe.utils.get_assets_json", return_value={})
 
 
+def assert_token_stays_on_the_page(test, page):
+	"""A page opened with ?token=... sends no Referer and takes the token out of the address bar."""
+	test.assertEqual(page.status_code, 200)
+	test.assertEqual(page.headers.get("Referrer-Policy"), "no-referrer")
+	html = page.get_data(as_text=True)
+	test.assertIn('<meta name="referrer" content="no-referrer">', html)
+	test.assertIn('history.replaceState(null, "", window.location.pathname)', html)
+
+
 def clear_rate_limits():
 	frappe.cache.delete_keys("rl:clinic_network.provisioning")
 
@@ -145,6 +154,11 @@ class TestSignupEndToEnd(EndToEndCase):
 		self.assertIn(f".{PLATFORM_DOMAIN}", response.get_data(as_text=True))
 		self.assertEqual(self.request("get", "/clinic-signup", self.f.A.domain).status_code, 404)
 		self.assertEqual(self.request("get", "/clinic-signup-verify", self.f.A.domain).status_code, 404)
+
+	def test_confirmation_page_keeps_its_token_out_of_referer_and_history(self):
+		with without_built_assets():
+			page = self.request("get", "/clinic-signup-verify", PLATFORM_DOMAIN, query_string={"token": "t"})
+		assert_token_stays_on_the_page(self, page)
 
 	def test_confirmation_page_never_echoes_markup(self):
 		with without_built_assets():
@@ -267,6 +281,14 @@ class TestActivationEndToEnd(EndToEndCase):
 				"get", "/clinic-activate", host, query_string={"token": '"><script>x()</script>'}
 			)
 		self.assertNotIn("<script>x()", response.get_data(as_text=True))
+
+	def test_activation_page_keeps_its_token_out_of_referer_and_history(self):
+		# the page loads whatever a site adds through Website Settings (scripts, fonts, tracking):
+		# none of those requests may carry the page's address, which holds the token
+		_signup, host, token = self.clinic()
+		with without_built_assets():
+			page = self.request("get", "/clinic-activate", host, query_string={"token": token})
+		assert_token_stays_on_the_page(self, page)
 
 	def test_a_token_replaced_while_the_request_waited_is_refused(self):
 		# A POST finds the signup by its old token; before it gets the row lock, a Platform Admin

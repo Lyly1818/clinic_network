@@ -44,3 +44,4 @@ Companies and domains. Tests first, failing before the implementation.
 - [X] T020 Re-review: practitioner guard without a company, permanent deletion of signups, resend activation, sticky commit guard, country re-checks and pinned conflict pairs, DNS outages not counted, domain immutable, attempt limit, bulk release
 - [X] T021 Post-merge suggestions: activation token only on the platform subdomain and compared under the lock; `release_held` filters and a notice to released signers; unreachable DNS withdrawn after 14 days; Resend offered until a password exists; indexes on the token hashes
 - [X] T022 Review of the follow-up: control lookup before counting a domain unreachable; a clinic's only domain is kept and reported; the notice says the DNS no longer answers; `release_held` needs a filter or `all=1`
+- [X] T023 Token pages: `Referrer-Policy: no-referrer` and the token removed from the address bar (activation and confirmation pages)

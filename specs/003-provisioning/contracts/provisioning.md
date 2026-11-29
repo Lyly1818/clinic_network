@@ -105,6 +105,11 @@ Platform Admin.
   subdomain**, not on the clinic's other hosts (its own domain's DNS is in other hands).
 - The token is compared again (`hmac.compare_digest`) once the signup's row is locked, so a
   request that found the signup just before a resend can't use the replaced token.
+- The pages opened with a token in the address (`/clinic-activate`, `/clinic-signup-verify`) send
+  `Referrer-Policy: no-referrer` (header and `<meta>`), so nothing the page loads (scripts, fonts
+  or tracking a site adds through Website Settings) receives the address, and they take the token
+  out of the address bar and the browser's history (`history.replaceState`) once the form holds it.
+  After a reload the form has no token: the person opens the emailed link again (it isn't burned).
 - `activate` checks the token, burns it, creates a fresh Frappe reset key for the admin and returns
   Frappe's set-password page to go to. Frappe's own expiry (`reset_password_link_expiry_duration`,
   20 minutes by default, unchanged) therefore starts at the click, not when the email was sent.

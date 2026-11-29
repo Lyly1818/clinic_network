@@ -2,6 +2,11 @@
 
 {% block title %}{{ _("Confirm your clinic sign-up") }}{% endblock %}
 
+{% block meta_block %}
+	{{ super() }}
+	<meta name="referrer" content="no-referrer">
+{% endblock %}
+
 {% block page_content %}
 <div class="container" style="max-width: 36rem">
 	<h1>{{ _("Confirm your clinic sign-up") }}</h1>
@@ -15,6 +20,8 @@
 
 {% block script %}
 <script>
+	// the form holds the token now: take it out of the address bar and the browser's history
+	history.replaceState(null, "", window.location.pathname);
 	frappe.ready(() => {
 		const form = document.getElementById("clinic-signup-verify");
 		form.addEventListener("submit", (event) => {
