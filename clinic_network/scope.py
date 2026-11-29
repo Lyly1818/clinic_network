@@ -2,6 +2,7 @@
 
 import frappe
 from frappe import _
+from frappe.model.document import Document
 
 from clinic_network import tenancy
 from clinic_network.classification import (
@@ -24,6 +25,7 @@ SCOPES = (DIRECT, VIA_PARENT, GLOBAL, PLATFORM_SCOPE, FRAMEWORK)
 # Most restrictive first: used when declarations conflict (the classification test fails on them).
 _PRECEDENCE = (PLATFORM_SCOPE, DIRECT, VIA_PARENT, GLOBAL, FRAMEWORK)
 WRITE_PTYPES = frozenset({"write", "create", "delete", "submit", "cancel", "amend", "import"})
+PROBE_PTYPES = frozenset({"read", "select", "report"})  # all a plain-dict probe is ever answered for
 TABLE_FIELDTYPES = ("Table", "Table MultiSelect")
 
 
@@ -171,6 +173,8 @@ def has_permission(doc, ptype=None, user=None, debug=False) -> bool:
 		return kind == PLATFORM
 	if kind != CLINIC or scope is None:
 		return False
+	if not isinstance(doc, Document):
+		return _probe_allowed(doc, ptype, clinic)
 	company = doc.get("company")
 	if company == clinic:
 		return True
@@ -179,6 +183,23 @@ def has_permission(doc, ptype=None, user=None, debug=False) -> bool:
 	# a new record without a company yet is stamped with the user's clinic before insert;
 	# platform-owned carriers (SHARED_WHEN_UNSTAMPED) are shared and read-only
 	return doc.is_new() or (_shared_unstamped(doc) and ptype not in WRITE_PTYPES)
+
+
+def _probe_allowed(probe, ptype, clinic: str) -> bool:
+	"""Frappe asks whether a user may read a kind of comment on a record with a plain-dict probe
+	(`get_document_comments`, behind the desk's form load and the document-follow digest). It isn't
+	a saved record. Frappe then reads the comment rows with `frappe.get_all`, which nothing filters
+	by company, so this answer is the only clinic check: yes only for reading, only for a Comment
+	probe that names no other clinic, and only on a clinic record of this clinic. Comments on shared
+	records are filtered row by row in `desk_load` instead."""
+	if probe.get("doctype") != "Comment" or (ptype or "read") not in PROBE_PTYPES:
+		return False
+	if probe.get("company") not in (None, "", clinic):
+		return False
+	reference = probe.get("reference_doctype")
+	if not isinstance(reference, str) or scope_of(reference) != DIRECT:
+		return False
+	return company_of(reference, probe.get("reference_name")) == clinic
 
 
 def _shared_unstamped(doc) -> bool:
