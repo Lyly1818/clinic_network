@@ -349,15 +349,25 @@ def _isolated(company: str, fn, *args) -> None:
 	try:
 		with transaction.atomic("clinic_lifecycle"):
 			fn(*args)
+	except transaction.TransactionLost as lost:
+		# Rolled back in full, the transaction held only this account's step (the previous account
+		# was committed), so the job may go on; otherwise nothing more can be committed on it.
+		if not lost.rolled_back:
+			raise
+		_log_failure(company)
 	except Exception:
-		frappe.clear_document_cache("Clinic Account", company)
-		frappe.clear_messages()
-		frappe.log_error(
-			title=f"Clinic lifecycle: daily job failed for {company}",
-			reference_doctype="Clinic Account",
-			reference_name=company,
-		)
+		_log_failure(company)
 	_commit()
+
+
+def _log_failure(company: str) -> None:
+	frappe.clear_document_cache("Clinic Account", company)
+	frappe.clear_messages()
+	frappe.log_error(
+		title=f"Clinic lifecycle: daily job failed for {company}",
+		reference_doctype="Clinic Account",
+		reference_name=company,
+	)
 
 
 def _commit() -> None:

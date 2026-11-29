@@ -63,3 +63,10 @@ account not yet purged becomes **Cancelled** the same way (spec D10); an Archive
 purged stays Archived and only gets `status_since`. Each account it changed gets an event with
 source `Migration`: `Backfill` when its status is unchanged (spec D11), `Transition` for Archived →
 Cancelled; Cancelled ones also get the 90-day purge notice.
+
+`clinic_network.patches.v2_0.clinic_account_lifecycle_dates_corrections` (post model sync, after
+the patch above): for sites that ran the first version of that patch. Clears the cancellation,
+purge and archive dates of an Archived account that was purged before it was "cancelled" (only
+the first patch did that), and gives a Suspended account without `past_due_since` the Past due
+dates of a grace period ending on its `suspended_on`. Records a `Backfill` event per account it
+corrects; finds nothing on a site that ran only the fixed patch.

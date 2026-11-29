@@ -61,7 +61,7 @@ rules:
       (specs/002-clinic-account-lifecycle/contracts/lifecycle.md). Other Clinic Account fields:
       use doc.save(), or frappe.db.set_value with a literal field name.
     # Known limits (contracts/lifecycle.md): frappe.qb.update(<variable>), frappe.qb.into(...),
-    # doc.db_update(), raw SQL inside cross_clinic, a doctype name or flag name held in a variable,
+    # raw SQL inside cross_clinic, a doctype name or flag name held in a variable,
     # and copying a document's flags wholesale. ClinicAccount.db_set refuses lifecycle fields at
     # runtime, whatever the field name expression.
     paths:
@@ -117,3 +117,6 @@ rules:
       - pattern: 'frappe.new_doc("Clinic Lifecycle Event", ...)'
       - pattern: 'frappe.db.bulk_insert("Clinic Lifecycle Event", ...)'
       - pattern: '$D.db_insert(...)'
+      # db_update() skips validate and ClinicAccount.db_set: a Clinic Account saved that way
+      # keeps whatever status and dates were set on it
+      - pattern: '$D.db_update(...)'

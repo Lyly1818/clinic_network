@@ -93,6 +93,8 @@ def lifecycle_fields(doc, account):
 	frappe.db.bulk_insert("Clinic Lifecycle Event", ["name"], [["x"]])
 	# ruleid: clinic-lifecycle-fields-outside-lifecycle
 	doc.db_insert()
+	# ruleid: clinic-lifecycle-fields-outside-lifecycle
+	account.db_update()
 	# ok: clinic-lifecycle-fields-outside-lifecycle
 	frappe.get_doc("Clinic Lifecycle Event", "abc123")
 	# ok: clinic-lifecycle-fields-outside-lifecycle

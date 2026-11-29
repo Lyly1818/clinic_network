@@ -97,16 +97,23 @@ class TestAtomic(IntegrationTestCase):
 	def test_queues_started_inside_a_failed_block_work_again_afterwards(self):
 		"""If the realtime log or webhook queue was started in the block, its flush was queued with
 		it: the next message must start a new queue and queue its flush again."""
+		# start clean: no queue and no flush left over from earlier tests (they share a transaction)
 		for name in ("_realtime_log", "_webhook_queue"):
 			if hasattr(frappe.local, name):
 				delattr(frappe.local, name)
+		flushes = (flush_realtime_log, flush_webhook_execution_queue)
+		kept = [f for f in frappe.db.after_commit._functions if f not in flushes]
+		frappe.db.after_commit.reset()
+		for f in kept:
+			frappe.db.after_commit.add(f)
 		with self.assertRaises(Boom), transaction.atomic("test"):
 			queue_everything("inside")
 			raise Boom
+		self.assertNotIn(flush_webhook_execution_queue, list(frappe.db.after_commit._functions))
 		queue_everything("after")
-		flushes = list(frappe.db.after_commit._functions)
-		self.assertIn(flush_realtime_log, flushes)
-		self.assertIn(flush_webhook_execution_queue, flushes)
+		queued_now = list(frappe.db.after_commit._functions)
+		self.assertIn(flush_realtime_log, queued_now)
+		self.assertIn(flush_webhook_execution_queue, queued_now)
 		self.assertEqual((realtime("after"), webhooks("after")), (1, 1))
 
 	def test_rollback_watchers_of_the_block_run(self):

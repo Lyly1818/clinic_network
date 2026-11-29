@@ -1064,3 +1064,54 @@ class TestPatch(LifecycleTestCase):
 		self.assertEqual([(e.event, e.to_status) for e in added], [("Backfill", "Archived")])
 		self.assertFalse(lifecycle.purge_allowed(self.one))
 		self.assertFalse(patch.backfill(account(self.one)), "a second run changes nothing")
+
+
+class TestPatchCorrections(LifecycleTestCase):
+	"""For sites that ran the first version of the lifecycle-dates patch."""
+
+	def correct(self):
+		from clinic_network.patches.v2_0 import clinic_account_lifecycle_dates_corrections as patch
+
+		return patch.correct(account(self.one))
+
+	def test_purged_clinic_loses_the_dates_the_first_patch_gave_it(self):
+		as_before_the_lifecycle(
+			self.one,
+			"Archived",
+			purged_on="2026-01-15",
+			status_since="2026-11-29 01:00:00",
+			cancelled_on=today(),
+			purge_due_on=add_days(today(), 90),
+			purge_notice_30_on=add_days(today(), 60),
+			purge_notice_7_on=add_days(today(), 83),
+			archived_on=today(),
+		)
+		before = len(events(self.one))
+		self.assertTrue(self.correct())
+		doc = account(self.one)
+		self.assertEqual(str(doc.purged_on), "2026-01-15")
+		for field in lifecycle.DATE_FIELDS:
+			if field != "purged_on":
+				self.assertIsNone(doc.get(field), field)
+		self.assertEqual([e.event for e in events(self.one)[before:]], ["Backfill"])
+		self.assertFalse(self.correct(), "a second run changes nothing")
+
+	def test_suspended_clinic_gets_the_past_due_dates(self):
+		suspended_on = add_days(today(), -3)
+		as_before_the_lifecycle(
+			self.one, "Suspended", status_since="2026-11-29 01:00:00", suspended_on=suspended_on
+		)
+		self.assertTrue(self.correct())
+		doc = account(self.one)
+		self.assertEqual(getdate(doc.grace_ends_on), getdate(suspended_on))
+		self.assertEqual(getdate(doc.past_due_since), getdate(add_days(suspended_on, -14)))
+		self.assertFalse(self.correct())
+
+	def test_accounts_the_lifecycle_moved_are_left_alone(self):
+		for status in ("Suspended", "Archived"):
+			with self.subTest(status=status):
+				put_in(self.one, status)
+				if status == "Archived":
+					with freeze_time(account(self.one).purge_due_on):
+						lifecycle.mark_purged(self.one, "synthetic: purged")
+				self.assertFalse(self.correct())

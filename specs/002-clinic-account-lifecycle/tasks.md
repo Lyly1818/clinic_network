@@ -72,3 +72,11 @@ fail before the implementation.
 - [X] T034 `change_status(..., expected_from)` raises `StaleStatus` for a stale form; the form sends its status; test
 - [X] T035 Semgrep rule: `setattr` / `setdefault` / new `flags` dicts, Clinic Lifecycle Event inserts, `db_insert()`; rule tests; known limits updated
 - [X] T036 ADR-003: proposed `clinic_can()` / `clinic_status()` take no `company`; spec Q3 (sealing events) for a person
+
+## Phase 8: Review of PR #7
+
+- [X] T037 Tests first: webhooks, before_commit, rollback watchers, nesting, `Exception` only, the lost-savepoint path (in and outside a doc event, failing full rollback, failing release) in `clinic_network/tests/test_transaction.py`; daily job and `TransactionLost`
+- [X] T038 `transaction.atomic()` on Frappe's own discard logic (`truncate`/`cut`, webhook queue, rollback watchers); `TransactionLost` with manual queue resets when `rollback()` can't run; `_isolated` re-raises it unless rolled back
+- [X] T039 Semgrep rule flags `db_update()`; rule test
+- [X] T040 Patch `clinic_account_lifecycle_dates_corrections` for sites that ran the first patch; tests
+- [X] T041 ADR-003: the background-work gap, with options (no decision)

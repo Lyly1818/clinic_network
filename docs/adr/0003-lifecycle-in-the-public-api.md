@@ -52,6 +52,26 @@ clinic's subscription.
 - Until accepted, the generic enforcement treats `sign_started_notes` on its own; a clinical app
   that needs it waits for this ADR.
 
+### Open: background work isn't covered (for a person to decide)
+
+Without a `company` argument, these functions only answer for the request's clinic. Outside a
+request, `current_clinic()` is the acting user's clinic, and a scheduled job runs as
+Administrator, who belongs to none: `clinic_can()` would return True for every clinic, so a
+clinical app's scheduled job (reminders, reports) couldn't respect a Suspended or Cancelled
+clinic. Options, not chosen here:
+
+1. **Keep it request-only.** Document that a scheduled job gets no answer and must not rely on
+   one. Simplest; clinical background work then ignores suspension.
+2. **`clinic_can(capability, doc=None)`.** The clinic is taken from a record the caller already
+   holds (`doc.company`); inside a request `assert_same_clinic(doc)` applies first, so a clinical
+   app can only ask about its own clinic's records. A job asks per record it is about to act on.
+3. **Run clinical jobs in a clinic context.** A platform helper runs a job once per clinic with
+   `current_clinic()` set to it (and skips clinics that may not do the job's capability). Needs a
+   new `api` context manager and every clinical job written that way.
+4. **Restore `company=None`, but only outside a request.** Inside a request it must equal
+   `current_clinic()` or be omitted. Smallest change; a clinical app can still ask about any
+   clinic from a job.
+
 ## Amendment 1 (proposed, 005-suspension): enforcement needs no `api` change
 
 - **Status**: Proposed with `005-suspension`; `clinic_network.api` is still unchanged.

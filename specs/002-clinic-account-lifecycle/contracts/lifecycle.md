@@ -101,8 +101,12 @@ lifecycle.mark_purged(company, reason, source="Scheduler") -> Document
   undone and the error propagates. Undoing it also drops the work queued inside it to run after
   commit (`frappe.db.before_commit` / `after_commit`, so `enqueue(..., enqueue_after_commit=True)`
   jobs, and `publish_realtime(..., after_commit=True)` messages): Frappe's rollback to a savepoint
-  keeps those queues, and the caller may still commit. It returns the event, or `None` for a
-  no-op.
+  keeps those queues, and the caller may still commit. Queued webhooks are dropped too. If the
+  database transaction was lost (deadlock, lock timeout), `transition` raises
+  `clinic_network.transaction.TransactionLost` instead: the whole transaction is undone and
+  nothing it queued will run. **A listener or helper that catches errors to carry on must
+  re-raise `TransactionLost`**; the transaction can't be used again. It returns the event, or
+  `None` for a no-op.
 - `expected_from`: if given and the account isn't in that status once its row is locked,
   `transition` does nothing and returns `None`. It must be one of `STATUSES` (a typo such as
   `"Past Due"` raises rather than silently matching nothing). Pass it whenever you decide on a transition from
@@ -145,7 +149,9 @@ In this order. The listing is unlocked, so each account is re-checked under its 
 (status and date) before anything changes; each runs in its own savepoint and is **committed on
 its own**, so a failure (logged in Error Log) or a deadlock costs only that account's step, and a
 row lock is held only while that account is processed. A failed account's after-commit work is
-dropped with its step, so the commit that follows doesn't send it (nor again on each retry):
+dropped with its step, so the commit that follows doesn't send it (nor again on each retry). A
+lost transaction that was rolled back in full costs that account's step only; one that couldn't
+be rolled back stops the run (`TransactionLost`), to be retried the next day:
 
 1. Trial with `trial_ends_on` ≤ today → Past due ("Trial ended without payment").
 2. Past due with `grace_ends_on` ≤ today → Suspended ("Grace period ended").
@@ -219,11 +225,11 @@ unlock an early purge.
   `frappe.qb.update("Clinic Account")` / `DocType("Clinic Account")`; setting
   `flags.lifecycle_change` or `flags.from_lifecycle` (attribute, subscript, `setattr`,
   `setdefault`, `update(...)`, or a new `flags` dict naming them); creating a Clinic Lifecycle
-  Event (`frappe.get_doc({"doctype": ...})`, `new_doc`, `bulk_insert`); and any `db_insert()`,
-  which skips every controller check (a backdated purge notice inserted that way could unlock an
-  early purge).
+  Event (`frappe.get_doc({"doctype": ...})`, `new_doc`, `bulk_insert`); any `db_insert()`, which
+  skips every controller check (a backdated purge notice inserted that way could unlock an early
+  purge); and any `db_update()`, which skips `validate` and the `db_set` guard.
 - **Known limits** (review catches these, nothing else does): `frappe.qb.update(<variable>)`,
-  `frappe.qb.into(...)`, `doc.db_update()` called directly, a doctype or flag name held in a
+  `frappe.qb.into(...)`, a doctype or flag name held in a
   variable (`frappe.db.set_value(dt, ...)`, `setattr(doc.flags, name, ...)`), copying a document's
   `flags` wholesale, and raw SQL inside `api.cross_clinic(...)`.
 

@@ -222,7 +222,11 @@ Each is listed under "Decisions for you" in the PR.
   also drops the work queued inside it to run after commit (jobs, emails, realtime messages):
   Frappe keeps those queues on a savepoint rollback, and the caller (or the daily job) may still
   commit. The helper is `clinic_network.transaction.atomic()`, for any feature that rolls back to
-  a savepoint and carries on.
+  a savepoint and carries on. It drops the commit callbacks, realtime messages and webhooks the
+  block queued and runs its rollback watchers. If the savepoint is gone (deadlock, lock timeout),
+  the whole transaction is: it drops every queue (inside a doc event Frappe's `rollback()` only
+  warns) and raises `TransactionLost`, which catch-alls must re-raise. The daily job carries on
+  only when the transaction was rolled back in full, since it held just that account's step.
 
 ### Open questions for a person (not implemented)
 
