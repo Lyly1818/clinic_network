@@ -424,6 +424,74 @@ class TestSignInInProcess(SuspensionCase):
 				self.assertEqual(refused, "sign_in" not in allowed, f"{user} in {status}")
 
 
+# --- the request gate, in process (pages can't render on CI benches built without assets) ---------
+
+
+class TestRequestGate(SuspensionCase):
+	def gate(self, user, path, method="GET"):
+		"""What check_request does for `user` asking for `path`: ok, redirect or refused."""
+		from werkzeug.exceptions import HTTPException
+
+		saved = getattr(frappe.local, "request", None), frappe.local.form_dict
+		frappe.local.request = frappe._dict(path=path, method=method)
+		frappe.local.form_dict = frappe._dict()
+		try:
+			with set_user(user):
+				suspension.check_request()
+			return "ok"
+		except HTTPException as e:
+			return f"redirect {e.get_response().headers['Location']}"
+		except frappe.AuthenticationError:
+			return "signed out"
+		except frappe.PermissionError:
+			return "refused"
+		finally:
+			frappe.local.request, frappe.local.form_dict = saved
+			frappe.clear_messages()
+
+	def test_pages_per_status(self):
+		pages = {
+			"/clinic-export": {"sign_in"},
+			"/printview": {"sign_in", "read", "export"},
+			"/desk": {"sign_in", "read"},
+		}
+		for status, allowed in self.each_status():
+			for path, needs in pages.items():
+				outcome = self.gate(self.s.staff, path)
+				if "sign_in" not in allowed:
+					expected = "signed out"
+				elif needs <= allowed:
+					expected = "ok"
+				else:
+					expected = "redirect /clinic-export"
+				self.assertEqual(outcome, expected, f"{path} in {status}")
+
+	def test_api_calls_are_refused_not_redirected(self):
+		put_in(self.s.company, "Cancelled")
+		self.assertEqual(self.gate(self.s.staff, "/api/resource/Patient"), "refused")
+		self.assertEqual(self.gate(self.s.staff, "/desk", method="POST"), "refused")
+
+	def test_others_pass_the_gate(self):
+		put_in(self.s.company, "Archived")
+		for user in (self.f.A.staff, self.f.platform, "Administrator", "Guest"):
+			self.assertEqual(self.gate(user, "/desk"), "ok", user)
+
+	def test_export_page_offers_the_download_to_staff_only(self):
+		put_in(self.s.company, "Cancelled")
+		with patch_hooks(EXPORT_HOOK):
+			with as_user(self.s.staff):
+				staff = suspension.export_page_context()
+			with as_user(self.s.client):
+				client = suspension.export_page_context()
+		self.assertEqual(
+			staff["download_url"],
+			"/api/method/clinic_network.tests.test_suspension.synthetic_export_download",
+		)
+		self.assertEqual(staff["banner"]["kind"], "cancelled")
+		self.assertIsNone(client["download_url"])
+		self.assertEqual(client["banner"]["kind"], "notice")
+
+
 # --- banners --------------------------------------------------------------------------------------
 
 
@@ -592,7 +660,8 @@ class TestEndToEnd(EndToEndCase):
 				self.set_status(status)
 				read = self.get(f"/api/resource/Patient/{self.s.patient}")
 				self.assertEqual(read.status_code, 200 if "read" in allowed else 403, "rest read")
-				file = self.get(self.file_url)
+				# JSON errors: CI benches have no built assets, so HTML error pages can't render there
+				file = self.get(self.file_url, headers={**self.key(), "Accept": "application/json"})
 				self.assertEqual(file.status_code, 200 if "read" in allowed else 403, "private file")
 				write = self.request(
 					"put",
@@ -621,27 +690,14 @@ class TestEndToEnd(EndToEndCase):
 		desk = self.get("/desk", headers={**self.key(), "Accept": "text/html"})
 		self.assertIn(desk.status_code, (302, 303))
 		self.assertTrue(desk.headers["Location"].endswith("/clinic-export"))
-		page = self.get("/clinic-export", headers={**self.key(), "Accept": "text/html"})
-		self.assertEqual(page.status_code, 200)
 		self.assertEqual(self.get("/api/method/frappe.desk.reportview.export_query").status_code, 403)
 		self.assertEqual(self.get("/api/method/frappe.auth.get_logged_user").status_code, 200)
 
 	def test_suspended_clinic_still_exports(self):
 		self.set_status("Suspended")
 		with patch_hooks(EXPORT_HOOK):
-			self.assertEqual(
-				self.get(
-					"/api/method/clinic_network.tests.test_suspension.synthetic_export_download"
-				).status_code,
-				200,
-			)
-		self.assertEqual(
-			self.get(
-				f"/printview?doctype=Patient&name={self.s.patient}",
-				headers={**self.key(), "Accept": "text/html"},
-			).status_code,
-			200,
-		)
+			path = "/api/method/clinic_network.tests.test_suspension.synthetic_export_download"
+			self.assertEqual(self.get(path).status_code, 200)
 
 	def test_banner_ignores_a_company_argument(self):
 		self.set_status("Suspended")
