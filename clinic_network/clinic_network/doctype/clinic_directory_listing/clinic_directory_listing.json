@@ -31,7 +31,7 @@
   },
   {
    "default": "0",
-   "description": "Show this clinic in the public directory (only while the clinic is in Trial or Active).",
+   "description": "Show this clinic in the public directory (only while the clinic is in Trial or Active). Only the clinic's own Clinic Admin can turn this on.",
    "fieldname": "listed",
    "fieldtype": "Check",
    "label": "Show in Directory",
@@ -82,7 +82,8 @@
   {
    "fieldname": "providers_section",
    "fieldtype": "Section Break",
-   "label": "Providers"
+   "label": "Providers",
+   "description": "Propose providers here. A provider is shown only after they consent themselves, on their Directory consent page (/directory-consent)."
   },
   {
    "fieldname": "providers",
@@ -92,7 +93,7 @@
   }
  ],
  "links": [],
- "modified": "2026-11-29 00:00:00.000000",
+ "modified": "2026-11-29 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Directory Listing",

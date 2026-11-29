@@ -4,20 +4,36 @@ The only Guest read of clinic data in the app. It reads an explicit field allow-
 a permission-checked or wildcard read, builds a projection with exactly CLINIC_KEYS and
 PROVIDER_KEYS, and caches it. The lifecycle status is read live on every call, so a clinic leaves
 the directory the moment it stops being Trial or Active.
+
+A provider is published only with their own consent (FR-008): the clinic proposes a row, and the
+practitioner's linked user (Healthcare Practitioner.user_id), staff of that clinic only, consents
+to the exact public name and specialty from their consent page. They can withdraw at any time.
 """
 
+from contextlib import suppress
 from urllib.parse import urlparse
 
 import frappe
+import redis
 from frappe import _
+from frappe.utils import now_datetime
 
-from clinic_network import api, lifecycle
+from clinic_network import api, domains, lifecycle, tenancy
 
 LISTING = "Clinic Directory Listing"
 PROVIDER = "Clinic Directory Provider"
+CONSENT = "Clinic Directory Consent"
+PRACTITIONER = "Healthcare Practitioner"
+ADMIN_ROLE = "Clinic Admin"
+GIVEN, WITHDRAWN, SUPERSEDED = "Given", "Withdrawn", "Superseded"
 LISTED_STATUSES = (lifecycle.TRIAL, lifecycle.ACTIVE)
+
 CACHE_KEY = "clinic_network:directory"
-CACHE_SECONDS = 600
+GENERATION_KEY = "clinic_network:directory:generation"
+LOCK_KEY = "clinic_network:directory:rebuild"
+CACHE_SECONDS = 600  # backstop for changes made without document hooks
+LOCK_SECONDS = 30  # a crashed rebuild frees the lock after this
+LOCK_WAIT_SECONDS = 5  # then rebuild without the lock rather than keep a visitor waiting
 
 CLINIC_KEYS = ("booking_link", "languages", "location", "name", "providers", "specialty", "virtual")
 PROVIDER_KEYS = ("booking_link", "languages", "location", "name", "specialty", "virtual")
@@ -33,8 +49,18 @@ LISTING_FIELDS = [
 	"languages",
 	"booking_link",
 ]
-PROVIDER_FIELDS = ["parent", "practitioner", "specialty", "location", "virtual", "languages", "booking_link"]
-PRACTITIONER_FIELDS = ["name", "company", "practitioner_name", "department"]
+PROVIDER_FIELDS = [
+	"parent",
+	"practitioner",
+	"display_name",
+	"specialty",
+	"location",
+	"virtual",
+	"languages",
+	"booking_link",
+]
+PRACTITIONER_FIELDS = ["name", "company", "practitioner_name", "user_id"]
+CONSENT_FIELDS = ["company", "practitioner", "user", "published_name", "published_specialty"]
 
 
 # --- values ----------------------------------------------------------------------------------------
@@ -69,12 +95,80 @@ def _link(value: str | None) -> str | None:
 	return value.strip() if is_https_url(value) else None  # checked again: never render another scheme
 
 
+def provider_name(row, practitioner_name: str | None) -> str | None:
+	"""The provider's public name: the row's Public Name, else the practitioner's name."""
+	return (row.get("display_name") or "").strip() or practitioner_name or None
+
+
+def provider_specialty(row) -> str | None:
+	return (row.get("specialty") or "").strip() or None
+
+
+def consent_covers(consent, name: str | None, specialty: str | None) -> bool:
+	"""A consent covers a row while its public name and specialty are the ones consented to."""
+	return (consent.published_name or "") == (name or "") and (consent.published_specialty or "") == (
+		specialty or ""
+	)
+
+
+# --- who may publish ---------------------------------------------------------------------------------
+
+
+def check_may_list(doc) -> None:
+	"""Clinic Directory Listing validate: only the clinic's own Clinic Admin turns `listed` on.
+	System Manager and Administrator (access class `all`) can't publish a clinic, nor can anyone
+	inside a cross_clinic block; anyone with write can still turn it off."""
+	if not doc.listed:
+		return
+	if not doc.is_new() and frappe.db.get_value(LISTING, doc.name, "listed"):
+		return  # already on: editing a listed clinic's text isn't publishing it
+	kind, clinic = tenancy.access()
+	if kind != tenancy.CLINIC or clinic != doc.company or ADMIN_ROLE not in frappe.get_roles():
+		frappe.throw(
+			_("Only the clinic's own Clinic Admin can show the clinic in the directory."),
+			frappe.PermissionError,
+		)
+
+
+def fill_provider_specialty(row) -> None:
+	"""An empty specialty is filled from the practitioner's Medical Department on save, so what is
+	published is on the row, visible and editable (and covered by the provider's consent)."""
+	if not provider_specialty(row) and row.practitioner:
+		row.specialty = frappe.db.get_value(PRACTITIONER, row.practitioner, "department") or None
+
+
 # --- build (cached) --------------------------------------------------------------------------------
 
 
+def _staff_only_of(users: set[str], company_of: dict[str, str]) -> set[str]:
+	"""Users that are enabled staff (a Company User Permission) of their clinic and of no other
+	clinic, and are linked to exactly one practitioner. Runs inside the build's cross_clinic block."""
+	if not users:
+		return set()
+	enabled = set(frappe.get_all("User", filters={"name": ["in", list(users)], "enabled": 1}, pluck="name"))
+	staff: dict[str, set[str]] = {}
+	for p in frappe.get_all(
+		"User Permission",
+		filters={"user": ["in", list(users)], "allow": "Company"},
+		fields=["user", "for_value"],
+	):
+		staff.setdefault(p.user, set()).add(p.for_value)
+	links: dict[str, int] = {}
+	for user in frappe.get_all(PRACTITIONER, filters={"user_id": ["in", list(users)]}, pluck="user_id"):
+		links[user] = links.get(user, 0) + 1
+	return {
+		user
+		for user in users & enabled
+		if company_of[user] in staff.get(user, ())
+		and tenancy.user_clinics(user) == {company_of[user]}
+		and links.get(user) == 1
+	}
+
+
 def _build() -> list[dict]:
-	"""Opted-in clinics with their opted-in, Active providers, from the allow-listed fields. Spans
-	clinics by nature, so it runs inside a logged cross_clinic block (once per rebuild)."""
+	"""Opted-in clinics with their proposed, consented, Active providers, from the allow-listed
+	fields. Spans clinics by nature, so it runs inside a logged cross_clinic block (once per
+	rebuild)."""
 	with api.cross_clinic("Public directory: build the list of opted-in clinics and providers"):
 		listings = frappe.get_all(LISTING, filters={"listed": 1}, fields=LISTING_FIELDS)
 		rows = frappe.get_all(
@@ -90,11 +184,22 @@ def _build() -> list[dict]:
 		practitioners = {
 			p.name: p
 			for p in frappe.get_all(
-				"Healthcare Practitioner",
+				PRACTITIONER,
 				filters={"name": ["in", [r.practitioner for r in rows] or [""]], "status": "Active"},
 				fields=PRACTITIONER_FIELDS,
 			)
 		}
+		consents = {}
+		for c in frappe.get_all(
+			CONSENT,
+			filters={"status": GIVEN, "practitioner": ["in", list(practitioners) or [""]]},
+			fields=CONSENT_FIELDS,
+			order_by="consented_on desc, creation desc",
+		):
+			consents.setdefault((c.company, c.practitioner), c)  # the latest one
+		consenting = _staff_only_of(
+			{c.user for c in consents.values()}, {c.user: c.company for c in consents.values()}
+		)
 	built = []
 	for listing in listings:
 		clinic = {
@@ -110,10 +215,20 @@ def _build() -> list[dict]:
 			practitioner = practitioners.get(row.practitioner)
 			if row.parent != listing.name or not practitioner or practitioner.company != listing.company:
 				continue
+			consent = consents.get((listing.company, practitioner.name))
+			name, specialty = provider_name(row, practitioner.practitioner_name), provider_specialty(row)
+			if (
+				not consent
+				or not practitioner.user_id
+				or consent.user != practitioner.user_id  # the link moved to another account
+				or consent.user not in consenting
+				or not consent_covers(consent, name, specialty)  # changed since: needs fresh consent
+			):
+				continue
 			providers.append(
 				{
-					"name": practitioner.practitioner_name,
-					"specialty": row.specialty or practitioner.department or clinic["specialty"],
+					"name": name,
+					"specialty": specialty,
 					"location": row.location or clinic["location"],
 					"virtual": bool(row.virtual),
 					"languages": _languages(row.languages) or clinic["languages"],
@@ -127,28 +242,81 @@ def _build() -> list[dict]:
 	return built
 
 
+def _generation() -> int | None:
+	"""The cache generation, bumped on every change after it commits. None: Redis is unreachable
+	(nothing is cached then)."""
+	try:
+		key = frappe.cache.make_key(GENERATION_KEY)  # per site
+		# A raw read of the INCR counter: get_value would unpickle it.
+		value = frappe.cache.get(key)  # nosemgrep: frappe-cache-breaks-multitenancy
+		return int(value or 0)
+	except redis.exceptions.RedisError:
+		return None
+
+
+def _cached_for(generation: int | None) -> list[dict] | None:
+	"""The cached build if it was built at `generation`. A build started before a change committed
+	carries the older generation, so it is never served after the change (the rebuild race)."""
+	if generation is None:
+		return None
+	cached = frappe.cache.get_value(CACHE_KEY, expires=True, use_local_cache=False)
+	if isinstance(cached, dict) and cached.get("generation") == generation:
+		return cached["built"]
+	return None
+
+
 def _cached() -> list[dict]:
-	built = frappe.cache.get_value(CACHE_KEY, expires=True)
-	if built is None:
+	built = _cached_for(_generation())
+	if built is not None:
+		return built
+	# One rebuild at a time (one Cross Clinic Access Log row, not one per waiting visitor)
+	lock = frappe.cache.lock(
+		frappe.cache.make_key(LOCK_KEY), timeout=LOCK_SECONDS, blocking_timeout=LOCK_WAIT_SECONDS
+	)
+	try:
+		locked = lock.acquire()
+	except redis.exceptions.RedisError:
+		locked = False
+	try:
+		generation = _generation()  # read before the build: a change committing during it bumps it
+		if locked and (built := _cached_for(generation)) is not None:
+			return built  # built by the visitor we waited for
 		built = _build()
-		frappe.cache.set_value(CACHE_KEY, built, expires_in_sec=CACHE_SECONDS)
-	return built
+		if generation is not None:
+			frappe.cache.set_value(
+				CACHE_KEY, {"generation": generation, "built": built}, expires_in_sec=CACHE_SECONDS
+			)
+		return built
+	finally:
+		if locked:
+			with suppress(redis.exceptions.RedisError):
+				lock.release()
 
 
-def _drop_cache():
+def _invalidate():
+	with suppress(redis.exceptions.RedisError):
+		frappe.cache.incr(frappe.cache.make_key(GENERATION_KEY))
 	frappe.cache.delete_value(CACHE_KEY)
 
 
 def clear_cache(doc=None, method=None):
-	"""doc_events: drop the cache now, and again when the transaction ends (as
-	tenancy.clear_domain_cache), so neither a rolled-back nor a not-yet-committed change sticks."""
-	_drop_cache()
+	"""doc_events: invalidate now, and again when the transaction ends. The bump after commit is
+	what matters: a rebuild that read the data before the commit is tagged with an older
+	generation and is never served (a withdrawal can't be undone by a racing rebuild)."""
+	_invalidate()
 	if getattr(frappe.local, "db", None):
-		frappe.db.after_commit.add(_drop_cache)
-		frappe.db.after_rollback.add(_drop_cache)
+		frappe.db.after_commit.add(_invalidate)
+		frappe.db.after_rollback.add(_invalidate)
 
 
 # --- public view -----------------------------------------------------------------------------------
+
+
+def on_platform_host() -> bool:
+	"""The request is on the configured platform domain itself (not a clinic's domain, nor any other
+	host pointed at the site, such as a custom domain still waiting for verification)."""
+	base = domains.platform_domain()
+	return bool(base) and tenancy.normalise_host(frappe.local.request.host) == base
 
 
 def _matches(entry: dict, q: str) -> bool:
@@ -160,7 +328,7 @@ def _matches(entry: dict, q: str) -> bool:
 
 def public_entries(q: str | None = None, virtual: bool = False) -> list[dict]:
 	"""The directory as the public may read it: listed clinics in Trial or Active (status read now),
-	each with exactly CLINIC_KEYS, its providers with exactly PROVIDER_KEYS."""
+	each with exactly CLINIC_KEYS, its consented providers with exactly PROVIDER_KEYS."""
 	entries = []
 	for built in _cached():
 		if lifecycle.status_of(built["company"]) not in LISTED_STATUSES:
@@ -174,3 +342,178 @@ def public_entries(q: str | None = None, virtual: bool = False) -> list[dict]:
 			continue
 		entries.append(entry)
 	return entries
+
+
+# --- the practitioner's consent ------------------------------------------------------------------------
+
+
+def _refuse():
+	# One message for every reason: it never says whether a listing or a practitioner exists.
+	frappe.throw(_("There is no directory listing for you to consent to."), frappe.PermissionError)
+
+
+def proposal_for(user: str | None = None) -> frappe._dict | None:
+	"""What the clinic proposes to publish about `user` (default: the session user), or None.
+	Only for the practitioner's own linked user, staff of that one clinic, on that clinic's address;
+	never for a platform user, System Manager or Administrator (their access class isn't `clinic`)."""
+	user = user or frappe.session.user
+	kind, clinic = tenancy.access(user)
+	if kind != tenancy.CLINIC:
+		return None
+	if tenancy.in_request() and tenancy.request_clinic() != clinic:
+		return None
+	if not frappe.db.exists("User Permission", {"user": user, "allow": "Company", "for_value": clinic}):
+		return None  # a portal patient, not staff
+	linked = frappe.get_all(
+		PRACTITIONER,
+		filters={"user_id": user},
+		fields=["name", "company", "practitioner_name", "status"],
+		limit=2,
+	)
+	if len(linked) != 1 or linked[0].company != clinic or linked[0].status != "Active":
+		return None
+	practitioner = linked[0]
+	listing = frappe.db.get_value(
+		LISTING,
+		{"company": clinic},
+		["name", "display_name", "location", "virtual", "languages", "booking_link"],
+		as_dict=True,
+	)
+	if not listing:
+		return None
+	rows = frappe.get_all(
+		PROVIDER,
+		filters={
+			"parenttype": LISTING,
+			"parent": listing.name,
+			"practitioner": practitioner.name,
+			"listed": 1,
+		},
+		fields=PROVIDER_FIELDS,
+		limit=1,
+	)
+	if not rows:
+		return None
+	row = rows[0]
+	proposal = frappe._dict(
+		company=clinic,
+		practitioner=practitioner.name,
+		user=user,
+		clinic_name=listing.display_name,
+		name=provider_name(row, practitioner.practitioner_name),
+		specialty=provider_specialty(row),
+		location=row.location or listing.location or None,
+		virtual=bool(row.virtual),
+		languages=_languages(row.languages) or _languages(listing.languages),
+		booking_link=_link(row.booking_link) or _link(listing.booking_link),
+	)
+	proposal.consent_text = consent_text(proposal)
+	proposal.consent = current_consent(clinic, practitioner.name)
+	proposal.covered = bool(
+		proposal.consent
+		and proposal.consent.user == user
+		and consent_covers(proposal.consent, proposal.name, proposal.specialty)
+	)
+	return proposal
+
+
+def current_consent(company: str, practitioner: str):
+	consents = frappe.get_all(
+		CONSENT,
+		filters={"company": company, "practitioner": practitioner, "status": GIVEN},
+		fields=["name", "user", "consented_on", *CONSENT_FIELDS[3:]],
+		order_by="consented_on desc, creation desc",
+		limit=1,
+	)
+	return consents[0] if consents else None
+
+
+def consent_text(p) -> str:
+	"""The text the practitioner reads and agrees to; stored with their consent, word for word."""
+	none = _("(none)")
+	lines = [
+		_(
+			"I agree that {0} lists me in the public directory of this platform. Anyone on the internet "
+			"can read it, and it shows that I work at {0}."
+		).format(p.clinic_name),
+		"",
+		_("What will be shown:"),
+		_("Name: {0}").format(p.name or none),
+		_("Specialty: {0}").format(p.specialty or none),
+		_("Location: {0}").format(p.location or none),
+		_("Virtual sessions: {0}").format(_("Yes") if p.virtual else _("No")),
+		_("Languages: {0}").format(", ".join(p.languages) or none),
+		_("Booking link: {0}").format(p.booking_link or none),
+		"",
+		_(
+			"This consent covers the name and specialty above: if {0} changes either, I am taken off "
+			"the directory until I agree again. The location, Virtual, languages and booking link are "
+			"set by {0} and may change without asking me again."
+		).format(p.clinic_name),
+		"",
+		_(
+			"I can withdraw this consent at any time from my directory consent page; my entry then "
+			"leaves the directory at once."
+		),
+	]
+	return "\n".join(lines)
+
+
+def _end(name: str, status: str, user: str) -> None:
+	doc = frappe.get_doc(CONSENT, name)
+	doc.status = status
+	doc.ended_on = now_datetime()
+	doc.ended_by = user
+	doc.flags.directory_consent = True
+	# Written for the practitioner, who holds no permission on the DocType (nobody does: the
+	# controller refuses any other write).
+	doc.save(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+
+
+@frappe.whitelist(methods=["POST"])
+def give_consent() -> dict:
+	"""The session user consents to what their clinic proposes about them (proposal_for)."""
+	proposal = proposal_for()
+	if not proposal:
+		_refuse()
+	if proposal.covered:
+		return {"consented": True}
+	for name in frappe.get_all(
+		CONSENT,
+		filters={"company": proposal.company, "practitioner": proposal.practitioner, "status": GIVEN},
+		pluck="name",
+	):
+		_end(name, SUPERSEDED, proposal.user)
+	doc = frappe.get_doc(
+		{
+			"doctype": CONSENT,
+			"company": proposal.company,
+			"practitioner": proposal.practitioner,
+			"user": proposal.user,
+			"status": GIVEN,
+			"consented_on": now_datetime(),
+			"clinic_name": proposal.clinic_name,
+			"published_name": proposal.name,
+			"published_specialty": proposal.specialty,
+			"consent_text": proposal.consent_text,
+		}
+	)
+	doc.flags.directory_consent = True
+	# The practitioner's own record, written for them (no role may create it; see the controller).
+	doc.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	return {"consented": True}
+
+
+@frappe.whitelist(methods=["POST"])
+def withdraw_consent() -> dict:
+	"""The session user withdraws every consent they gave. Works whatever the clinic's status (a
+	Suspended clinic can't write, but a withdrawal must always be possible), so the write runs in a
+	logged cross_clinic block; it only ever ends the caller's own consents."""
+	user = frappe.session.user
+	if user in (None, "", "Guest"):
+		_refuse()
+	with api.cross_clinic("Directory: a practitioner withdraws their own consent"):
+		names = frappe.get_all(CONSENT, filters={"user": user, "status": GIVEN}, pluck="name")
+		for name in names:
+			_end(name, WITHDRAWN, user)
+	return {"withdrawn": len(names)}

@@ -20,8 +20,10 @@ from clinic_network.tests.test_tenancy import EndToEndCase
 
 LISTING = "Clinic Directory Listing"
 PROVIDER = "Clinic Directory Provider"
+CONSENT = "Clinic Directory Consent"
 ADMIN_ROLE = "Clinic Admin"
-PLATFORM_HOST = "platform.test"  # no Clinic Domain: the platform's address
+PLATFORM_HOST = "platform.test"  # Clinic Provisioning Settings.platform_domain in these tests
+PRACTITIONER_ROLES = ["Physician"]
 LISTED_STATUSES = {"Trial", "Active"}  # card B2, copied
 CLINIC_KEYS = {"name", "specialty", "location", "virtual", "languages", "booking_link", "providers"}
 PROVIDER_KEYS = {"name", "specialty", "location", "virtual", "languages", "booking_link"}
@@ -51,29 +53,77 @@ def directory():
 	return directory
 
 
-def set_listing(company: str, display_name: str, providers=(), listed: int = 1, **values):
-	"""Replace the clinic's listing (as Administrator). `providers`: (practitioner, listed) pairs
-	or dicts of row values."""
+def practitioner_user(practitioner: str, company: str) -> str:
+	"""The practitioner's own account: staff of `company` only, linked through user_id."""
+	user = make_user(f"dir-{frappe.scrub(practitioner)}@practitioners.test", PRACTITIONER_ROLES)
+	grant_clinic(user, company)
+	frappe.db.set_value("Healthcare Practitioner", practitioner, "user_id", user)
+	frappe.clear_document_cache("Healthcare Practitioner", practitioner)
+	tenancy.clear_membership_cache()
+	return user
+
+
+def give_consent(practitioner: str, company: str) -> str:
+	"""Consent as the practitioner's own user, through the real endpoint."""
+	user = practitioner_user(practitioner, company)
+	with as_user(user):
+		directory().give_consent()
+	return user
+
+
+def withdraw_consent(user: str) -> dict:
+	with as_user(user):
+		return directory().withdraw_consent()
+
+
+def set_listing(
+	company: str, display_name: str, providers=(), listed: int = 1, consent: bool = True, **values
+):
+	"""Replace the clinic's listing. `providers`: (practitioner, listed) pairs or dicts of row
+	values. The listing is inserted as Administrator, who can't turn `listed` on (only the clinic's
+	Clinic Admin can; TestWhoPublishes), so it is ticked past the controller here. With `consent`,
+	every proposed provider then consents as their own user."""
 	frappe.db.delete(PROVIDER, {"parent": company, "parenttype": LISTING})
 	frappe.db.delete(LISTING, {"company": company})
+	frappe.db.delete(CONSENT, {"company": company})
 	rows = [p if isinstance(p, dict) else {"practitioner": p[0], "listed": p[1]} for p in providers]
 	doc = frappe.get_doc(
 		{
 			"doctype": LISTING,
 			"company": company,
-			"listed": listed,
+			"listed": 0,
 			"display_name": display_name,
 			"providers": rows,
 			**values,
 		}
 	).insert()
+	if listed:
+		frappe.db.set_value(LISTING, doc.name, "listed", 1, update_modified=False)
+		doc.listed = 1
+	directory().clear_cache()
+	if consent:
+		for row in doc.providers:
+			if row.listed:
+				give_consent(row.practitioner, company)
 	return doc
 
 
 def drop_listing(company: str):
 	frappe.db.delete(PROVIDER, {"parent": company, "parenttype": LISTING})
 	frappe.db.delete(LISTING, {"company": company})
+	frappe.db.delete(CONSENT, {"company": company})
+	frappe.db.set_value(
+		"Healthcare Practitioner",
+		{"company": company, "user_id": ["like", "dir-%@practitioners.test"]},
+		"user_id",
+		None,
+	)
 	directory().clear_cache()
+
+
+def on_platform_domain(domain: str = PLATFORM_HOST):
+	"""Clinic Provisioning Settings.platform_domain (patched: the settings are shared by other tests)."""
+	return patch("clinic_network.domains.platform_domain", return_value=domain)
 
 
 def without_built_assets():
@@ -82,13 +132,15 @@ def without_built_assets():
 	return patch("frappe.utils.get_assets_json", return_value={})
 
 
-def render(host: str = PLATFORM_HOST, **query) -> tuple[int, str]:
-	"""GET /directory as Guest on `host`, in-process (same transaction as the test)."""
+def render(
+	host: str = PLATFORM_HOST, path: str = "/directory", user: str = "Guest", **query
+) -> tuple[int, str]:
+	"""GET `path` as `user` on `host`, in-process (same transaction as the test)."""
 	from frappe.website.serve import get_response
 
 	previous = getattr(frappe.local, "request", None), frappe.local.form_dict
-	with as_user("Guest"), without_built_assets():
-		set_request(method="GET", path="/directory", headers={"Host": host}, query_string=query)
+	with as_user(user), without_built_assets():
+		set_request(method="GET", path=path, headers={"Host": host}, query_string=query)
 		frappe.local.form_dict = frappe._dict(query)
 		tenancy.resolve_clinic()
 		try:
@@ -130,6 +182,9 @@ class DirectoryCase(IntegrationTestCase):
 		cls.a2 = practitioner("Directory Second A", cls.f.A.company, department=cls.dept)
 
 	def setUp(self):
+		patcher = on_platform_domain()
+		patcher.start()
+		self.addCleanup(patcher.stop)
 		directory().clear_cache()
 
 	def tearDown(self):
@@ -173,7 +228,7 @@ class TestNoLeak(DirectoryCase):
 			markers = self.fill_markers(
 				"Healthcare Practitioner",
 				a.practitioner,
-				keep={"practitioner_name", "department", "status", "company", "naming_series"},
+				keep={"practitioner_name", "department", "status", "company", "naming_series", "user_id"},
 				tag="hp",
 			)
 			markers += self.fill_markers("Company", a.company, keep=set(), tag="co")
@@ -222,8 +277,10 @@ class TestNoLeak(DirectoryCase):
 		set_listing(a.company, "Guest Clinic", [(a.practitioner, 1)])
 		import frappe.client
 
+		consent = frappe.get_all(CONSENT, filters={"company": a.company}, pluck="name")[0]
 		for doctype, name in (
 			(LISTING, a.company),
+			(CONSENT, consent),
 			("Healthcare Practitioner", a.practitioner),
 			("Company", a.company),
 		):
@@ -383,6 +440,7 @@ class TestOptIn(DirectoryCase):
 			languages="english,  French ,",
 			booking_link="https://clinic.example.test",
 		)
+		self.assertEqual(frappe.get_doc(LISTING, a.company).providers[0].specialty, self.dept)  # visible
 		[entry] = directory().public_entries()
 		self.assertEqual(entry["languages"], ["English", "French"])
 		self.assertFalse(entry["virtual"])
@@ -474,6 +532,8 @@ class TestPageEndToEnd(EndToEndCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
+		cls.platform_domain = on_platform_domain()
+		cls.platform_domain.start()
 		set_listing(cls.f.A.company, "End To End Clinic", [(cls.f.A.practitioner, 1)])
 		directory().clear_cache()
 		frappe.db.commit()  # the test client runs on its own connection
@@ -482,6 +542,7 @@ class TestPageEndToEnd(EndToEndCase):
 	def tearDownClass(cls):
 		drop_listing(cls.f.A.company)
 		frappe.db.commit()
+		cls.platform_domain.stop()
 		super().tearDownClass()
 
 	def test_page_on_the_platform_host(self):
@@ -489,8 +550,9 @@ class TestPageEndToEnd(EndToEndCase):
 		self.assertEqual(response.status_code, 200)
 		self.assertIn("End To End Clinic", response.get_data(as_text=True))
 
-	def test_no_page_on_a_clinic_host(self):
-		for host in (self.f.A.domain, self.f.B.domain):
+	def test_no_page_on_a_clinic_host_or_any_other_host(self):
+		# a clinic's domain, and a host that is neither (an unverified custom domain pointed at us)
+		for host in (self.f.A.domain, self.f.B.domain, "unverified-clinic.example.test"):
 			with self.subTest(host=host):
 				response = self.request("get", "/directory", host)
 				self.assertEqual(response.status_code, 404)
@@ -524,3 +586,310 @@ class TestNotInSearchIndex(DirectoryCase):
 
 		routes = {r.strip("/") for r in get_static_pages_from_all_apps()}
 		self.assertFalse({r for r in routes if r.startswith("directory")}, routes)
+
+
+# --- FR-008: the practitioner's own consent ---------------------------------------------------------
+
+
+class TestConsent(DirectoryCase):
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.admin_a = make_user("directory-admin-a@clinic-a.test", [ADMIN_ROLE])
+		grant_clinic(cls.admin_a, cls.f.A.company)
+		cls.platform_sm = make_user("directory-sm@platform.test", ["System Manager"])
+		tenancy.clear_membership_cache()
+
+	def setUp(self):
+		super().setUp()
+		frappe.db.set_value("Healthcare Practitioner", self.a2, {"status": "Active", "department": self.dept})
+
+	def propose(self, consent=False, **row):
+		return set_listing(
+			self.f.A.company,
+			"Consent Clinic",
+			[{"practitioner": self.a2, "listed": 1, **row}],
+			consent=consent,
+		)
+
+	def listed(self) -> list[str]:
+		return provider_names(directory().public_entries())
+
+	def test_no_consent_not_listed(self):
+		self.propose()
+		self.assertIn("Consent Clinic", names(directory().public_entries()))
+		self.assertNotIn("Directory Second A", self.listed())
+		self.assertNotIn("Directory Second A", render()[1])
+
+	def test_consent_lists_and_is_recorded(self):
+		self.propose(display_name="Dr Second")
+		user = give_consent(self.a2, self.f.A.company)
+		self.assertIn("Dr Second", self.listed())
+		self.assertIn("Dr Second", render()[1])
+		[consent] = frappe.get_all(CONSENT, filters={"practitioner": self.a2}, fields=["*"])
+		self.assertEqual((consent.user, consent.status, consent.company), (user, "Given", self.f.A.company))
+		self.assertTrue(consent.consented_on)
+		self.assertEqual((consent.published_name, consent.published_specialty), ("Dr Second", self.dept))
+		for shown in ("Dr Second", self.dept, "Consent Clinic", "withdraw"):
+			self.assertIn(shown, consent.consent_text)
+
+	def test_withdrawal_on_a_warm_cache_is_gone_at_once(self):
+		self.propose()
+		user = give_consent(self.a2, self.f.A.company)
+		self.assertIn("Directory Second A", self.listed())  # the cache is warm now
+		self.assertIn("Directory Second A", render()[1])
+		self.assertEqual(withdraw_consent(user), {"withdrawn": 1})
+		self.assertNotIn("Directory Second A", self.listed())  # no manual cache drop
+		self.assertNotIn("Directory Second A", render()[1])
+		[consent] = frappe.get_all(CONSENT, filters={"practitioner": self.a2}, fields=["*"])
+		self.assertEqual((consent.status, consent.ended_by), ("Withdrawn", user))
+		self.assertTrue(consent.ended_on)
+
+	def test_withdrawal_works_while_the_clinic_is_suspended(self):
+		s = make_clinic_s()
+		set_listing(s.company, "Clinic S Public", [(s.practitioner, 1)])
+		user = frappe.db.get_value("Healthcare Practitioner", s.practitioner, "user_id")
+		try:
+			put_in(s.company, "Suspended")
+			self.assertEqual(withdraw_consent(user), {"withdrawn": 1})
+			put_in(s.company, "Active")
+			self.assertNotIn("Practitioner S", provider_names(directory().public_entries()))
+		finally:
+			put_in(s.company, "Active")
+			drop_listing(s.company)
+
+	def test_the_clinic_admin_cant_consent(self):
+		self.propose()
+		practitioner_user(self.a2, self.f.A.company)  # linked to someone else
+		with as_user(self.admin_a), self.assertRaises(frappe.PermissionError):
+			directory().give_consent()
+		with as_user(self.admin_a), self.assertRaises(frappe.PermissionError):
+			self.forge_consent()
+		self.assertNotIn("Directory Second A", self.listed())
+
+	def test_a_platform_system_manager_or_administrator_cant_consent(self):
+		self.propose()
+		practitioner_user(self.a2, self.f.A.company)
+		self.assertEqual(tenancy.access(self.platform_sm)[0], tenancy.ALL)
+		for user in (self.platform_sm, "Administrator"):
+			with self.subTest(user=user):
+				with as_user(user), self.assertRaises(frappe.PermissionError):
+					directory().give_consent()
+				with as_user(user), self.assertRaises(frappe.PermissionError):
+					self.forge_consent()
+		self.assertNotIn("Directory Second A", self.listed())
+
+	def forge_consent(self):
+		frappe.get_doc(
+			{
+				"doctype": CONSENT,
+				"company": self.f.A.company,
+				"practitioner": self.a2,
+				"user": frappe.db.get_value("Healthcare Practitioner", self.a2, "user_id"),
+				"status": "Given",
+				"consented_on": frappe.utils.now_datetime(),
+				"published_name": "Directory Second A",
+				"published_specialty": self.dept,
+				"consent_text": "forged",
+			}
+		).insert()
+
+	def test_nobody_can_edit_a_consent(self):
+		self.propose()
+		give_consent(self.a2, self.f.A.company)
+		doc = frappe.get_doc(
+			CONSENT, frappe.get_all(CONSENT, filters={"practitioner": self.a2}, pluck="name")[0]
+		)
+		doc.published_specialty = "Something else"
+		with self.assertRaises(frappe.PermissionError):
+			doc.save()  # as Administrator
+		self.assertFalse(frappe.has_permission(CONSENT, "write", user=self.admin_a))
+		self.assertFalse(frappe.has_permission(CONSENT, "create", user=self.admin_a))
+		self.assertFalse(frappe.has_permission(CONSENT, "delete", user=self.admin_a))
+
+	def test_a_practitioner_without_a_linked_user_cant_be_listed(self):
+		frappe.db.set_value("Healthcare Practitioner", self.a2, "user_id", None)
+		self.propose()
+		self.assertNotIn("Directory Second A", self.listed())
+		# a consent given while linked stops counting once the link is removed or moved
+		user = give_consent(self.a2, self.f.A.company)
+		self.assertIn("Directory Second A", self.listed())
+		other = make_user("dir-other-account@practitioners.test", PRACTITIONER_ROLES)
+		grant_clinic(other, self.f.A.company)
+		for linked in (None, other):
+			with self.subTest(linked=linked):
+				doc = frappe.get_doc("Healthcare Practitioner", self.a2)
+				doc.user_id = linked
+				doc.save()  # a normal save drops the cache
+				self.assertNotIn("Directory Second A", self.listed())
+		frappe.db.set_value("Healthcare Practitioner", self.a2, "user_id", user)
+
+	def test_the_consenting_user_must_be_staff_of_that_clinic_only(self):
+		self.propose()
+		user = give_consent(self.a2, self.f.A.company)
+		self.assertIn("Directory Second A", self.listed())
+		# now staff of two clinics: refused on save (tenancy.validate_user_permission), so written past
+		# it, without document hooks (so the cache is dropped by hand)
+		frappe.get_doc(
+			{"doctype": "User Permission", "user": user, "allow": "Company", "for_value": self.f.B.company}
+		).db_insert()
+		try:
+			tenancy.clear_membership_cache()
+			directory().clear_cache()
+			self.assertNotIn("Directory Second A", self.listed())
+			with as_user(user), self.assertRaises(frappe.PermissionError):
+				directory().give_consent()
+		finally:
+			frappe.db.delete("User Permission", {"user": user, "for_value": self.f.B.company})
+			tenancy.clear_membership_cache()
+
+	def test_changing_the_name_or_specialty_needs_fresh_consent(self):
+		listing = self.propose()
+		user = give_consent(self.a2, self.f.A.company)
+		self.assertIn("Directory Second A", self.listed())
+		for field, value in (("specialty", "Addiction"), ("display_name", "Dr Renamed")):
+			with self.subTest(field=field):
+				listing.reload()
+				listing.providers[0].set(field, value)
+				listing.save()
+				self.assertEqual(self.listed(), [])
+				with as_user(user):
+					self.assertFalse(directory().proposal_for().covered)
+					directory().give_consent()
+				self.assertEqual(len(self.listed()), 1)
+		statuses = frappe.get_all(CONSENT, filters={"practitioner": self.a2}, pluck="status")
+		self.assertEqual(sorted(statuses), ["Given", "Superseded", "Superseded"])
+		# the clinic's own location and languages are not covered: changing them asks for nothing
+		listing.reload()
+		listing.location = "Elsewhere"
+		listing.save()
+		self.assertEqual(directory().public_entries()[0]["providers"][0]["location"], "Elsewhere")
+
+	def test_the_consent_page_on_the_clinic_host(self):
+		self.propose()
+		user = practitioner_user(self.a2, self.f.A.company)
+		status, html = render(self.f.A.domain, "/directory-consent", user)
+		self.assertEqual(status, 200)
+		self.assertIn("I agree", html)
+		self.assertIn("Directory Second A", html)
+		self.assertEqual(render(PLATFORM_HOST, "/directory-consent", user)[0], 404)
+		with as_user(user):
+			directory().give_consent()
+		self.assertIn("Withdraw my consent", render(self.f.A.domain, "/directory-consent", user)[1])
+
+
+# --- who may publish a clinic -------------------------------------------------------------------------
+
+
+class TestWhoPublishes(DirectoryCase):
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.admin_a = make_user("directory-admin-a@clinic-a.test", [ADMIN_ROLE])
+		grant_clinic(cls.admin_a, cls.f.A.company)
+		cls.platform_sm = make_user("directory-sm@platform.test", ["System Manager"])
+		tenancy.clear_membership_cache()
+
+	def test_only_the_clinics_own_admin_turns_listed_on(self):
+		doc = set_listing(self.f.A.company, "Who Publishes", listed=0)
+		for user in (self.platform_sm, "Administrator"):
+			with self.subTest(user=user), as_user(user):
+				doc.reload()
+				doc.listed = 1
+				with self.assertRaises(frappe.PermissionError):
+					doc.save()
+				with self.assertRaises(frappe.PermissionError):
+					frappe.get_doc(
+						{"doctype": LISTING, "company": self.f.B.company, "listed": 1, "display_name": "SM"}
+					).insert()
+		self.assertNotIn("Who Publishes", names(directory().public_entries()))
+		with as_user(self.admin_a):
+			doc.reload()
+			doc.listed = 1
+			doc.save()
+		self.assertIn("Who Publishes", names(directory().public_entries()))
+		# turning it off is always allowed, and editing a listed clinic isn't publishing it
+		with as_user(self.platform_sm):
+			doc.reload()
+			doc.specialty = "Edited"
+			doc.save()
+			doc.listed = 0
+			doc.save()
+		self.assertNotIn("Who Publishes", names(directory().public_entries()))
+
+
+# --- the cache: generation, lock, log ---------------------------------------------------------------
+
+
+class TestCache(DirectoryCase):
+	def test_a_rebuild_racing_a_withdrawal_is_never_served(self):
+		"""Another worker's rebuild reads the data before a withdrawal commits and stores it after the
+		withdrawal's after-commit invalidation: it carries the older generation and is not served."""
+		a = self.f.A
+		set_listing(a.company, "Race Clinic", [(self.a2, 1)])
+		user = frappe.db.get_value("Healthcare Practitioner", self.a2, "user_id")
+		stale = directory()._build()  # what the racing rebuild read, before the commit
+		withdraw_consent(user)
+
+		def racing_build():
+			frappe.db.after_commit.run()  # the withdrawal commits while the rebuild runs
+			return stale
+
+		with patch.object(directory(), "_build", side_effect=racing_build):
+			directory().public_entries()
+		self.assertNotIn("Directory Second A", provider_names(directory().public_entries()))
+		self.assertNotIn("Directory Second A", render()[1])
+
+	def test_a_change_bumps_the_generation_after_commit(self):
+		before = directory()._generation()
+		directory().clear_cache()
+		self.assertEqual(directory()._generation(), before + 1)
+		self.assertIn(directory()._invalidate, list(frappe.db.after_commit._functions))
+		frappe.db.after_commit.run()  # (also runs other queued drops: at least one more bump)
+		self.assertGreater(directory()._generation(), before + 1)
+
+	def test_rebuilds_run_under_the_lock(self):
+		held = []
+		real_build = directory()._build
+
+		def build():
+			held.append(frappe.cache.exists(directory().LOCK_KEY))
+			return real_build()
+
+		with patch.object(directory(), "_build", side_effect=build):
+			directory().public_entries()
+			directory().public_entries()  # warm: no second build
+		self.assertEqual(held, [1])
+		self.assertFalse(frappe.cache.exists(directory().LOCK_KEY))
+
+	def test_a_guest_rebuild_writes_one_cross_clinic_access_log_row(self):
+		set_listing(self.f.A.company, "Logged Clinic")
+
+		def rows():
+			return frappe.db.count(
+				"Cross Clinic Access Log", {"user": "Guest", "reason": ["like", "Public directory%"]}
+			)
+
+		before = rows()
+		directory().clear_cache()
+		self.assertIn("Logged Clinic", render()[1])
+		self.assertEqual(rows(), before + 1)
+		render()  # warm cache: no rebuild, no row
+		self.assertEqual(rows(), before + 1)
+
+
+# --- the platform's own domain only -----------------------------------------------------------------
+
+
+class TestHost(DirectoryCase):
+	def test_only_on_the_configured_platform_domain(self):
+		set_listing(self.f.A.company, "Host Clinic")
+		self.assertEqual(render(PLATFORM_HOST)[0], 200)
+		self.assertEqual(render(PLATFORM_HOST.upper() + ":443")[0], 200)
+		for host in ("unverified-clinic.example.test", f"www.{PLATFORM_HOST}", self.f.A.domain):
+			with self.subTest(host=host):
+				status, html = render(host)
+				self.assertEqual(status, 404)
+				self.assertNotIn("Host Clinic", html)
+		with on_platform_domain(""):  # not configured: nowhere
+			self.assertEqual(render(PLATFORM_HOST)[0], 404)
