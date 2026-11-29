@@ -182,6 +182,14 @@ role change, revocation and deactivation has a Clinic Audit Log row of the clini
 
 ## Assumptions
 
+- **Deviation from the card's wording, on purpose:** the card says an email that already belongs to
+  an account is "refused with one generic message". Here such an invite gets exactly the same
+  answer as a new email, and the address receives a generic notice instead of a link; no membership
+  is created. A visible refusal, even a generic one, would tell any clinic admin which addresses
+  have an account somewhere on the platform (plan, decision 1; PR "Decisions for you" 1).
+- The clinic's primary contact (Clinic Account) holds its billing; these endpoints never demote or
+  deactivate it, and it is told of every change of the clinic's administrators.
+
 - "Clinic staff" means a user with a Company User Permission for the clinic. Portal patients are
   linked through `Patient.user_id` and are never staff.
 - A deactivated member keeps their User Permission: the account stays the clinic's former staff

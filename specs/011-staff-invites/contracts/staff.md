@@ -45,25 +45,35 @@ clinic's member or invite, a portal patient, or a name that doesn't exist is "no
    address, this clinic's own staff): no token is stored and the address gets a notice saying it
    already has an account and the clinic should invite another address. Either way the response
    and the listed invite are the same.
-5. At most 3 invite emails (links or notices) per address per day, whatever the clinic; past that
-   nothing is sent, with the same response.
+5. At most 3 invite emails (links or notices) per clinic and address per day, and 10 per address
+   across clinics (so another clinic can't use up this clinic's). The cap is checked before the
+   token changes: past it nothing is sent, the link already sent keeps working, and the response is
+   the same.
+6. If the roles include Clinic Admin, the clinic's primary contact gets an in-app alert.
 
 ### `set_roles(user, roles)`
 
 Replaces the member's assignable roles with `roles`; roles outside the assignable set that they
 hold are kept. Refused if it would leave the clinic without an active Clinic Admin (checked under a
-lock on the Clinic Account row, with a locking read of the admins), and for a member with a Role
-Profile (Frappe resets their roles from it on save). Removing Clinic Admin revokes the pending
-invites that member sent, each with an audit row.
+lock on the Clinic Account row, with a locking read of the admins), for a member with a Role
+Profile (Frappe resets their roles from it on save), and for removing Clinic Admin from the
+clinic's primary contact (it holds the clinic's billing; only the platform moves it). Removing
+Clinic Admin revokes the pending invites that member sent, each with an audit row. Granting or
+removing Clinic Admin alerts the primary contact.
 
 ### `deactivate(user)`
 
-Sets `enabled = 0`, clears `reset_password_key` (a reset link sent earlier can't set a password),
-ends every session of the user (`frappe.sessions.clear_sessions(force=True)`, now and after
-commit) and revokes the pending invites they sent, each with an audit row. The User Permission and
-roles stay (the account remains the clinic's former staff). Refused for oneself and for the
-clinic's last active Clinic Admin (under the Clinic Account lock, as in `set_roles`). Already
+Sets `enabled = 0`, clears `reset_password_key` (a reset link sent earlier can't set a password)
+and the API key and secret, removes every share of the member's User document except Frappe's
+self-share, ends every session of the user (`frappe.sessions.clear_sessions(force=True)`, now and
+after commit) and revokes the pending invites they sent, each with an audit row. The User
+Permission and roles stay (the account remains the clinic's former staff). Refused for oneself,
+for the clinic's primary contact, and for the clinic's last active Clinic Admin (under the Clinic
+Account lock, as in `set_roles`). Deactivating a Clinic Admin alerts the primary contact. Already
 disabled: no-op (no audit row).
+
+Holders of platform or superuser roles are never treated as the clinic's staff or admins by these
+endpoints ("not found"; not counted as a remaining admin).
 
 ## Assignable roles
 
@@ -117,11 +127,24 @@ acceptance), `reference_doctype` / `reference_name` = the User or the Clinic Sta
 
 | Change | reference | reason |
 | --- | --- | --- |
-| invite / resend | Clinic Staff Invite | `Invited <email> as <roles>` / `Invite to <email> sent again as <roles>` |
-| accept | User | `Invitation accepted by <email> as <roles>` |
-| revoke | Clinic Staff Invite | `Invite to <email> revoked` |
+| invite / resend | Clinic Staff Invite | `Invited <masked email> as <roles>` / `Invite to <masked email> sent again as <roles>` |
+| accept | User | `Invitation accepted by <user> as <roles>` |
+| revoke | Clinic Staff Invite | `Invite to <masked email> revoked` (`: its sender <user> was deactivated` / `is no longer a Clinic Admin` when it went with its sender) |
 | role change | User | `Roles of <user>: <old> -> <new>` |
 | deactivate | User | `Deactivated <user>` |
+
+Invitee addresses are masked in audit rows (`i***@example.org`): an invite that is never accepted
+is deleted 30 days after it ends, while the audit row stays for ever.
+
+## A member's own User document (`doc_events`)
+
+- `staff.validate_user_share` (DocShare `validate`): a clinic member's User document is shared only
+  with that member (Frappe's self-share on every save); any other share of it, or a share with
+  everyone, is refused unless the actor is unrestricted. A share gives write on `enabled` and the
+  password, which a colleague could use to undo a deactivation.
+- `staff.guard_member_account` (User `before_validate`): on a clinic member's account, only the
+  member or an unrestricted user sets the password (`new_password`, as `change_password` does), and
+  only an unrestricted user changes `enabled` from 0 to 1.
 
 ## Requests of disabled members (`auth_hooks`)
 

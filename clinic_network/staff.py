@@ -64,7 +64,8 @@ PROTECTED_DOCTYPES = (
 	"User Type",
 )
 INVITES_PER_HOUR = 20  # per clinic
-MAILS_PER_ADDRESS = 3  # invite emails (links or notices) per address per day, whatever the clinic
+MAILS_PER_ADDRESS = 3  # invite emails (links or notices) per clinic and address per day
+MAILS_PER_ADDRESS_SITE = 10  # per address per day, all clinics together
 RETENTION_DAYS = 30  # expired and revoked invites are deleted after this (data minimisation)
 # Jobs a member queued that still run once they are disabled: the audit rows of their last requests.
 JOBS_AFTER_DEACTIVATION = frozenset(
@@ -131,6 +132,11 @@ def _is_staff(user: str, company: str) -> bool:
 	return bool(frappe.db.exists("User Permission", {"user": user, "allow": "Company", "for_value": company}))
 
 
+def _platform_or_superuser(user: str) -> bool:
+	"""Holders of platform or superuser roles are never clinic staff here, whatever else they hold."""
+	return bool(set(frappe.get_roles(user)) & (tenancy.PLATFORM_ROLES | tenancy.SUPERUSER_ROLES))
+
+
 def _clinic_admin() -> str:
 	"""The clinic of the request, if the session user is its admin (staff of that clinic only)."""
 	company = api.current_clinic()
@@ -140,6 +146,7 @@ def _clinic_admin() -> str:
 		or CLINIC_ADMIN not in frappe.get_roles(user)
 		or tenancy.user_clinics(user) != {company}
 		or not _is_staff(user, company)
+		or _platform_or_superuser(user)
 	):
 		frappe.throw(_("Only the clinic's administrator can manage its staff."), frappe.PermissionError)
 	return company
@@ -158,6 +165,7 @@ def _member(user, company: str):
 		or user in ("Administrator", "Guest")
 		or not _is_staff(user, company)
 		or tenancy.user_clinics(user) != {company}
+		or _platform_or_superuser(user)
 	):
 		frappe.throw(_("Staff member not found."), frappe.DoesNotExistError)
 	return frappe.get_doc("User", user)
@@ -188,7 +196,7 @@ def _active_admins(company: str) -> set[str]:
 	# a locking read: the latest committed state, never an older snapshot of this transaction
 	user = frappe.qb.DocType("User")
 	query = frappe.qb.from_(user).select(user.name).where(user.name.isin(admins) & (user.enabled == 1))
-	return set(query.for_update().run(pluck=True))
+	return {u for u in query.for_update().run(pluck=True) if not _platform_or_superuser(u)}
 
 
 def _lock_clinic(company: str) -> None:
@@ -207,7 +215,42 @@ def _revoke_sent_by(company: str, user: str, why: str) -> None:
 		as_list=True,
 	):
 		frappe.db.set_value(INVITE, name, {"status": REVOKED, "token_hash": None, "expires_on": None})
-		_audit(company, INVITE, name, f"Invite to {email} revoked: {why}")
+		_audit(company, INVITE, name, f"Invite to {_masked(email)} revoked: {why}")
+
+
+def _primary_contact(company: str) -> str | None:
+	return frappe.db.get_value("Clinic Account", {"company": company}, "primary_contact")
+
+
+def _keep_primary_contact(company: str, user: str) -> None:
+	"""The primary contact holds the clinic's billing (billing portal): only the platform moves it,
+	so it can't be demoted or deactivated here, or another admin could take the clinic over."""
+	if user == _primary_contact(company):
+		frappe.throw(
+			_("This is the clinic's primary contact. Ask the platform to change the primary contact first.")
+		)
+
+
+def _tell_primary_contact(company: str, subject: str) -> None:
+	"""An in-app alert to the primary contact about a change of the clinic's administrators."""
+	contact = _primary_contact(company)
+	if contact and contact != frappe.session.user:
+		domains._notify([contact], subject, "Company", company)
+
+
+def _masked(email: str) -> str:
+	"""How audit rows and alerts name an invitee: the append-only audit row outlives the invite."""
+	local, _at, domain = (email or "").partition("@")
+	return f"{local[:1]}***@{domain}"
+
+
+def _inviter_name() -> str:
+	"""The sender's name for platform-sent emails, only if it looks like a name: a clinic admin
+	chooses it, and it must not carry a link or a message of their own."""
+	name = (frappe.utils.get_fullname(frappe.session.user) or "").strip()
+	if name and len(name) <= 80 and provisioning._PERSON_NAME.fullmatch(name):
+		return escape_html(name)
+	return _("A colleague")
 
 
 def _keep_an_admin(company: str, user: str) -> None:
@@ -337,7 +380,11 @@ def invite(email: str, first_name: str, roles: list[str] | str, last_name: str |
 		}
 	)
 	_send(doc, company, host)
-	_audit(company, INVITE, doc.name, f"Invited {email} as {', '.join(roles)}")
+	_audit(company, INVITE, doc.name, f"Invited {_masked(email)} as {', '.join(roles)}")
+	if CLINIC_ADMIN in roles:
+		_tell_primary_contact(
+			company, _("{0} invited {1} as Clinic Admin").format(frappe.session.user, _masked(email))
+		)
 	return _row(doc)
 
 
@@ -353,7 +400,7 @@ def resend_invite(invite: str) -> dict:
 	host = _invite_host(company)
 	_limit_invites(company)
 	_send(doc, company, host)
-	_audit(company, INVITE, doc.name, f"Invite to {doc.email} sent again as {', '.join(roles)}")
+	_audit(company, INVITE, doc.name, f"Invite to {_masked(doc.email)} sent again as {', '.join(roles)}")
 	return _row(doc)
 
 
@@ -366,7 +413,7 @@ def revoke_invite(invite: str) -> None:
 	if doc.status != PENDING:
 		frappe.throw(_("Only a pending invite can be revoked."))
 	doc.db_set({"status": REVOKED, "token_hash": None, "expires_on": None})
-	_audit(company, INVITE, doc.name, f"Invite to {doc.email} revoked")
+	_audit(company, INVITE, doc.name, f"Invite to {_masked(doc.email)} revoked")
 
 
 @frappe.whitelist(methods=["POST"])
@@ -384,7 +431,9 @@ def set_roles(user: str, roles: list[str] | str) -> list[str]:
 	managed = set(_managed())
 	old = [r.role for r in doc.roles if r.role in managed]
 	demoted = CLINIC_ADMIN in old and CLINIC_ADMIN not in roles
+	promoted = CLINIC_ADMIN in roles and CLINIC_ADMIN not in old
 	if demoted:
+		_keep_primary_contact(company, doc.name)
 		_keep_an_admin(company, doc.name)
 	if set(old) == set(roles):
 		return roles
@@ -396,6 +445,9 @@ def set_roles(user: str, roles: list[str] | str) -> list[str]:
 	_audit(company, "User", doc.name, f"Roles of {doc.name}: {', '.join(old)} -> {', '.join(roles)}")
 	if demoted:
 		_revoke_sent_by(company, doc.name, f"its sender {doc.name} is no longer a Clinic Admin")
+	if demoted or promoted:
+		change = _("removed Clinic Admin from {0}") if demoted else _("made {0} a Clinic Admin")
+		_tell_primary_contact(company, f"{frappe.session.user} " + change.format(doc.name))
 	return roles
 
 
@@ -410,15 +462,37 @@ def deactivate(user: str) -> None:
 	if not doc.enabled:
 		return
 	_lock_clinic(company)
-	if CLINIC_ADMIN in {r.role for r in doc.roles}:
+	_keep_primary_contact(company, doc.name)
+	admin = CLINIC_ADMIN in {r.role for r in doc.roles}
+	if admin:
 		_keep_an_admin(company, doc.name)
 	doc.enabled = 0
 	doc.reset_password_key = ""  # a reset link sent earlier can't set a password any more
+	doc.api_key = None  # API keys: Frappe refuses a disabled user's, and these are gone anyway
+	doc.api_secret = ""  # an empty Password field is removed from __Auth on save
 	# Reviewed: as in set_roles.
 	doc.save(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	_unshare_account(doc.name)
 	_end_sessions(doc.name)
 	_audit(company, "User", doc.name, f"Deactivated {doc.name}")
 	_revoke_sent_by(company, doc.name, f"its sender {doc.name} was deactivated")
+	if admin:
+		_tell_primary_contact(
+			company, _("{0} deactivated Clinic Admin {1}").format(frappe.session.user, doc.name)
+		)
+
+
+def _unshare_account(user: str) -> None:
+	"""Remove every share of the member's User document but Frappe's self-share: a colleague holding
+	one could otherwise write the account (validate_user_share refuses new ones)."""
+	shares = frappe.get_all(
+		"DocShare", filters={"share_doctype": "User", "share_name": user}, fields=["name", "user", "everyone"]
+	)
+	others = [s.name for s in shares if s.user != user or s.everyone]
+	if others:
+		# DocShare's own hooks would ask the deactivating admin for share rights on the User, which a
+		# clinic admin doesn't hold; this module checked them.
+		frappe.db.delete("DocShare", {"name": ["in", others]})
 
 
 def _end_sessions(user: str) -> None:
@@ -464,6 +538,8 @@ def accept(token: str) -> str:
 	doc.update({"status": ACCEPTED, "token_hash": None, "user": user.name, "accepted_on": now_datetime()})
 	_save(doc)
 	_audit(doc.company, "User", user.name, f"Invitation accepted by {doc.email} as {', '.join(roles)}")
+	if CLINIC_ADMIN in roles:
+		_tell_primary_contact(doc.company, _("{0} joined as Clinic Admin").format(user.name))
 	return provisioning.set_password_page(user.name)
 
 
@@ -524,6 +600,38 @@ def check_job(method: str | None = None, **kwargs):
 		frappe.throw(_("This account is disabled."), frappe.AuthenticationError)
 
 
+# --- members' own User documents --------------------------------------------------------------
+
+
+def validate_user_share(doc, method=None):
+	"""DocShare validate: a clinic member's User document is shared only with themselves (Frappe's
+	self-share on every save). A share gives write on `enabled` and the password, which a colleague
+	could use to undo a deactivation. Unrestricted users (Administrator, platform superusers) may."""
+	if doc.share_doctype != "User" or not tenancy.clinic_companies():
+		return
+	if doc.user == doc.share_name and not doc.everyone:
+		return
+	involved = tenancy.user_clinics(doc.share_name) or (doc.user and tenancy.user_clinics(doc.user))
+	if involved and tenancy.access()[0] != tenancy.ALL:
+		frappe.throw(_("A clinic member's account can't be shared."), frappe.PermissionError)
+
+
+def guard_member_account(doc, method=None):
+	"""User before_validate: only the member themselves or an unrestricted user sets a clinic
+	member's password, and only an unrestricted user re-enables a disabled member. Runs before
+	Frappe's validate, which moves `new_password` aside."""
+	if doc.is_new() or doc.name in ("Administrator", "Guest") or not tenancy.clinic_companies():
+		return
+	actor = frappe.session.user
+	if tenancy.access(actor)[0] == tenancy.ALL or not tenancy.user_clinics(doc.name):
+		return
+	before = doc.get_doc_before_save()
+	reenabled = bool(before) and not before.enabled and bool(doc.enabled)
+	password = bool(doc.get("new_password")) and actor != doc.name
+	if reenabled or password:
+		frappe.throw(_("Only the account's owner or the platform can do this."), frappe.PermissionError)
+
+
 # --- daily job ------------------------------------------------------------------------------------
 
 
@@ -548,20 +656,22 @@ def _send(doc, company: str, host: str) -> None:
 	"""Store a new token (none for an address that has an account), save, and email the link or the
 	notice. The response and the stored invite look the same either way."""
 	days = cint(domains.settings().activation_days) or 7
-	token = None if _has_account(doc.email) else secrets.token_urlsafe(32)  # 256 bits
-	doc.update(
-		{
-			"status": PENDING,
-			"token_hash": provisioning._hash(token) if token else None,
-			"expires_on": add_to_date(now_datetime(), days=days),
-			"invited_by": frappe.session.user,
-		}
-	)
+	sending = _mail_allowed(company, doc.email)  # first: nothing sent, nothing changes the link
+	token = None
+	if sending or doc.is_new():
+		token = None if (_has_account(doc.email) or not sending) else secrets.token_urlsafe(32)  # 256 bits
+		doc.update(
+			{
+				"token_hash": provisioning._hash(token) if token else None,
+				"expires_on": add_to_date(now_datetime(), days=days),
+			}
+		)
+	doc.update({"status": PENDING, "invited_by": frappe.session.user})
 	_save(doc)
-	if not _mail_allowed(doc.email):
+	if not sending:
 		return
 	clinic = frappe.db.get_value("Clinic Account", {"company": company}, "clinic_name") or company
-	inviter = escape_html(frappe.utils.get_fullname(frappe.session.user))
+	inviter = _inviter_name()
 	if token:
 		link = f"{provisioning._scheme()}://{host}/clinic-activate?token={token}"
 		message = _(
@@ -617,10 +727,18 @@ def _limit_invites(company: str) -> None:
 		frappe.throw(_("Too many invitations. Please try again later."), frappe.RateLimitExceededError)
 
 
-def _mail_allowed(email: str) -> bool:
-	key = frappe.cache.make_key(f"clinic_network:staff_mail:{provisioning._hash(email)}")
+def _mail_allowed(company: str, email: str) -> bool:
+	"""MAILS_PER_ADDRESS per clinic and address (another clinic can't use up this clinic's), and
+	MAILS_PER_ADDRESS_SITE per address across clinics, per day."""
+	return _count(
+		f"staff_mail:{provisioning._hash(company + chr(10) + email)}", MAILS_PER_ADDRESS
+	) and _count(f"staff_mail_site:{provisioning._hash(email)}", MAILS_PER_ADDRESS_SITE)
+
+
+def _count(name: str, limit: int) -> bool:
+	key = frappe.cache.make_key(f"clinic_network:{name}")
 	frappe.cache.set(key, 0, ex=24 * 60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
-	return frappe.cache.incrby(key, 1) <= MAILS_PER_ADDRESS
+	return frappe.cache.incrby(key, 1) <= limit
 
 
 def _send_mail(recipient: str, subject: str, message: str) -> None:

@@ -39,6 +39,13 @@ membership. Tests first, failing before the implementation.
 - [X] T020 [S3] Tests first, then: last-admin check under the Clinic Account lock, locking read of admins
 - [X] T021 Nits: role-profile members refused in `set_roles`; OAuth wording in the contract
 
+## Phase 2c: Second review of PR #17 (`reviews/wave2-batch-b-review.md`, "#17")
+
+- [X] T022 [Important] Tests first, then: a member's User document shared only with themselves; deactivation removes other shares and API keys; only the member or an unrestricted user sets the password or re-enables
+- [X] T023 [Medium] Tests first, then: primary contact not demoted or deactivated here; alerted of admin changes
+- [X] T024 [Medium] Tests first, then: mail cap per clinic and address plus a site ceiling, checked before the token changes
+- [X] T025 Nits: masked invitee addresses in audit rows; inviter name validated; card deviation recorded; lock tested from a second connection; platform-role holders not staff
+
 ## Phase 3: Checks
 
 - [X] T015 ruff, ruff format, import-linter, Semgrep (architecture and Frappe rules)

@@ -9,6 +9,13 @@ before_job = ["clinic_network.staff.check_job"]
 
 scheduler_events = {"daily": ["clinic_network.staff.expire_invites"]}
 
+# A member's own User document: shared only with themselves; re-enabled only by the platform; its
+# password set only by the member or the platform.
+doc_events = {
+	"DocShare": {"validate": "clinic_network.staff.validate_user_share"},
+	"User": {"before_validate": "clinic_network.staff.guard_member_account"},
+}
+
 # A clinical app lets clinic admins give its roles through clinic_network.staff (contracts/staff.md);
 # each is still checked like the allowlist's:
 # clinic_staff_roles = ["<role>"]

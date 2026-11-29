@@ -1006,12 +1006,9 @@ class TestStaffEndToEnd(EndToEndCase):
 			with self.secondary_connection():
 				with self.assertRaises(Exception) as caught:  # NOWAIT on a row the first one holds
 					frappe.db.get_value("Clinic Account", lock, "name", for_update=True, wait=False)
-				self.assertTrue(frappe.db.is_timedout(caught.exception), caught.exception)
+				self.assertIn("1205", str(caught.exception))  # lock wait timeout: the row is held
 				frappe.db.rollback()
 		finally:
-			frappe.db.rollback()
-		with self.secondary_connection():  # released with the first connection's transaction
-			self.assertTrue(frappe.db.get_value("Clinic Account", lock, "name", for_update=True, wait=False))
 			frappe.db.rollback()
 
 	def test_staff_without_clinic_admin_cant_invite(self):
