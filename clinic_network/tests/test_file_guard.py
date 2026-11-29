@@ -150,6 +150,11 @@ class TestFileGuard(IntegrationTestCase):
 			name = attach("Patient", self.f.A.patient, f"photo-{key}.jpg", buffer.getvalue())
 			doc = frappe.get_doc("File", name)
 			old_hash, url = doc.content_hash, doc.file_url
+			# the optimize's rollback callback would write the original back after the upload's own
+			# callback deleted it: drop just that one
+			queue = frappe.db.after_rollback._functions
+			before = list(queue)
+			self.addCleanup(lambda: [queue.remove(fn) for fn in list(queue) if fn not in before])
 			doc.optimize_file()
 		row = frappe.db.get_value("File", name, ["content_hash", "file_url"], as_dict=True)
 		self.assertEqual(row.file_url, url)
