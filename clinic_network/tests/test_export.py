@@ -2,7 +2,9 @@
 specs/006-export-purge US1-US3).
 
 Written before clinic_network.data.export existed. Two clinics: Clinic A's export must hold every
-one of A's records and none of B's (spec 12 Phase 2).
+one of A's records and none of B's (spec 12 Phase 2). Review fixes (PR 15) added: planted file
+paths, the File update check, files attached but not stamped, stale jobs, carriers of withheld
+records, CSV formulas.
 """
 
 import csv
@@ -14,9 +16,9 @@ from unittest.mock import patch
 import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import freeze_time, patch_hooks
-from frappe.utils import add_days, getdate, today
+from frappe.utils import add_days, add_to_date, getdate, now_datetime, today
 
-from clinic_network import api, data, lifecycle, suspension, tenancy
+from clinic_network import api, data, domains, lifecycle, suspension, tenancy
 from clinic_network.classification import clinic_scope
 from clinic_network.data import export, notices
 from clinic_network.tests.data_helpers import (
@@ -24,6 +26,7 @@ from clinic_network.tests.data_helpers import (
 	make_admin,
 	no_commits,
 	on_host,
+	planted_file,
 	read_zip,
 	throwaway_clinic,
 	zip_records,
@@ -32,6 +35,7 @@ from clinic_network.tests.fixtures import ensure_master_key, make_two_clinics
 
 SECRET_A = "synthetic secret of clinic A"
 SECRET_B = "synthetic secret of clinic B"
+PLATFORM = "platform.test"  # the platform domain in these tests (as test_passwords)
 
 
 class ExportTestCase(IntegrationTestCase):
@@ -47,6 +51,12 @@ class ExportTestCase(IntegrationTestCase):
 			frappe.db.set_value("Patient", clinic.patient, "patient_details", ciphertext)
 			attach_file("Patient", clinic.patient, f"note-{key}.txt", f"synthetic file {key}".encode())
 		tenancy.clear_membership_cache()
+
+	def setUp(self):
+		# run_export commits its Running status; tests roll back instead
+		commit = patch.object(export, "_commit")
+		commit.start()
+		self.addCleanup(commit.stop)
 
 	def export_as_admin(self, key="A") -> frappe._dict:
 		with on_host(self.f[key].company, self.admin[key]):
@@ -92,6 +102,60 @@ class TestClinicExport(ExportTestCase):
 		for needle in (self.f.B.company, SECRET_B, "synthetic file B", self.f.B.staff):
 			self.assertNotIn(needle.encode(), blob)
 
+	def test_planted_paths_never_copy_another_clinics_file(self):
+		b_file = frappe.get_all(
+			"File", filters={"company": self.f.B.company, "file_name": "note-B.txt"}, pluck="file_url"
+		)[0]
+		base = os.path.basename(b_file)
+		planted = [
+			planted_file("Patient", self.f.A.patient, "file_url", f"/private/files//{base}"),
+			planted_file("Patient", self.f.A.patient, "file_url", f"/private/files/{base}"),
+			planted_file("Patient", self.f.A.patient, "file_url", "/private/files/../../site_config.json"),
+		]
+		zf = read_zip(export.export_path(self.export_as_admin("A")))
+		blob = b"".join(zf.read(m) for m in zf.namelist())
+		self.assertNotIn(b"synthetic file B", blob)
+		self.assertNotIn(b"db_password", blob)
+		missing = json.loads(zf.read("manifest.json"))["missing_files"]
+		self.assertEqual(sorted(set(planted) & set(missing)), sorted(planted))
+
+	def test_declared_doctypes_and_what_points_at_them_are_withheld_from_every_export(self):
+		# clinic_export_exclude: author-only content (spec 7) a clinical app declares
+		attach_file("Vital Signs", self.f.A.vitals, "withheld-full-A.txt", b"synthetic withheld full file")
+		frappe.get_doc(
+			{
+				"doctype": "Comment",
+				"comment_type": "Comment",
+				"reference_doctype": "Vital Signs",
+				"reference_name": self.f.A.vitals,
+				"content": "synthetic withheld full comment",
+			}
+		).insert()
+		needles = (
+			b"synthetic withheld full file",
+			b"synthetic withheld full comment",
+			self.f.A.vitals.encode(),
+		)
+		with patch_hooks({"clinic_export_exclude": ["Vital Signs"]}):
+			full = self.export_as_admin("A")
+			name = export.export_patient(self.f.A.company, self.f.A.patient)
+			export.run_export(name)
+		for doc in (full, frappe.get_doc("Clinic Data Export", name)):
+			with self.subTest(kind=doc.kind):
+				zf = read_zip(export.export_path(doc))
+				self.assertNotIn("Vital Signs", zip_records(zf))
+				self.assertEqual(json.loads(zf.read("manifest.json"))["excluded"], ["Vital Signs"])
+				blob = b"".join(zf.read(m) for m in zf.namelist())
+				for needle in needles:
+					self.assertNotIn(needle, blob)
+
+	def test_unstamped_files_attached_to_the_clinics_records_are_exported(self):
+		# the purge deletes these too, so the clinic must have received them
+		name = attach_file("Vital Signs", self.f.A.vitals, "unstamped-A.txt", b"synthetic unstamped A")
+		frappe.db.set_value("File", name, "company", None, update_modified=False)
+		zf = read_zip(export.export_path(self.export_as_admin("A")))
+		self.assertIn(b"synthetic unstamped A", [zf.read(m) for m in zf.namelist() if m.startswith("files/")])
+
 	def test_values_are_decrypted_and_files_included(self):
 		zf = read_zip(export.export_path(self.export_as_admin("A")))
 		[patient] = [r for r in zip_records(zf)["Patient"] if r["name"] == self.f.A.patient]
@@ -113,6 +177,18 @@ class TestClinicExport(ExportTestCase):
 		links_csv = list(csv.DictReader(io.StringIO(zf.read("records/Contact.links.csv").decode())))
 		self.assertIn(self.f.A.patient, [r["link_name"] for r in links_csv])
 
+	def test_csv_cells_never_start_a_formula_json_stays_exact(self):
+		frappe.db.set_value("Contact", self.f.A.contact, "last_name", "=HYPERLINK(1)", update_modified=False)
+		zf = read_zip(export.export_path(self.export_as_admin("A")))
+		[row] = [
+			r
+			for r in csv.DictReader(io.StringIO(zf.read("records/Contact.csv").decode()))
+			if r["name"] == self.f.A.contact
+		]
+		self.assertEqual(row["last_name"], "'=HYPERLINK(1)")
+		[contact] = [r for r in zip_records(zf)["Contact"] if r["name"] == self.f.A.contact]
+		self.assertEqual(contact["last_name"], "=HYPERLINK(1)")
+
 	def test_undecryptable_value_is_listed_not_fatal(self):
 		foreign = api.encrypt("synthetic: copied from B", self.f.B.company)
 		frappe.db.set_value("Patient", self.f.A.portal_patient, "patient_details", foreign)
@@ -124,6 +200,90 @@ class TestClinicExport(ExportTestCase):
 		self.assertIn(
 			{"doctype": "Patient", "name": self.f.A.portal_patient, "field": "patient_details"},
 			manifest["undecryptable"],
+		)
+
+
+class TestFilePaths(ExportTestCase):
+	def test_a_file_update_cant_point_outside_its_folder(self):
+		name = attach_file("Patient", self.f.A.patient, "path-A.txt", b"synthetic path A")
+		bad = (
+			("thumbnail_url", "/private/files/../../site_config.json"),
+			("thumbnail_url", "/files/../private/files/x.txt"),
+			("file_url", "/private/files//path-A.txt"),
+			("file_url", "/private/files/sub/path-A.txt"),
+		)
+		for field, url in bad:
+			with self.subTest(field=field, url=url):
+				doc = frappe.get_doc("File", name)
+				doc.set(field, url)
+				# (upstream refuses a path to no file before this check runs)
+				with self.assertRaises((frappe.ValidationError, OSError)):
+					doc.save()
+		doc = frappe.get_doc("File", name)
+		doc.thumbnail_url = doc.file_url  # a path in the files folder is fine
+		doc.save()
+
+
+class TestStaleExports(ExportTestCase):
+	def age(self, name, hours, field="creation"):
+		frappe.db.set_value(
+			"Clinic Data Export",
+			name,
+			field,
+			add_to_date(now_datetime(), hours=-hours),
+			update_modified=False,
+		)
+
+	def test_running_is_committed_with_a_start_time(self):
+		with on_host(self.f.A.company, self.admin["A"]):
+			name = export.request_export()
+		export.run_export(name)
+		self.assertTrue(export._commit.called)
+		self.assertTrue(frappe.db.get_value("Clinic Data Export", name, "started_on"))
+		export.run_export(name)  # a second job for the same export does nothing
+		self.assertEqual(frappe.db.get_value("Clinic Data Export", name, "status"), "Ready")
+
+	def test_a_lost_job_doesnt_block_the_next_request(self):
+		with on_host(self.f.A.company, self.admin["A"]):
+			first = export.request_export()
+			self.age(first, 8)
+			second = export.request_export()
+		self.assertNotEqual(second, first)
+		self.assertEqual(frappe.db.get_value("Clinic Data Export", first, "status"), "Failed")
+		running = second
+		frappe.db.set_value("Clinic Data Export", running, "status", "Running")
+		self.age(running, 8, "started_on")
+		with on_host(self.f.A.company, self.admin["A"]):
+			third = export.request_export()
+		self.assertNotIn(third, (first, second))
+
+	def test_daily_requeues_a_lost_cancellation_export_and_alerts_the_platform(self):
+		c = throwaway_clinic("Lost", "Stale Clinic Lost (Test)", "SCLT")
+		with no_commits(), patch("frappe.enqueue"):
+			lifecycle.cancel(c.company, "synthetic: clinic cancelled", "Clinic")
+		[lost] = frappe.get_all(
+			"Clinic Data Export", filters={"company": c.company, "source": "Cancellation"}, pluck="name"
+		)
+		self.age(lost, 8)
+		with patch("frappe.enqueue") as enqueue:
+			export.check_exports()
+		self.assertEqual(frappe.db.get_value("Clinic Data Export", lost, "status"), "Failed")
+		[again] = frappe.get_all(
+			"Clinic Data Export",
+			filters={"company": c.company, "source": "Cancellation", "status": "Queued"},
+			pluck="name",
+		)
+		jobs = [k.kwargs["export"] for k in enqueue.call_args_list if k.args[0].endswith("run_export")]
+		mine = frappe.get_all("Clinic Data Export", filters={"company": c.company}, pluck="name")
+		self.assertEqual([j for j in jobs if j in mine], [again])  # other clinics' leftovers aside
+		alerts = frappe.get_all(
+			"Notification Log", filters={"for_user": self.f.platform}, fields=["subject", "email_content"]
+		)
+		self.assertTrue([a for a in alerts if "Stale Clinic Lost (Test)" in a.subject])
+		with patch("frappe.enqueue"):
+			export.check_exports()  # nothing new while the new export is pending
+		self.assertEqual(
+			frappe.db.count("Clinic Data Export", {"company": c.company, "source": "Cancellation"}), 2
 		)
 
 
@@ -206,6 +366,7 @@ class TestCancellationExport(ExportTestCase):
 		cls.c = throwaway_clinic("C", "Export Clinic C (Test)", "ECCT")
 
 	def setUp(self):
+		super().setUp()
 		commits = no_commits()
 		commits.start()
 		self.addCleanup(commits.stop)
@@ -259,6 +420,14 @@ class TestCancellationExport(ExportTestCase):
 		self.assertEqual(frappe.db.get_value("Clinic Data Export", name, "status"), "Expired")
 		self.assertFalse(os.path.exists(export.export_path(doc)))
 
+	def test_deleting_an_export_removes_its_file(self):
+		name = export.queue_cancellation_export(self.c.company)  # no audit row links to it
+		export.run_export(name)
+		doc = frappe.get_doc("Clinic Data Export", name)
+		self.assertTrue(os.path.exists(export.export_path(doc)))
+		frappe.delete_doc("Clinic Data Export", name)
+		self.assertFalse(os.path.exists(export.export_path(doc)))
+
 	def test_archived_clinic_reaches_neither_method(self):
 		self.assertFalse(lifecycle.ALLOWED[lifecycle.ARCHIVED] & {"export", "sign_in"})
 
@@ -301,12 +470,25 @@ class TestPatientExport(ExportTestCase):
 		with self.assertRaises(frappe.PermissionError):
 			export.export_patient(self.f.A.company, "no such patient")
 
-	def test_excluded_doctypes_are_withheld(self):
+	def test_excluded_doctypes_are_withheld_with_what_is_attached_to_them(self):
+		attach_file("Vital Signs", self.f.A.vitals, "withheld-A.txt", b"synthetic withheld file")
+		frappe.get_doc(
+			{
+				"doctype": "Comment",
+				"comment_type": "Comment",
+				"reference_doctype": "Vital Signs",
+				"reference_name": self.f.A.vitals,
+				"content": "synthetic withheld comment",
+			}
+		).insert()
 		with patch_hooks({"clinic_patient_export_exclude": ["Vital Signs"]}):
 			doc = self.run_patient_export(self.f.A.company, self.f.A.patient)
 		zf = read_zip(export.export_path(doc))
 		self.assertNotIn("Vital Signs", zip_records(zf))
 		self.assertEqual(json.loads(zf.read("manifest.json"))["excluded"], ["Vital Signs"])
+		blob = b"".join(zf.read(m) for m in zf.namelist())
+		for needle in (b"synthetic withheld file", b"synthetic withheld comment", self.f.A.vitals.encode()):
+			self.assertNotIn(needle, blob)
 
 
 class TestPurgeNotices(ExportTestCase):
@@ -314,8 +496,18 @@ class TestPurgeNotices(ExportTestCase):
 	def setUpClass(cls):
 		super().setUpClass()
 		cls.n = throwaway_clinic("N", "Notice Clinic N (Test)", "NCNT")
+		# its own domain (primary, not verified: a cancelled clinic lets it lapse) and its
+		# verified platform subdomain, the only address a notice may link to
 		frappe.get_doc(
 			{"doctype": "Clinic Domain", "domain": "notice-n.test", "company": cls.n.company, "is_primary": 1}
+		).insert()
+		frappe.get_doc(
+			{
+				"doctype": "Clinic Domain",
+				"domain": f"notice-n.{PLATFORM}",
+				"company": cls.n.company,
+				"dns_verified": 1,
+			}
 		).insert()
 		if not frappe.db.exists("Email Account", {"default_outgoing": 1}):
 			frappe.get_doc(
@@ -331,6 +523,12 @@ class TestPurgeNotices(ExportTestCase):
 			).insert()
 		frappe.db.set_value("Clinic Account", cls.n.company, "primary_contact", cls.n.staff)
 		frappe.clear_document_cache("Clinic Account", cls.n.company)
+
+	def setUp(self):
+		super().setUp()
+		patcher = patch("clinic_network.domains.platform_domain", return_value=PLATFORM)
+		patcher.start()
+		self.addCleanup(patcher.stop)
 
 	def test_each_notice_goes_once_to_admins_and_primary_contact_after_commit(self):
 		with no_commits(), patch("frappe.enqueue") as enqueue:
@@ -365,7 +563,17 @@ class TestPurgeNotices(ExportTestCase):
 		self.assertEqual(sorted(alerts), sorted([self.n.admin, self.n.staff]))
 		purge_due = frappe.db.get_value("Clinic Account", self.n.company, "purge_due_on")
 		message = mails[0].message
-		self.assertIn("https://notice-n.test/clinic-export", message)
+		scheme = domains.settings().url_scheme or "https"
+		self.assertIn(f"{scheme}://notice-n.{PLATFORM}/clinic-export", message)
+		self.assertNotIn("notice-n.test", message)
 		self.assertIn(frappe.utils.formatdate(purge_due), message)
 		for clinical in (self.n.patient, "Patient N", self.n.vitals):
 			self.assertNotIn(clinical, message)
+
+	def test_no_platform_subdomain_means_no_link(self):
+		with patch("clinic_network.domains.platform_domain", return_value=""):
+			self.assertIsNone(notices.export_url(self.n.company))
+
+	def test_a_primary_contact_outside_the_clinic_gets_nothing(self):
+		self.assertNotIn(self.f.B.staff, notices.recipients(self.n.company, self.f.B.staff))
+		self.assertNotIn(self.f.platform, notices.recipients(self.n.company, self.f.platform))

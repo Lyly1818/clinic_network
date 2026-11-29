@@ -13,12 +13,13 @@ a clinical app declares later is included without a change here:
 | --- | --- | --- | --- |
 | Records | every installed, non-virtual DocType with `scope_of(dt) == "direct"` and a `company` field, `company = <clinic>` | yes | deleted |
 | Child rows (`via_parent`) | the table fields of those DocTypes, `parenttype` + `parent` | nested in the parent's JSON, plus a CSV per table field | deleted with the parent |
-| Files | `File` rows of the clinic (File is `direct`, stamped from what it's attached to), plus any File attached to a purged record | contents under `files/` | rows deleted; stored file removed unless another clinic's File row uses the same `file_url` |
-| References to its records | `framework` rows naming a purged record by DocType and name: every Dynamic Link pair (DocShare, User Permission, Activity Log, View Log, ...) and the Data-field pairs in `purge.DATA_REFERENCES` (Version, Email Queue, Error Log, Notification Log, Milestone, Access Log), with their child rows | no | deleted |
+| Files | `File` rows of the clinic (File is `direct`, stamped from what it's attached to), plus any unstamped File attached to one of its records | contents under `files/` (only a path that is one file directly in `private/files` or `public/files`; a file another clinic's row also uses only if its content matches the row's `content_hash`) | rows deleted; stored file removed unless another File row resolves to the same path |
+| References to its records | `framework` rows naming a purged record by DocType and name, made during that record's life (a deleted record's name can be another clinic's now): every Dynamic Link pair (DocShare, User Permission, Activity Log, View Log, ...) and the Data-field pairs in `purge.DATA_REFERENCES` (Version, Email Queue, Error Log, Notification Log, Milestone, Access Log, Webhook Request Log), with their child rows | no | deleted |
+| Search and passwords | `__global_search` and `__Auth` rows of its records (`frappe.db.delete` skips them) | no | deleted |
 | Its rows in shared records | child rows with `company` = the clinic under records it doesn't own (a global Item's Item Default, a Supplier's Party Account) | no | deleted (they point at its deleted accounts and warehouses) |
 | Deleted Document copies | `Deleted Document` of a `direct` DocType whose stored `company` is the clinic | no | deleted, with their references |
-| Audit seals | `Clinic Audit Seal` of the clinic (platform scope, hashes only) | no | deleted (decision D5) |
-| Users | users whose only clinic membership is this clinic (staff by User Permission, portal clients by `Patient.user_id`), with the unstamped Contact Frappe made for each | no | deleted; the primary contact is disabled and loses its memberships (D3) |
+| Audit trail | the clinic's `Clinic Audit Log` rows (`direct`) and `Clinic Audit Seal`s (platform, hashes only) | the log, yes | **kept** (decision D5): append-only; the chain still verifies |
+| Users | users whose only clinic membership is this clinic (staff by User Permission, portal clients by `Patient.user_id`) and whom no other Clinic Account names, with the unstamped Contact Frappe made for each and their own rows (`purge.USER_ROWS`: Activity Log, Access Log, Notification Log, Route History; framework rows naming the user) | no | deleted; the primary contact is disabled and loses its memberships (D3) |
 | Export files | `private/clinic_exports/<sha256(company)[:16]>/` | — | deleted |
 | Data key | `Clinic Account.wrapped_data_key` | used to decrypt | cleared last |
 
@@ -53,10 +54,20 @@ export.run_export(export: str)                    # the background job (queue "l
 - Cancellation: the `Transition` event to `Cancelled` queues a clinic export (source
   `Cancellation`) inside the transition (undone with it); it has no `expires_on` and is kept until
   purge or reactivation.
-- `run_export` runs inside one `api.cross_clinic("clinic data export")` block, reads with
-  `frappe.get_all` (no user permissions: the job may run as a member of a Cancelled clinic), and
-  marks the export Ready (size, SHA-256, record count, `expires_on` = today + 7) or Failed (error
-  class only; the traceback goes to Error Log).
+- `run_export` locks the row and runs only a `Queued` export; it commits `Running` with
+  `started_on`, then runs inside one `api.cross_clinic("clinic data export")` block, reads with the
+  query builder (`data.rows`: no field masking, no user permissions; the job may run as a member
+  of a Cancelled clinic), and marks the export Ready (size, SHA-256, record count, `expires_on` =
+  today + 7) or Failed (error class only; Error Log gets the class and the stack, no message).
+  Temporary CSV files are written beside the export, not in the system temp folder. CSV cells
+  starting with `= + - @`, tab or CR get a leading `'`; the JSON keeps the exact value.
+- **Lost jobs**: an export `Queued` (by `creation`) or `Running` (by `started_on`) for longer than
+  `export.STALE_HOURS` (job timeout + 1 hour) is marked Failed (`LostJob`). `request_export` does
+  this for the clinic before looking for a pending export (and locks the Clinic Account row, so
+  two requests don't both queue). `check_exports` (daily) does it for every clinic and queues the
+  export again, and makes sure every Cancelled clinic has a cancellation export Ready or pending;
+  when one failed, enabled Platform Admins get an in-app alert (no clinic data).
+- Deleting a Clinic Data Export removes its ZIP (`on_trash`).
 - **ZIP layout** (format 1):
 
   ```
@@ -73,8 +84,12 @@ export.run_export(export: str)                    # the background job (queue "l
 - **Patient export** (`kind = Patient`): the Patient; every clinic record with a Link field to
   Patient equal to it; carriers of those records (a clinic record whose Dynamic Link, or whose
   child table's Dynamic Link, or File's `attached_to_*`, names one of them). DocTypes in the
-  `clinic_patient_export_exclude` hook are withheld and listed in `manifest.excluded`. The patient
+  `clinic_patient_export_exclude` or `clinic_export_exclude` hook are withheld and listed in
+  `manifest.excluded`. The patient
   must belong to `company` (else `frappe.PermissionError`). Audit row carries the patient.
+  Excluded DocTypes are left out before carriers are looked for, so a File or Comment on a
+  withheld record is withheld too. A carrier is exported whole: a Contact or Communication that
+  links two patients appears in both patients' exports.
   Records the Patient only points to (its billing Customer, its practitioner) are not included
   (decision D9).
 - Expiry (daily): Ready exports past `expires_on`, and cancellation exports of clinics that are no
@@ -87,12 +102,14 @@ export.run_export(export: str)                    # the background job (queue "l
 if the transition rolls back). The job:
 
 - recipients: enabled users who are members of only that clinic and hold `Clinic Admin`, plus the
-  account's `primary_contact` if enabled;
+  account's `primary_contact` if enabled and a member of only that clinic;
 - one email (`reference_doctype = "Clinic Lifecycle Event"`, `reference_name = event`) and one
   Notification Log (`type = "Alert"`) per recipient; skipped if an Email Queue row for the event
   exists (idempotent);
-- content: clinic name, purge date, days left, `https://<primary domain>/clinic-export`; never
-  clinical content.
+- content: clinic name, purge date, days left, `<url_scheme>://<platform subdomain>/clinic-export`
+  (`passwords.platform_subdomain`: never the clinic's own domain, which a cancelled clinic lets
+  lapse; without one, the notice goes without a link and an Error Log is written); never clinical
+  content.
 
 ## Purge
 
@@ -110,15 +127,21 @@ rerun carries on; the whole run is one `api.cross_clinic("purge of a cancelled c
 1. `purge_allowed(company)` or stop, recording nothing. Open (or resume) the clinic's Clinic Purge
    Log: status Running, attempts + 1.
 2. Users (D3), first: portal clients are found through `Patient.user_id`, which the next step
-   deletes.
-3. For each clinic DocType, in batches of names: Files attached to the batch (stored file removed
-   unless still used), framework references naming the batch, child rows, then the rows.
-   `File` rows of the clinic: stored file removed unless another File row uses the same URL.
+   deletes. Committed every `purge.USER_BATCH` (100) users: each deletion is about 40 writes, and
+   Frappe caps a transaction's writes.
+3. For each clinic DocType except `purge.KEPT` (Clinic Audit Log), in batches of names: Files
+   attached to the batch (stored file removed unless still used), framework references naming the
+   batch and made since each record's `creation`, its `__global_search` and `__Auth` rows, child
+   rows, then the rows. `File` rows of the clinic: stored file removed unless another File row
+   resolves to the same path (`data/files.py`).
 4. The clinic's child rows in shared records.
-5. Deleted Document copies of the clinic's records, and their references.
-6. The remaining User Permissions on the Company; Clinic Audit Seals; the export folder.
+5. Deleted Document copies of the clinic's records, and their references made between the
+   record's `creation` and its deletion.
+6. The remaining User Permissions on the Company; the export folder (checked gone).
 7. `wrapped_data_key` cleared (and the in-process key cache), then `lifecycle.mark_purged(company,
-   reason with counts)`, in the same transaction; log Done.
+   reason with counts)`, in the same transaction; log Done with `audit_rows_kept`. Backups still
+   hold the wrapped key and ciphertext until their retention window ends: the purge is complete
+   only then.
 
 A failure rolls back the current batch, marks the log Failed (error class), writes the traceback
 to Error Log and stops; the next daily run resumes. Deletes use `frappe.db.delete` (no controller
@@ -127,7 +150,8 @@ hooks: submitted ledger documents can't be cancelled one by one, and append-only
 
 **Clinic Purge Log** (platform; Platform Admin and System Manager read; no one deletes it):
 company, status (Running, Done, Failed), attempts, started_on, finished_on, deleted (JSON:
-DocType → count), files_deleted, users_deleted, error. Never record names or values.
+DocType → count), files_deleted, users_deleted, audit_rows_kept, error. Never record names or
+values.
 
 ## Hooks part `hooks_parts/data.py`
 
@@ -137,12 +161,20 @@ clinic_export_methods = ["clinic_network.data.export.download", "clinic_network.
 doc_events = {
 	"Clinic Lifecycle Event": {"after_insert": "clinic_network.data.on_lifecycle_event"},
 	"Clinic Purge Log": {"on_trash": "clinic_network.audit.refuse_delete"},
+	"Clinic Data Export": {"on_trash": "clinic_network.data.export.on_trash"},
+	"File": {"validate": "clinic_network.data.files.validate"},  # changed paths stay in the folder
 }
-scheduler_events = {"daily": ["clinic_network.data.daily"]}  # expiry, then purge
+scheduler_events = {"daily": ["clinic_network.data.daily"]}  # expiry, lost jobs, purge (each on its own)
 ```
 
-Hooks other apps may declare: `clinic_patient_export_exclude = ["<DocType>", ...]` (their own
-DocTypes only; constitution III).
+Hooks other apps may declare (their own DocTypes only; constitution III):
+
+- `clinic_export_exclude = ["<DocType>", ...]`: withheld from every export, full and patient, with
+  the records pointing at them (author-only content, spec 7; decision D6 is open);
+- `clinic_patient_export_exclude = ["<DocType>", ...]`: withheld from patient exports only.
+
+The full export also withholds rows of any exported DocType whose Dynamic Link (or File's
+`attached_to_doctype`) names an excluded DocType.
 
 ## Early purge at the clinic's written request (designed, not built)
 

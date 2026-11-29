@@ -7,6 +7,7 @@ package only reacts.
 """
 
 import hashlib
+import traceback
 
 import frappe
 
@@ -60,6 +61,18 @@ def child_rows(parent_doctype: str, fieldname: str, child: str, names: list[str]
 	).run(as_dict=True)
 
 
+def log_failure(title: str, error: BaseException, reference_doctype: str, reference_name: str | None):
+	"""Error Log with the error class and the stack only: the message, and upstream's traceback
+	with context, can quote record values, and the Error Log outlives the purge."""
+	stack = "".join(traceback.format_tb(error.__traceback__))
+	frappe.log_error(
+		title=title,
+		message=f"{type(error).__name__}\n{stack}",
+		reference_doctype=reference_doctype,
+		reference_name=reference_name,
+	)
+
+
 def company_folder(company: str) -> str:
 	"""A clinic's folder name: a hash, so no Company name reaches a path."""
 	return hashlib.sha256(company.encode()).hexdigest()[:16]
@@ -84,8 +97,14 @@ def on_lifecycle_event(event, method=None):
 
 
 def daily():
-	"""Scheduler: expire old exports, then start the purges that are due."""
+	"""Scheduler: expire old exports, retry lost ones, then start the purges that are due. Each
+	step on its own, so a failure in one doesn't stop the others."""
 	from clinic_network.data import export, purge
 
-	export.expire_exports()
-	purge.daily()
+	for step in (export.expire_exports, export.check_exports, purge.daily):
+		frappe.db.savepoint("clinic_data_daily")
+		try:
+			step()
+		except Exception as error:
+			frappe.db.rollback(save_point="clinic_data_daily")
+			log_failure(f"Clinic data daily step failed: {step.__name__}", error, "Scheduled Job Type", None)

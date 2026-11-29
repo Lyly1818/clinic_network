@@ -12,6 +12,10 @@ clinic_export_methods = [
 doc_events = {
 	"Clinic Lifecycle Event": {"after_insert": "clinic_network.data.on_lifecycle_event"},
 	"Clinic Purge Log": {"on_trash": "clinic_network.audit.refuse_delete"},
+	"Clinic Data Export": {"on_trash": "clinic_network.data.export.on_trash"},
+	# A changed file_url or thumbnail_url must name one file in the files folder (the purge
+	# deletes, and the export copies, what these point at).
+	"File": {"validate": "clinic_network.data.files.validate"},
 }
 
 scheduler_events = {"daily": ["clinic_network.data.daily"]}

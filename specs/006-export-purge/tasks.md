@@ -36,3 +36,11 @@ description: "Task list for Per-clinic Export and Purge (Wave 2, batch B1)"
 
 - [X] T015 Ruff, import-linter, Semgrep (architecture and Frappe rules)
 - [X] T016 Full app suite in CI; PR with spec sections and "Decisions for you"
+
+## Phase 5: Review fixes (PR 15, two independent reviews)
+
+- [X] T017 Tests first: planted `..` and `//` paths (purge and export), File update check, global search and `__Auth` rows, reused record name, users' own rows, crash inside a record batch with a real rollback, lost export jobs, carriers of withheld records, unstamped attached files exported, CSV formulas, export delete removes its ZIP, audit log kept (D5)
+- [X] T018 `data/files.py`: one file directly in the files folder, compared by resolved path; File validate hook
+- [X] T019 Purge: `__global_search`/`__Auth`, creation window on references, Webhook Request Log, users' own rows, Custom Sidebar and Dock, audit log and seals kept, error class only in Error Log
+- [X] T020 Export: lock and commit Running, lost jobs failed and requeued, platform alert, exclusion before carriers, unstamped attached files, temp files beside the export, CSV formula guard, `on_trash`
+- [X] T021 Third review (b1b0c0c): users committed every 100 (R4), `clinic_export_exclude` for both exports (R6), notice link on the platform subdomain only (R7), primary contact must belong to the clinic (S12), expiry per row (S7)

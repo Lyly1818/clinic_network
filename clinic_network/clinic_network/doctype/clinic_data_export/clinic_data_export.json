@@ -4,7 +4,7 @@
  "doctype": "DocType",
  "engine": "InnoDB",
  "links": [],
- "modified": "2026-11-29 09:00:00.000000",
+ "modified": "2026-11-29 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "owner": "Administrator",
@@ -20,6 +20,7 @@
   "source",
   "status",
   "requested_by",
+  "started_on",
   "column_break_1",
   "company",
   "finished_on",
@@ -72,6 +73,12 @@
    "label": "Requested By",
    "read_only": 1,
    "options": "User"
+  },
+  {
+   "fieldname": "started_on",
+   "fieldtype": "Datetime",
+   "label": "Started On",
+   "read_only": 1
   },
   {
    "fieldname": "column_break_1",

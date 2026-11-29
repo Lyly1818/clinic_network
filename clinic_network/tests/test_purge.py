@@ -3,6 +3,9 @@
 Written before clinic_network.data.purge existed. Two clinics of their own (P is purged, Q must
 stay byte-for-byte), with records, child rows, files (one with the same content in both, which
 Frappe stores once), users, versions, shares, deleted-document copies and sealed audit rows.
+Review fixes (PR 15) added: planted file paths, global search and password rows, a record name
+reused by the other clinic, the users' own framework rows, a crash inside a record batch with a
+real rollback, and the audit log kept (decision D5).
 """
 
 import hashlib
@@ -13,13 +16,25 @@ from unittest.mock import patch
 import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import freeze_time
+from frappe.utils import add_to_date
+from frappe.utils.global_search import sync_value
+from frappe.utils.password import set_encrypted_password
 
 from clinic_network import api, audit, data, lifecycle, tenancy
 from clinic_network.data import export, purge
-from clinic_network.tests.data_helpers import archive, attach_file, no_commits, throwaway_clinic
+from clinic_network.tests.data_helpers import (
+	archive,
+	attach_file,
+	no_commits,
+	planted_file,
+	table_rows,
+	throwaway_clinic,
+)
 from clinic_network.tests.fixtures import ensure_master_key, make_two_clinics
 
 SHARED = b"synthetic content stored once for both clinics"
+FRAMEWORK_TABLES = ("__global_search", "__Auth")
+USER_ROWS = (("Activity Log", "user"), ("Notification Log", "for_user"))
 
 
 def file_path(name: str) -> str:
@@ -46,6 +61,14 @@ def snapshot(company: str) -> str:
 	members = frappe.get_all(
 		"User Permission", filters={"allow": "Company", "for_value": company}, pluck="user"
 	)
+	members += frappe.get_all(
+		"Patient", filters={"company": company, "user_id": ["is", "set"]}, pluck="user_id"
+	)
+	members = sorted(set(members))
+	for table in FRAMEWORK_TABLES:
+		out[table] = [r for dt, names in names_by_doctype.items() for r in table_rows(table, dt, names)]
+	for dt, field in USER_ROWS:
+		out[dt] = data.rows(dt, {field: ["in", members]}) if members else []
 	out["users"] = data.rows("User", {"name": ["in", members]}) if members else []
 	out["user_permissions"] = data.rows("User Permission", {"user": ["in", members]}) if members else []
 	out["versions"] = [
@@ -61,6 +84,7 @@ def snapshot(company: str) -> str:
 	out["account"] = data.rows("Clinic Account", {"name": company})
 	out["domains"] = data.rows("Clinic Domain", {"company": company})
 	out["seals"] = data.rows("Clinic Audit Seal", {"company": company})
+	out["audit"] = data.rows("Clinic Audit Log", {"company": company})
 	out["deleted"] = [
 		d
 		for d in data.rows("Deleted Document", {})
@@ -131,10 +155,35 @@ class TestPurge(IntegrationTestCase):
 		commits = no_commits()
 		commits.start()
 		self.addCleanup(commits.stop)
-		for name in ("_commit", "_rollback"):  # the purge commits per batch; tests roll back
-			patcher = patch.object(purge, name)
+		# The purge commits per batch and rolls back a failed one. Tests can't commit: a savepoint
+		# stands in for each commit, and a rollback goes back to the latest one, as it would.
+		self.crashes, self.record_commits, self.in_records = [], 0, False
+		for name, fake in (("_commit", self.fake_commit), ("_rollback", self.fake_rollback)):
+			patcher = patch.object(purge, name, side_effect=fake)
 			patcher.start()
 			self.addCleanup(patcher.stop)
+		real_doctype = purge._Purge._doctype
+
+		def tracking(purger, doctype):
+			self.in_records = True  # past the users step
+			return real_doctype(purger, doctype)
+
+		patcher = patch.object(purge._Purge, "_doctype", tracking)
+		patcher.start()
+		self.addCleanup(patcher.stop)
+
+	def fake_commit(self):
+		if self.in_records:
+			self.record_commits += 1
+		for crash in list(self.crashes):
+			if crash():  # a worker killed while committing: this batch is lost
+				self.crashes.remove(crash)
+				raise RuntimeError("synthetic: worker killed")
+		frappe.db.savepoint("purge_test")
+
+	def fake_rollback(self):
+		frappe.db.rollback(save_point="purge_test")
+		self.in_records = False
 
 	def test_a_purge_is_refused_unless_the_lifecycle_allows_it(self):
 		def counts():
@@ -153,6 +202,72 @@ class TestPurge(IntegrationTestCase):
 
 	def test_b_purge_removes_the_clinic_and_leaves_every_other_byte_for_byte(self):
 		p, q = self.p, self.q
+		# R1: P's File rows with planted paths must not reach files outside P's own
+		canary = frappe.get_site_path("purge-canary-test.txt")
+		with open(canary, "wb") as f:
+			f.write(b"synthetic canary")
+		self.addCleanup(lambda: os.path.exists(canary) and os.remove(canary))
+		q_own = file_path(self.files["Q"]["own"])
+		planted_file("Patient", p.patient, "thumbnail_url", "/private/files/../../purge-canary-test.txt")
+		planted_file("Patient", p.patient, "file_url", "/private/files//" + os.path.basename(q_own))
+		planted_file("Patient", p.patient, "thumbnail_url", "/private/files/" + os.path.basename(q_own))
+
+		# R2: global search and stored passwords of both clinics' records
+		for c in (p, q):
+			sync_value(
+				{
+					"doctype": "Patient",
+					"name": c.patient,
+					"content": f"Patient Name : synthetic search {c.key}",
+					"published": 0,
+					"title": "",
+					"route": "",
+				}
+			)
+			set_encrypted_password("Patient", c.patient, f"synthetic password {c.key}", "password")
+			# the users' own framework rows
+			frappe.get_doc(
+				{
+					"doctype": "Activity Log",
+					"user": c.staff,
+					"subject": f"synthetic sign-in {c.key}",
+					"operation": "Login",
+					"status": "Success",
+				}
+			).insert(ignore_permissions=True)
+			frappe.get_doc(
+				{"doctype": "Notification Log", "for_user": c.staff, "subject": "synthetic", "type": "Alert"}
+			).insert(ignore_permissions=True)
+
+		# A name P used for a deleted record, reused by Q's next record: Q's share and user
+		# permission on it, and a Version of Q's older deleted record whose name P reused, stay.
+		[gone] = [
+			d.deleted_name
+			for d in data.rows("Deleted Document", {"deleted_doctype": "Vital Signs"})
+			if json.loads(d.data).get("company") == p.company
+		]
+		frappe.get_doc(
+			{"doctype": "Vital Signs", "patient": q.patient, "company": q.company, "temperature": "36"}
+		).insert(set_name=gone)
+		frappe.share.add("Vital Signs", gone, user=q.staff, read=1)
+		frappe.get_doc(
+			{
+				"doctype": "User Permission",
+				"user": q.staff,
+				"allow": "Vital Signs",
+				"for_value": gone,
+				"apply_to_all_doctypes": 0,
+				"applicable_for": "Vital Signs",
+			}
+		).insert(ignore_permissions=True)
+		older = frappe.get_doc(
+			{"doctype": "Version", "ref_doctype": "Vital Signs", "docname": p.vitals, "data": "{}"}
+		).insert()
+		p_vitals_created = frappe.db.get_value("Vital Signs", p.vitals, "creation")
+		frappe.db.set_value(
+			"Version", older.name, "creation", add_to_date(p_vitals_created, days=-1), update_modified=False
+		)
+
 		with patch("frappe.enqueue"):
 			purge_due = archive(p.company)
 		p_names = {
@@ -160,6 +275,8 @@ class TestPurge(IntegrationTestCase):
 			for dt in data.clinic_doctypes()
 		}
 		p_names = {dt: names for dt, names in p_names.items() if names}
+		audit_before = {c.company: data.rows("Clinic Audit Log", {"company": c.company}) for c in (p, q)}
+		self.assertTrue(p_names.pop("Clinic Audit Log"))  # kept (D5), checked below
 		p_users = [p.admin, p.staff, p.client]
 		self.assertTrue(frappe.db.exists("Contact", {"user": p.staff}))  # Frappe's own contact of the user
 		own_contacts = frappe.db.count(
@@ -169,29 +286,38 @@ class TestPurge(IntegrationTestCase):
 		self.assertEqual(p_paths["shared"], file_path(self.files["Q"]["shared"]))  # stored once
 		os.makedirs(os.path.dirname(export.folder_path(p.company)), exist_ok=True)
 		os.makedirs(export.folder_path(p.company), exist_ok=True)
+
 		before = {c: snapshot(c) for c in (q.company, self.f.A.company, self.f.B.company)}
 		# (the anchor file is written after commit, which tests don't do: compare, don't expect [])
-		chain_before = audit.verify_chain(q.company)
+		chain_before = {c.company: audit.verify_chain(c.company) for c in (p, q)}
 
 		with freeze_time(purge_due):
 			self.assertTrue(lifecycle.purge_allowed(p.company))
-			# interrupted after the first batch: the next run carries on
-			calls = []
-
-			def crash_after_first_batch():
-				calls.append(1)
-				if len(calls) == 2:
-					raise RuntimeError("synthetic: worker killed")
-
-			with (
-				patch.object(purge, "BATCH", 2),
-				patch.object(purge, "_commit", side_effect=crash_after_first_batch),
-			):
+			small = (patch.object(purge, "BATCH", 2), patch.object(purge, "USER_BATCH", 1))
+			# 1. Killed after its first user batch (the primary contact) was committed, while
+			# committing the next one (the portal client): that one rolls back.
+			self.crashes = [
+				lambda: frappe.db.exists("User", p.staff) and not frappe.db.exists("User", p.client)
+			]
+			with small[0], small[1]:
 				log = purge.run(p.company)
+			self.assertEqual(frappe.db.get_value("Clinic Purge Log", log, "status"), "Failed")
+			self.assertEqual(frappe.db.get_value("User", p.admin, "enabled"), 0)  # batch 1 kept
+			self.assertTrue(frappe.db.exists("User", p.client))  # batch 2 rolled back
+			# 2. Killed while committing its second record batch: that batch rolls back.
+			self.record_commits = 0
+			self.crashes = [lambda: self.record_commits == 2]
+			with small[0], small[1]:
+				self.assertEqual(purge.run(p.company), log)
 			self.assertEqual(frappe.db.get_value("Clinic Purge Log", log, "status"), "Failed")
 			self.assertFalse(frappe.db.get_value("Clinic Account", p.company, "purged_on"))
 			self.assertTrue(frappe.db.get_value("Clinic Account", p.company, "wrapped_data_key"))
-			with patch.object(purge, "BATCH", 2):
+			self.assertFalse(frappe.db.exists("User", p.client))
+			remaining = sum(len(frappe.get_all(dt, filters={"company": p.company})) for dt in p_names)
+			self.assertLess(remaining, sum(len(n) for n in p_names.values()))  # batch 1 stayed deleted
+			self.assertTrue(remaining)  # batch 2 was rolled back
+			# 3. The next run carries on and finishes.
+			with small[0], small[1]:
 				self.assertEqual(purge.run(p.company), log)
 
 		# nothing of P remains
@@ -201,11 +327,23 @@ class TestPurge(IntegrationTestCase):
 				for fieldname, child in data.child_tables(dt):
 					self.assertFalse(data.child_rows(dt, fieldname, child, names), (dt, fieldname))
 				self.assertFalse(
-					frappe.get_all("Version", filters={"ref_doctype": dt, "docname": ["in", names]})
+					frappe.get_all(
+						"Version",
+						filters={"ref_doctype": dt, "docname": ["in", names], "name": ["!=", older.name]},
+					)
 				)
 				self.assertFalse(
 					frappe.get_all("DocShare", filters={"share_doctype": dt, "share_name": ["in", names]})
 				)
+				for table in FRAMEWORK_TABLES:
+					self.assertFalse(table_rows(table, dt, names), (dt, table))
+		self.assertTrue(os.path.exists(canary))
+		self.assertTrue(os.path.exists(q_own))
+		self.assertTrue(frappe.db.exists("Version", older.name))
+		self.assertTrue(frappe.db.exists("DocShare", {"share_doctype": "Vital Signs", "share_name": gone}))
+		self.assertTrue(frappe.db.exists("User Permission", {"allow": "Vital Signs", "for_value": gone}))
+		for dt, field in USER_ROWS:
+			self.assertFalse(frappe.get_all(dt, filters={field: p.staff}), dt)
 		self.assertFalse(os.path.exists(p_paths["own"]))
 		self.assertTrue(os.path.exists(p_paths["shared"]))  # Q's File row still uses it
 		self.assertFalse(os.path.exists(export.folder_path(p.company)))
@@ -216,7 +354,11 @@ class TestPurge(IntegrationTestCase):
 				if json.loads(d["data"] or "{}").get("company") == p.company
 			]
 		)
-		self.assertFalse(frappe.get_all("Clinic Audit Seal", filters={"company": p.company}))
+		# the audit log is kept, sealed and verifiable (D5)
+		self.assertEqual(data.rows("Clinic Audit Log", {"company": p.company}), audit_before[p.company])
+		self.assertTrue(frappe.get_all("Clinic Audit Seal", filters={"company": p.company}))
+		for c in (p, q):
+			self.assertEqual(audit.verify_chain(c.company), chain_before[c.company], c.key)
 		self.assertFalse(
 			frappe.get_all("User Permission", filters={"allow": "Company", "for_value": p.company})
 		)
@@ -245,12 +387,14 @@ class TestPurge(IntegrationTestCase):
 		self.assertTrue(purged)
 
 		log = frappe.get_doc("Clinic Purge Log", log)
-		self.assertEqual((log.status, log.attempts), ("Done", 2))
+		self.assertEqual((log.status, log.attempts), ("Done", 3))
 		counts = json.loads(log.deleted)
 		expected = {dt: len(n) for dt, n in p_names.items()}
 		expected["Contact"] += own_contacts
 		self.assertEqual({dt: counts.get(dt) for dt in p_names}, expected)
 		self.assertEqual(log.users_deleted, 2)
+		self.assertNotIn("Clinic Audit Log", counts)
+		self.assertEqual(log.audit_rows_kept, len(audit_before[p.company]))
 		self.assertGreaterEqual(log.files_deleted, 1)
 		for name in (p.patient, "Patient P", p.admin):
 			self.assertNotIn(name, log.as_json())
@@ -259,7 +403,6 @@ class TestPurge(IntegrationTestCase):
 		for company, snap in before.items():
 			with self.subTest(company=company):
 				self.assertEqual(snapshot(company), snap)
-		self.assertEqual(audit.verify_chain(q.company), chain_before)
 		self.assertEqual(
 			api.decrypt(frappe.db.get_value("Patient", q.patient, "patient_details"), q.company),
 			"synthetic secret Q",

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 import frappe
+from frappe.query_builder import Table
 from frappe.tests.classes.context_managers import freeze_time, set_user
 from frappe.utils import add_days, today
 
@@ -139,3 +140,20 @@ def no_commits():
 
 def days_ago(days: int):
 	return add_days(today(), -days)
+
+
+def table_rows(table: str, doctype: str, names) -> list[dict]:
+	"""Rows of a framework table keyed by (doctype, name): `__global_search`, `__Auth`."""
+	if not names:
+		return []
+	t = Table(table)
+	query = frappe.qb.from_(t).select("*").where((t.doctype == doctype) & t.name.isin(list(names)))
+	return query.orderby(t.name).run(as_dict=True)
+
+
+def planted_file(doctype: str, name: str, field: str, url: str) -> str:
+	"""A File of the clinic whose path was later changed, as an update would leave it. Written
+	directly: the File update check (clinic_network.data.files) now refuses such a save."""
+	file = attach_file(doctype, name, f"planted-{frappe.generate_hash(length=6)}.txt", b"synthetic planted")
+	frappe.db.set_value("File", file, field, url, update_modified=False)
+	return file

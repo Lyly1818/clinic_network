@@ -5,9 +5,9 @@ event's after-commit queue, once. No clinical content (spec 7, data minimisation
 
 import frappe
 from frappe import _
-from frappe.utils import date_diff, formatdate, get_url, today
+from frappe.utils import date_diff, formatdate, today
 
-from clinic_network import lifecycle, tenancy
+from clinic_network import domains, lifecycle, passwords, tenancy
 
 EVENT = "Clinic Lifecycle Event"
 ADMIN_ROLE = "Clinic Admin"
@@ -19,16 +19,22 @@ def recipients(company: str, primary_contact: str | None) -> list[str]:
 		"User Permission", filters={"allow": "Company", "for_value": company}, pluck="user", distinct=True
 	)
 	users = {u for u in members if tenancy.user_clinics(u) == {company} and ADMIN_ROLE in frappe.get_roles(u)}
-	if primary_contact:
+	if primary_contact and tenancy.user_clinics(primary_contact) == {company}:
 		users.add(primary_contact)
 	if not users:
 		return []
 	return sorted(frappe.get_all("User", filters={"name": ["in", sorted(users)], "enabled": 1}, pluck="name"))
 
 
-def export_url(company: str) -> str:
-	domain = frappe.db.get_value("Clinic Domain", {"company": company, "is_primary": 1}, "domain")
-	return f"https://{domain}/clinic-export" if domain else get_url("/clinic-export")
+def export_url(company: str) -> str | None:
+	"""The export page on the clinic's verified platform subdomain, or None. Never the clinic's own
+	domain (a cancelled clinic lets it lapse, and whoever registers it next would receive the link
+	and could phish its admins), and never the platform's host, where clinic members can't sign in
+	(passwords.platform_subdomain)."""
+	domain = passwords.platform_subdomain(company)
+	if not domain:
+		return None
+	return f"{domains.settings().url_scheme or 'https'}://{domain}/clinic-export"
 
 
 def send_purge_notice(event: str) -> None:
@@ -57,6 +63,13 @@ def send_purge_notice(event: str) -> None:
 	purge_on = formatdate(account.purge_due_on)
 	days = max(date_diff(account.purge_due_on, today()), 0)
 	url = export_url(ev.company)
+	if not url:
+		frappe.log_error(
+			title=f"Clinic purge notice sent without a link: {ev.company}",
+			message="The clinic has no verified platform subdomain.",
+			reference_doctype=EVENT,
+			reference_name=ev.name,
+		)
 	subject = _("{0}: your clinic's data will be deleted on {1}").format(clinic, purge_on)
 	message = "".join(
 		[
@@ -68,7 +81,9 @@ def send_purge_notice(event: str) -> None:
 			).format(purge_on, days),
 			"</p><p>",
 			_("Download the clinic's full export before then:"),
-			f' <a href="{url}">{url}</a></p><p>',
+			f' <a href="{url}">{url}</a></p><p>'
+			if url
+			else " " + _("sign in to your clinic's address and open the Clinic Export page.") + "</p><p>",
 			_(
 				"Your clinic is the data controller: keeping the records its law requires is the clinic's "
 				"responsibility. After this date the platform can't recover them."

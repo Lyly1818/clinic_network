@@ -31,7 +31,7 @@ unchanged. No raw SQL; bulk deletes and permissionless reads only inside `api.cr
 | --- | --- | --- |
 | I. Upstream untouched | Pass | `frappe.db.delete` and hooks only; no upstream override |
 | II. Isolated by default | Pass | Every selection filters on `company = <clinic>` or on names of that clinic's records; the two-clinic tests prove it |
-| III. One public interface | Pass | `api.py` unchanged; clinical apps use the `clinic_patient_export_exclude` hook naming their own DocTypes |
+| III. One public interface | Pass | `api.py` unchanged; clinical apps use the `clinic_export_exclude` / `clinic_patient_export_exclude` hooks naming their own DocTypes |
 | IV. Spanning clinics is explicit | Pass | The export job and the purge run inside one `api.cross_clinic(reason)` each; logged |
 | V. Test-first | Pass | The export and "purge A, B intact" tests were written before `data/` existed and failed on import |
 | VI. Least-invasive extension | Pass | New DocTypes; `doc_events` on Clinic Lifecycle Event |
@@ -41,13 +41,24 @@ unchanged. No raw SQL; bulk deletes and permissionless reads only inside `api.cr
 - **Registry-driven**: `clinic_doctypes()` = installed, non-virtual, non-child DocTypes whose
   `scope_of` is `direct` and that have a `company` field. Child tables via table fields.
 - **Reads as system**: Cancelled clinics' members get `1=0` from the permission hooks, so the job
-  reads with `frappe.get_all` inside `cross_clinic`.
+  reads with the query builder (`data.rows`, no field masking or user permissions) inside
+  `cross_clinic`.
 - **Deletes without controllers**: ERPNext refuses deleting submitted documents and the audit rows
   refuse `on_trash`; the purge is the processor deleting a whole controller's dataset, so it
   deletes rows directly (as ERPNext's Transaction Deletion Record does), in batches, with the
   children, files and framework references of each batch first.
 - **Shared stored files**: Frappe stores identical content once and points several File rows at
-  it; the stored file is removed only when no other File row uses its URL.
+  it; the stored file is removed only when no other File row resolves to the same path. A path
+  counts only when it is one file directly in `private/files` or `public/files` (`data/files.py`),
+  and a changed `file_url`/`thumbnail_url` is checked on save.
+- **D5, decided: kept.** The purge leaves the clinic's Clinic Audit Log and Clinic Audit Seals in
+  place (`purge.KEPT`); the chain still verifies; the Clinic Purge Log counts the kept rows.
+- **Reused names**: a framework row is deleted with a record only if made during that record's
+  life (from its `creation`, until its Deleted Document's `creation`), since Frappe can hand a
+  deleted record's name to another clinic's next record.
+- **Lost jobs**: `run_export` commits Running with `started_on`; a Queued or Running export older
+  than the job timeout plus an hour is Failed and queued again (`check_exports`, daily, and on the
+  next request); Platform Admins are alerted when a Cancelled clinic's export fails.
 - **Download is GET, request is POST**: `/clinic-export` (suspension) links to the first
   `clinic_export_methods` entry with a GET; the request method writes and is POST.
 - **Cancellation export**: queued by the lifecycle listener so a Cancelled clinic (no Desk) finds

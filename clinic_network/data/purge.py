@@ -9,25 +9,30 @@ Clinic Purge Log (platform scope), which the purge never deletes.
 Rows are deleted directly (`frappe.db.delete`), not through their controllers: the processor is
 deleting a whole controller's dataset, submitted ledger documents can't be cancelled one by one,
 and append-only rows refuse `on_trash`. ERPNext's own deletion of a company's transactions works
-the same way.
+the same way. What `delete_doc` would also clean up is done here: global search and stored
+password rows, framework rows naming the record, attached files.
+
+The clinic's Clinic Audit Log and its seals are kept (decision D5: audit rows are append-only,
+constitution), so the chain still verifies after the purge.
 """
 
-import contextlib
 import json
 import os
 
 import frappe
 from frappe import _
-from frappe.utils import now_datetime
+from frappe.utils import get_datetime, now_datetime
 
 from clinic_network import api, lifecycle, scope, tenancy
-from clinic_network.data import BATCH, batches, child_tables, clinic_doctypes, export
+from clinic_network.data import BATCH, batches, child_tables, clinic_doctypes, export, files, log_failure
 
 LOG = "Clinic Purge Log"
 RUNNING, DONE, FAILED = "Running", "Done", "Failed"
 REASON = "purge of a cancelled clinic after its export window"
+# Kept by the purge (decision D5): audit rows are append-only; the seals keep the chain verifiable.
+KEPT = ("Clinic Audit Log",)
 # Created for each user by Frappe and deleted by User.on_trash into a Deleted Document copy
-USER_SATELLITES = ("Notification Settings",)
+USER_SATELLITES = ("Notification Settings", "Custom Sidebar", "Dock")
 # Framework rows that name a record through a Data field rather than a Dynamic Link
 DATA_REFERENCES = (
 	("Access Log", "export_from", "reference_document"),
@@ -36,7 +41,19 @@ DATA_REFERENCES = (
 	("Milestone", "reference_type", "reference_name"),
 	("Notification Log", "document_type", "document_name"),
 	("Version", "ref_doctype", "docname"),
+	("Webhook Request Log", "reference_doctype", "reference_document"),
 )
+# A deleted user's own framework rows that User.on_trash leaves behind
+USER_ROWS = (
+	("Activity Log", "user"),
+	("Access Log", "user"),
+	("Notification Log", "for_user"),
+	("Route History", "user"),
+)
+# Tables keyed by (doctype, name) that delete_doc clears and frappe.db.delete doesn't
+FRAMEWORK_TABLES = ("__global_search", "__Auth")
+# Users handled per commit: each deletion is ~40 writes, and Frappe caps a transaction's writes.
+USER_BATCH = 100
 
 
 def daily() -> None:
@@ -68,7 +85,7 @@ def run(company: str) -> str | None:
 			_Purge(company, log).run()
 	except Exception as error:
 		_rollback()
-		frappe.log_error(title=f"Clinic purge failed: {company}", reference_doctype=LOG, reference_name=log)
+		log_failure(f"Clinic purge failed: {company}", error, LOG, log)
 		if log:
 			# the error class only: messages may quote record values
 			frappe.db.set_value(LOG, log, {"status": FAILED, "error": type(error).__name__})
@@ -103,6 +120,10 @@ def _rollback() -> None:
 	frappe.db.rollback()
 
 
+def purged_doctypes() -> list[str]:
+	return [dt for dt in clinic_doctypes() if dt not in KEPT]
+
+
 class _Purge:
 	def __init__(self, company: str, log: str):
 		self.company = company
@@ -115,15 +136,14 @@ class _Purge:
 
 	def run(self) -> None:
 		self._users()
-		self._checkpoint()
-		for doctype in clinic_doctypes():
+		for doctype in purged_doctypes():
 			self._doctype(doctype)
 		self._company_rows_of_shared_records()
 		self._deleted_documents()
 		self._delete("User Permission", {"allow": "Company", "for_value": self.company})
-		self._delete("Clinic Audit Seal", {"company": self.company})
 		export.remove_folder(self.company)
-		# Last: without its key, whatever encrypted value survived anywhere can't be read.
+		# Last: without its key, whatever encrypted value survived in this database can't be read.
+		# Backups still hold the wrapped key and the ciphertext until their retention ends.
 		frappe.db.set_value("Clinic Account", self.company, "wrapped_data_key", None)
 		tenancy.local_cache("clinic_data_keys").pop(self.company, None)
 		frappe.clear_document_cache("Clinic Account", self.company)
@@ -132,7 +152,9 @@ class _Purge:
 			self.company,
 			_("Purged: {0} records, {1} files, {2} users").format(total, self.files, self.users),
 		)
-		frappe.db.set_value(LOG, self.log, {**self._counts(), "status": DONE, "finished_on": now_datetime()})
+		kept = frappe.db.count("Clinic Audit Log", {"company": self.company})
+		done = {"status": DONE, "finished_on": now_datetime(), "audit_rows_kept": kept}
+		frappe.db.set_value(LOG, self.log, {**self._counts(), **done})
 		_commit()
 
 	# --- bookkeeping
@@ -173,14 +195,19 @@ class _Purge:
 		)
 		primary = frappe.db.get_value("Clinic Account", self.company, "primary_contact")
 		kept = tenancy.PLATFORM_ROLES | tenancy.SUPERUSER_ROLES
-		deleted = []
+		deleted, handled = [], 0
 		for user in sorted(set(staff) | set(clients)):
+			if handled and handled % USER_BATCH == 0:
+				self._users_checkpoint(deleted)
+				deleted = []
 			if user in ("Administrator", "Guest") or not frappe.db.exists("User", user):
 				continue  # deleted by an earlier, interrupted run
 			if tenancy.user_clinics(user) != {self.company}:
 				continue  # also belongs elsewhere: only its membership of this clinic goes
 			if set(frappe.get_roles(user)) & kept:
 				continue
+			if frappe.db.exists("Clinic Account", {"primary_contact": user, "name": ["!=", self.company]}):
+				continue  # another clinic's account still names the user
 			if user == primary:
 				# The Clinic Account (kept) links to it: disabled, in no clinic, signed out.
 				frappe.db.set_value("User", user, "enabled", 0)
@@ -188,6 +215,7 @@ class _Purge:
 				from frappe.sessions import clear_sessions
 
 				clear_sessions(user=user, force=True)
+				handled += 1
 				continue
 			# The Contact Frappe made for the user (not stamped with a clinic): User.on_trash only
 			# unlinks it, which would keep the person's name and email.
@@ -195,18 +223,30 @@ class _Purge:
 				"Contact", filters={"user": user, "company": ["is", "not set"]}, pluck="name"
 			):
 				self._records("Contact", own, company=None)
+			self._references("User", [user])
+			for dt, field in USER_ROWS:
+				if frappe.db.table_exists(dt) and frappe.get_meta(dt).has_field(field):
+					self._delete(dt, {field: user})
 			# force: the platform's own records may still name the user (Clinic Lifecycle Event.user);
 			# permanently: no Deleted Document copy of the user.
 			with api.cross_clinic(REASON):
 				frappe.delete_doc("User", user, ignore_permissions=True, force=True, delete_permanently=True)
+			frappe.db.delete("__UserSettings", {"user": user})
 			deleted.append(user)
 			self.users += 1
+			handled += 1
+		self._users_checkpoint(deleted)
+		tenancy.clear_membership_cache()
+
+	def _users_checkpoint(self, deleted: list[str]) -> None:
+		"""Users done so far: the Deleted Document copies User.on_trash made of their settings go,
+		then a commit. A rerun skips users already gone."""
 		if deleted:
 			self._delete(
 				"Deleted Document",
 				{"deleted_doctype": ["in", USER_SATELLITES], "deleted_name": ["in", deleted]},
 			)
-		tenancy.clear_membership_cache()
+		self._checkpoint()
 
 	# --- records
 
@@ -229,7 +269,14 @@ class _Purge:
 		self._attached_files(doctype, names)
 		if doctype == "File":
 			self._files(names)
-		self._references(doctype, names)
+		created = dict(
+			frappe.qb.get_query(doctype, fields=["name", "creation"], filters={"name": ["in", names]}).run()
+		)
+		# A name can have been used before by another clinic's record, since deleted (Frappe
+		# reverts a naming series when the last record goes): only rows made since this one's.
+		self._references(doctype, names, since=created)
+		for table in FRAMEWORK_TABLES:
+			frappe.db.delete(table, {"doctype": doctype, "name": ["in", names]})
 		for child in sorted({c for _f, c in child_tables(doctype)}):
 			frappe.db.delete(child, {"parenttype": doctype, "parent": ["in", names]})
 		owner = ["is", "not set"] if company is None else self.company
@@ -245,14 +292,26 @@ class _Purge:
 				self._delete(child, {"company": self.company})
 		self._checkpoint()
 
-	def _references(self, doctype: str, names: list[str]) -> None:
+	def _references(self, doctype: str, names: list[str], since=None, until=None) -> None:
+		"""Framework rows naming these records. `since` ({name: creation}) and `until` limit them
+		to the lifetime of this clinic's record: the same name may belong to another clinic's
+		record before or after it."""
 		for holder, type_field, name_field in self.holders:
 			filters = {type_field: doctype, name_field: ["in", names]}
-			if tables := child_tables(holder):
-				if found := frappe.get_all(holder, filters=filters, pluck="name"):
-					for child in sorted({c for _f, c in tables}):
-						frappe.db.delete(child, {"parenttype": holder, "parent": ["in", found]})
-			self._delete(holder, filters)
+			found = frappe.qb.get_query(holder, fields=["name", name_field, "creation"], filters=filters).run(
+				as_dict=True
+			)
+			found = [
+				r["name"]
+				for r in found
+				if (not since or r["creation"] >= since.get(r[name_field], r["creation"]))
+				and (not until or r["creation"] <= until)
+			]
+			if not found:
+				continue
+			for child in sorted({c for _f, c in child_tables(holder)}):
+				frappe.db.delete(child, {"parenttype": holder, "parent": ["in", found]})
+			self._delete(holder, {"name": ["in", found]})
 
 	def _attached_files(self, doctype: str, names: list[str]) -> None:
 		"""Files attached to the batch that aren't stamped with the clinic (stamped ones go with
@@ -271,53 +330,51 @@ class _Purge:
 			self._delete("File", {"name": ["in", attached]})
 
 	def _files(self, names: list[str]) -> None:
-		"""Remove the stored content of these File rows, unless another File row uses it (Frappe
-		stores identical content once and points every copy at it)."""
-		stored = frappe.get_all(
-			"File",
-			filters={"name": ["in", names]},
-			fields=["file_url", "thumbnail_url", "is_private", "file_name"],
-		)
-		for f in stored:
-			for url in {f.file_url, f.thumbnail_url} - {None, ""}:
-				if url.startswith(("http://", "https://")):
-					continue
-				others = {"name": ["not in", names]}
-				if frappe.db.exists("File", {**others, "file_url": url}) or frappe.db.exists(
-					"File", {**others, "thumbnail_url": url}
-				):
-					continue
-				path = _stored_path(url, f.is_private)
-				if path and os.path.isfile(path):
-					os.remove(path)
-					self.files += 1
+		"""Remove the stored content of these File rows: only a file directly in the files folder,
+		and only when no other File row resolves to it (Frappe stores identical content once and
+		points every copy at it)."""
+		stored = frappe.get_all("File", filters={"name": ["in", names]}, fields=["file_url", "thumbnail_url"])
+		paths = {files.stored_path(url) for f in stored for url in (f.file_url, f.thumbnail_url)} - {None}
+		batch = set(names)
+		for path in sorted(paths):
+			if any(r["name"] not in batch for r in files.rows_using(path)):
+				continue
+			if os.path.isfile(path):
+				os.remove(path)
+				self.files += 1
 
 	def _deleted_documents(self) -> None:
 		"""Deleted Document copies of the clinic's records (deleted earlier by the clinic), and the
 		framework rows (versions, ...) that still point at those records."""
-		doctypes = clinic_doctypes()
+		doctypes = purged_doctypes()
 		for chunk in batches("Deleted Document", {"deleted_doctype": ["in", doctypes]}):
 			mine = [d for d in chunk if _company_of(d.get("data")) == self.company]
 			for d in mine:
-				self._references(d["deleted_doctype"], [d["deleted_name"]])
+				# only rows made while the record lived: its name may be another clinic's now
+				name = d["deleted_name"]
+				born = _created(d.get("data"))
+				self._references(
+					d["deleted_doctype"], [name], since={name: born} if born else None, until=d["creation"]
+				)
 			if mine:
 				self._delete("Deleted Document", {"name": ["in", [d["name"] for d in mine]]})
 				self._checkpoint()
 
 
 def _company_of(data: str | None) -> str | None:
+	return _field(data, "company")
+
+
+def _created(data: str | None):
+	value = _field(data, "creation")
+	return get_datetime(value) if value else None
+
+
+def _field(data: str | None, field: str):
 	try:
-		return (json.loads(data or "{}") or {}).get("company")
+		return (json.loads(data or "{}") or {}).get(field)
 	except ValueError, AttributeError:
 		return None
-
-
-def _stored_path(url: str, is_private) -> str | None:
-	with contextlib.suppress(frappe.ValidationError):
-		return frappe.get_doc(
-			{"doctype": "File", "file_url": url, "file_name": os.path.basename(url), "is_private": is_private}
-		).get_full_path()
-	return None
 
 
 def _reference_holders() -> list[tuple[str, str, str]]:
