@@ -82,7 +82,16 @@ def _clinic_for_admin() -> str:
 	contact, member of that clinic only) and the clinic may export. Never from an argument."""
 	clinic, user = api.current_clinic(), frappe.session.user
 	kind, member_of = tenancy.access(user)
-	if clinic and kind == tenancy.CLINIC and member_of == clinic and lifecycle.can(clinic, "export"):
+	# A support user under a grant gets the clinic's access class too (tenancy.access), but isn't a
+	# member: only members export (support access also refuses these methods by name).
+	member = tenancy.user_clinics(user) == {clinic}
+	if (
+		clinic
+		and kind == tenancy.CLINIC
+		and member_of == clinic
+		and member
+		and lifecycle.can(clinic, "export")
+	):
 		if ADMIN_ROLE in frappe.get_roles(user):
 			return clinic
 		if frappe.db.get_value("Clinic Account", clinic, "primary_contact") == user:

@@ -33,7 +33,7 @@ from clinic_network.tests.data_helpers import (
 	throwaway_clinic,
 	zip_records,
 )
-from clinic_network.tests.fixtures import ensure_master_key, make_two_clinics
+from clinic_network.tests.fixtures import ensure_master_key, make_two_clinics, make_user
 
 SECRET_A = "synthetic secret of clinic A"
 SECRET_B = "synthetic secret of clinic B"
@@ -595,6 +595,22 @@ class TestDownload(ExportTestCase):
 		# B's admin on B's own address may export B, never fetch A's export by name
 		with on_host(self.f.B.company, self.admin["B"]), self.assertRaises(frappe.PermissionError):
 			export.download(export=doc.name)
+
+	def test_a_support_user_under_a_grant_cant_export(self):
+		from clinic_network import support_access
+
+		doc = self.export_as_admin("A")
+		support = make_user("support-export@platform.test", [support_access.SUPPORT_ROLE, "Clinic Admin"])
+		with (
+			patch.object(tenancy, "_support_grant_clinic", return_value=self.f.A.company),
+			on_host(self.f.A.company, support),
+		):
+			self.assertEqual(tenancy.access(support), (tenancy.CLINIC, self.f.A.company))
+			for call in (lambda: export.download(export=doc.name), export.download, export.request_export):
+				with self.assertRaises(frappe.PermissionError):
+					call()
+		for method in ("download", "request_export"):  # and support access refuses them by route
+			self.assertTrue(support_access.NO_FILE_METHODS.search(f"clinic_network.data.export.{method}"))
 
 	def test_primary_contact_counts_as_admin(self):
 		self.export_as_admin("A")
