@@ -728,6 +728,10 @@ class TestWritesWithoutHooks(IntegrationTestCase):
 		needs = {"sign_in", "read", "write"}
 		self.assertEqual(set(suspension.request_needs("/api/method/run_doc_method", args=args)), needs)
 		self.assertEqual(set(suspension.request_needs("/api/v2/method/run_doc_method", args=v2)), needs)
+		# frappe.app runs form_dict.cmd whatever the path says
+		self.assertEqual(
+			set(suspension.request_needs("/api/method/logout", cmd="run_doc_method", args=args)), needs
+		)
 		path = "/api/v2/document/Clinical Procedure/x/method/complete_procedure"
 		self.assertEqual(set(suspension.request_needs(path)), needs)
 		module = "/api/v2/method/Patient Appointment/update_status"

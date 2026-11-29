@@ -301,7 +301,8 @@ def requested_method(path: str, args: dict | None = None) -> tuple[str | None, s
 
 def request_needs(path: str, cmd: str | None = None, args: dict | None = None) -> tuple[str, ...]:
 	"""Capabilities a request to `path` needs (the order is the order they are checked in)."""
-	method, doc_method = (cmd, None) if cmd else requested_method(path, args)
+	# frappe.app dispatches on form_dict.cmd before looking at the path, so cmd wins
+	method, doc_method = requested_method(f"/api/method/{cmd}", args) if cmd else requested_method(path, args)
 	page = "/" + path.strip("/")
 	if doc_method in WRITE_DOC_METHODS:
 		return ("sign_in", "read", "write")
