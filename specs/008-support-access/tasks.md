@@ -102,6 +102,13 @@ description: "Task list for Support Access Grants (Wave 2, batch B3)"
   written back, the "logged out" Activity Log row; `api_secret` removed with the key; a failed
   revocation leaves the old cookie working
 
+## Phase 12: Review of #22 (head 0273ffe)
+
+- [X] T032 R2: a cache outage doesn't stop a revocation (the scan's Redis errors are logged); the
+  approval's audit step registers before the session clear-out; test first
+- [X] T033 `hscan_iter` instead of `hgetall`, one `hdel`; the "logged out" row only for users who
+  had a session, with the caller's reason; main (8152764, #20 and #21) merged
+
 ## Phase 9: Fourth independent review (head 0f24118)
 
 - [X] T026 R-A: the print/export filter checks what Frappe will dispatch (its API URL map, the

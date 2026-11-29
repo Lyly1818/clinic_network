@@ -14,35 +14,56 @@ revocation whose API key survives, half a domain withdrawal).
   back after the response (`frappe.local.session_obj`) and clears its cookies.
 """
 
+import pickle
+
 import frappe
+import redis
 from frappe.core.doctype.activity_log.feed import logout_feed
 
 REASON = "Force Logged out by the user"
 
 
 def end_sessions(users: list[str] | tuple[str, ...], reason: str = REASON) -> None:
-	users = [user for user in dict.fromkeys(users or ()) if user and user != "Guest"]
+	users = {user for user in users or () if user and user != "Guest"}
 	if not users:
 		return
 	table = frappe.qb.DocType("Sessions")
-	stored = frappe.qb.from_(table).select(table.sid).where(table.user.isin(users)).run(pluck=True)
+	rows = frappe.qb.from_(table).select(table.sid, table.user).where(table.user.isin(users)).run()
+	stored = [sid for sid, _user in rows]
 	if stored:
 		frappe.qb.from_(table).delete().where(table.user.isin(users)).run()
-		for user in users:
+		for user in sorted({user for _sid, user in rows}):  # only users who had a session
 			logout_feed(user, reason)
 	if frappe.session.user in users:
 		_end_this_requests_session()
 
 	def drop_cached() -> None:
-		for sid_hash in stored:
-			frappe.cache.hdel("session", sid_hash)
-		for sid_hash, data in (frappe.cache.hgetall("session") or {}).items():
-			if isinstance(data, dict) and data.get("user") in users:
-				# Redis returns the hash's keys as bytes; Frappe's in-process copy is keyed by str
-				frappe.cache.hdel("session", sid_hash.decode() if isinstance(sid_hash, bytes) else sid_hash)
+		# The rows are gone, which is what ends the sessions (a missing row is never read back into
+		# the cache); dropping cached copies only makes it immediate. A cache outage must not undo
+		# the end, nor stop the other after-commit callbacks.
+		try:
+			keys = set(stored) | set(_cached_sessions_of(users))
+			if keys:
+				frappe.cache.hdel("session", list(keys))
+		except redis.exceptions.RedisError:
+			frappe.logger("clinic_network").warning("Session cache not cleared", exc_info=True)
 
 	drop_cached()
 	frappe.db.after_commit.add(drop_cached)
+
+
+def _cached_sessions_of(users: set[str]) -> list[str]:
+	"""Session cache keys of `users`, found by scanning the cache (a session can be cached with no
+	row). Keys as str: Frappe's in-process copy of the hash is keyed by str."""
+	keys = []
+	for key, raw in frappe.cache.hscan_iter(frappe.cache.make_key("session")):
+		try:
+			data = pickle.loads(raw)
+		except Exception:
+			continue
+		if isinstance(data, dict) and data.get("user") in users:
+			keys.append(key.decode() if isinstance(key, bytes) else key)
+	return keys
 
 
 def _end_this_requests_session() -> None:

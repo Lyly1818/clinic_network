@@ -616,8 +616,25 @@ class TestSignInsEndInOneTransaction(SupportAccessCase):
 		self.assertFalse(self.is_support(self.whoami(SUBDOMAIN["A"], headers=cookie)))
 		frappe.cache.hdel("session", sid_hash)
 
+	def test_a_cache_outage_doesnt_stop_a_revocation(self):
+		"""The rows are what end the sessions; a cache that can't be reached is logged, not raised."""
+		import redis
+
+		grant = self.live_grant("A")
+		self.signed_in_twice()
+		cache_class = type(frappe.cache)
+		down = redis.exceptions.ConnectionError("synthetic outage")
+		with patch.object(cache_class, "hscan_iter", side_effect=down):
+			response = self.as_(self.admin["A"], "post", M + "revoke", self.own["A"], json={"grant": grant})
+		self.assertEqual(response.status_code, 200, response.data)
+		self.assertEqual(self.status_of(grant), "Revoked")
+		self.assertEqual(self.session_rows(), 0)
+		self.assertFalse(self.is_support(self.whoami(SUBDOMAIN["A"], headers=self.cookie)))
+		ended = [r.reason for r in TestAudit.rows(self, grant, prefix="Support access ended")]
+		self.assertEqual(len(ended), 1, ended)
+
 	def test_the_requests_own_ended_session_is_not_written_back(self):
-		with set_user(self.support):
+		with set_user(self.support), patch("frappe.auth.clear_cookies"):
 			frappe.local.session_obj = sentinel = object()
 			try:
 				sessions.end_sessions([self.support])

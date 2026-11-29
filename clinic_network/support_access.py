@@ -380,10 +380,11 @@ def approve(grant: str) -> str:
 	doc.status, doc.approved_by, doc.approved_on = APPROVED, frappe.session.user, now
 	doc.signature = _sign(doc)
 	_write(doc)
+	# the audit step first: its after-commit callback must not wait on the session cache's
+	_log_step(doc, f"Support access approved: for {doc.platform_user} until {_ts(doc.expires_on)}")
 	# A sign-in that passed its grant check just before that grant ended survives the end's
 	# clear-out: no session from before this approval carries into it.
-	sessions.end_sessions([doc.platform_user])
-	_log_step(doc, f"Support access approved: for {doc.platform_user} until {_ts(doc.expires_on)}")
+	sessions.end_sessions([doc.platform_user], reason="Support access approved: earlier sessions ended")
 	return doc.status
 
 
@@ -434,7 +435,7 @@ def _end(doc, status: str, by: str | None = None) -> None:
 def _end_sign_ins(user: str) -> None:
 	"""A grant's sessions and API key end with it, so none is valid again under a later grant. The
 	platform issues a new key for the next one. All in the caller's transaction."""
-	sessions.end_sessions([user])
+	sessions.end_sessions([user], reason="Support access ended")
 	if frappe.db.get_value("User", user, "api_key"):
 		frappe.db.set_value("User", user, "api_key", None, update_modified=False)
 		remove_encrypted_password("User", user, "api_secret")

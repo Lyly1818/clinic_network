@@ -178,8 +178,10 @@ through `frappe.sessions.clear_sessions`, whose `delete_session` commits after e
 failure later in `approve`, `revoke` or the expiry job rolls back the grant's change, its audit
 step, the session deletes and the key removal (`api_key` and the stored `api_secret`) together.
 The cached sessions are dropped at once and again after the commit, by row and by user (a session
-can be cached with no row). When the support user ends their own grant, their request doesn't
-write its session back after the response, and its cookies are cleared.
+can be cached with no row). A cache that can't be reached is logged, not raised: deleting the rows
+is what ends the sessions. When the support user ends their own grant, their request doesn't write
+its session back after the response, and its cookies are cleared. `approve` registers its audit
+step before the session clear-out, so the step's after-commit callback runs first.
 
 ## Known limits
 
