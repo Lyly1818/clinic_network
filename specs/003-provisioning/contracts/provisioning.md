@@ -102,7 +102,9 @@ Platform Admin.
   Frappe's set-password page to go to. Frappe's own expiry (`reset_password_link_expiry_duration`,
   20 minutes by default, unchanged) therefore starts at the click, not when the email was sent.
 - The link is always on the platform subdomain, never on a clinic's own domain (whoever controls
-  that domain's DNS would receive the token).
+  that domain's DNS would receive the token). The host comes from `passwords.platform_subdomain`
+  (the helper password-reset links use too); if the clinic has no verified platform subdomain,
+  nothing is sent: the build fails, and a resend is refused.
 - If the link expired or was lost, a Platform Admin sends a new one (`resend_activation`), as long
   as the admin still has no password.
 - Refused, all with "This link is invalid or has expired." and without burning the token: unknown,

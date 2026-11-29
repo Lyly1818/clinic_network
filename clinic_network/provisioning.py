@@ -21,7 +21,7 @@ from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.utils import add_to_date, cint, escape_html, get_datetime, now_datetime, validate_email_address
 
-from clinic_network import domains, tenancy, user_links
+from clinic_network import domains, passwords, tenancy, user_links
 
 SIGNUP = "Clinic Signup"
 PENDING, VERIFIED, PROVISIONED, FAILED, EXPIRED = "Pending", "Verified", "Provisioned", "Failed", "Expired"
@@ -370,7 +370,7 @@ def resend_activation(signup: str) -> None:
 	doc = frappe.get_doc(SIGNUP, signup, for_update=True)
 	if doc.status != PROVISIONED or not _awaits_activation(doc):
 		frappe.throw(_("This signup's admin has no activation pending."))
-	_send_activation(doc, f"{doc.claimed_slug}.{domains.platform_domain()}")
+	_send_activation(doc, _activation_host(doc.company))
 	_save(doc)
 
 
@@ -493,7 +493,17 @@ def _build(doc) -> None:
 	account = frappe.get_doc("Clinic Account", company)
 	account.primary_contact = user.name
 	account.save()
-	_send_activation(doc, host)
+	_send_activation(doc, _activation_host(company))
+
+
+def _activation_host(company: str) -> str:
+	"""Where activation links go: the clinic's verified platform subdomain and nothing else
+	(passwords.platform_subdomain never returns a clinic's own domain, whose DNS is in other hands).
+	Without one, nothing is sent."""
+	host = passwords.platform_subdomain(company)
+	if not host:
+		frappe.throw(_("This clinic has no verified platform address to send the activation link to."))
+	return host
 
 
 def _create_company(doc) -> str:
@@ -675,14 +685,12 @@ def _signup_by_activation(token: str | None) -> str | None:
 
 
 def _on_platform_subdomain(doc) -> bool:
-	"""The request is on the signup's own `<slug>.<platform domain>`: the only address activation
+	"""The request is on the clinic's verified platform subdomain: the only address activation
 	links are sent to. Not another host of the clinic (its own domain's DNS is in other hands)."""
 	if not tenancy.in_request():
 		return False
 	host = tenancy.normalise_host(frappe.local.request.host)
-	return (
-		host == f"{doc.claimed_slug}.{domains.platform_domain()}" and tenancy.request_clinic() == doc.company
-	)
+	return tenancy.request_clinic() == doc.company and host == passwords.platform_subdomain(doc.company)
 
 
 def awaits_activation(doc) -> bool:

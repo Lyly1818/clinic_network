@@ -720,12 +720,27 @@ class TestProvisioning(ProvisioningCase):
 			signup.activation_hash, hashlib.sha256(second.encode()).hexdigest()
 		)  # the old link is dead
 
+		# without a verified platform subdomain nothing is sent (never a fallback to another domain)
+		frappe.db.set_value("Clinic Domain", subdomain, "dns_verified", 0)
+		with mailbox() as none, set_user(self.f.platform), self.assertRaises(frappe.ValidationError):
+			provisioning.resend_activation(signup.name)
+		self.assertEqual(none.sent, [])
+		frappe.db.set_value("Clinic Domain", subdomain, "dns_verified", 1)
+
 		from frappe.utils.password import update_password
 
 		update_password(signup.email, "Synthetic-Pass-4-Tests!")
 		with mailbox() as none, set_user(self.f.platform), self.assertRaises(frappe.ValidationError):
 			provisioning.resend_activation(signup.name)
 		self.assertEqual(none.sent, [])
+
+	def test_the_build_fails_rather_than_send_a_link_elsewhere(self):
+		with mailbox() as box:
+			name = confirmed_signup(box)
+			with patch("clinic_network.passwords.platform_subdomain", return_value=None):
+				run_job(name)
+		self.assertEqual(frappe.db.get_value("Clinic Signup", name, "status"), "Failed")
+		self.assertFalse([m for m in box.sent if "clinic-activate" in m["message"]])
 
 	def test_released_slug_can_be_signed_up_again_but_never_a_clinics(self):
 		from clinic_network.tests.fixtures import make_company

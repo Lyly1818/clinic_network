@@ -24,8 +24,9 @@ from clinic_network import domains, tenancy
 def platform_subdomain(company: str) -> str | None:
 	"""The clinic's verified `<slug>.<platform domain>` (Clinic Provisioning Settings), or None: no
 	platform domain set, or a clinic without one. Its members then get upstream's link, which
-	fails closed. Stricter than `domains._platform_subdomain`, which falls back to any verified
-	domain for a clinic set up by hand."""
+	fails closed. Stricter than `domains._primary_after_withdrawal`, which falls back to any
+	verified domain for a clinic set up by hand. The one helper for links that carry a secret
+	(password reset, activation)."""
 	base = domains.platform_domain()
 	if not base:
 		return None
