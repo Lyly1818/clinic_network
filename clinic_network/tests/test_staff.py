@@ -432,6 +432,19 @@ class TestInvite(StaffCase):
 		self.accept(token)
 		self.assertTrue(frappe.db.exists("User", email))
 
+	def test_two_sends_at_the_same_moment_cant_pass_the_cap(self):
+		"""The cap is decided on the counter's value after this send counted itself: a send that read
+		the counter just before another one counted can't go one past (re-check nit)."""
+		email = new_email()
+		for _ in range(staff.MAILS_PER_ADDRESS):
+			self.invite(email)
+		# what a second request would have read before the last send above counted itself
+		with patch.object(frappe.cache, "get", return_value=staff.MAILS_PER_ADDRESS - 1):
+			self.assertFalse(staff._mail_allowed(self.S.company, email))
+		# the refused send was undone: another clinic still has its whole per-address cap
+		self.invite(email, admin=self.T.admin)
+		self.assertEqual(len(self.box.to(email)), staff.MAILS_PER_ADDRESS + 1)
+
 	def test_a_site_wide_ceiling_per_address(self):
 		email = new_email()
 		with patch.object(staff, "MAILS_PER_ADDRESS_SITE", 2):
@@ -686,6 +699,24 @@ class TestDeactivationLeftovers(StaffCase):
 		with set_user("Administrator"):
 			staff.check_job(method="frappe.desk.doctype.bulk_update.bulk_update.submit_cancel_or_update_docs")
 
+	def test_a_refused_job_is_audited_for_the_members_clinic(self):
+		"""Frappe calls before_job outside execute_job's try: no Error Log row, so the clinic's own
+		audit trail is the only record that a former member's job was stopped (re-check S4)."""
+		user = self.make_member()
+		frappe.db.set_value("User", user, "enabled", 0)
+		method = "frappe.desk.doctype.bulk_update.bulk_update.submit_cancel_or_update_docs"
+		with set_user(user), self.assertRaises(frappe.AuthenticationError):
+			staff.check_job(method=method, kwargs={"doctype": "Patient", "data": "secret-argument"})
+		rows = frappe.get_all(
+			"Clinic Audit Log",
+			filters={"action": staff.AUDIT_ACTION, "reference_doctype": "User", "reference_name": user},
+			fields=["company", "user", "reason"],
+		)
+		self.assertEqual(len(rows), 1, rows)
+		self.assertEqual((rows[0].company, rows[0].user), (self.S.company, user))
+		self.assertIn(method, rows[0].reason)
+		self.assertNotIn("secret-argument", rows[0].reason)  # the method name only, never its arguments
+
 
 class TestConcurrentAdminChanges(StaffCase):
 	def test_the_last_admin_check_runs_under_the_clinic_account_lock(self):
@@ -704,6 +735,27 @@ class TestConcurrentAdminChanges(StaffCase):
 			staff.deactivate(second)
 			staff.set_roles(third, ["Physician"])
 		self.assertEqual(calls, ["lock", "check", "lock", "check"])
+
+	def test_accept_takes_the_clinic_lock_before_the_invite_row(self):
+		"""deactivate and set_roles lock the clinic first; accept does too, so the three never wait on
+		each other in a cycle (accept: invite row, then the admins' User rows; deactivate: the admin's
+		User row, then their invites) and MariaDB never rolls one back as a deadlock (re-check S5)."""
+		calls = []
+		lock_clinic, lock_invite = staff._lock_clinic, staff._lock_invite
+		email = new_email()
+		self.invite(email)
+		token = self.box.token_for(email)
+		with (
+			patch.object(
+				staff, "_lock_clinic", side_effect=lambda c: (calls.append("clinic"), lock_clinic(c))[1]
+			),
+			patch.object(
+				staff, "_lock_invite", side_effect=lambda n: (calls.append("invite"), lock_invite(n))[1]
+			),
+		):
+			self.accept(token)
+		self.assertEqual(calls, ["clinic", "invite"])
+		self.assertTrue(frappe.db.exists("User", email))
 
 
 class TestRoleProfiles(StaffCase):
