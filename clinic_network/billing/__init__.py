@@ -492,13 +492,17 @@ def _apply(profile, event) -> tuple[str, str]:
 			return refusal
 	elif flt(inv.outstanding_amount) <= 0:
 		return STALE, "The invoice is already paid"
-	rank = 1 if succeeded else 0
-	if profile.last_event_id and (event.created, rank) <= (
-		cint(profile.last_event_created),
-		cint(profile.last_event_rank),
-	):
+	# Ordering (card A2): a failure older than the last payment event applied to this clinic, or
+	# at the same second as a success, is stale and can't move it to Past due. A success needs no
+	# ordering: it's booked, and the clinic is Active exactly when nothing is left unpaid, whatever
+	# order the events came in (two invoices paid in the same second must both count).
+	key = (event.created, 1 if succeeded else 0)
+	last = (cint(profile.last_event_created), cint(profile.last_event_rank))
+	newer = not profile.last_event_id or key > last
+	if not succeeded and not newer:
 		return STALE, "Older than the last payment event applied to this clinic"
-	_remember(profile, event.created, rank, event.id, "Succeeded" if succeeded else "Failed")
+	if newer:
+		_remember(profile, *key, event.id, "Succeeded" if succeeded else "Failed")
 	if succeeded and _unpaid(profile.customer):
 		# Paying an old invoice while newer ones are open doesn't make the clinic Active (that
 		# would restart the grace period every month).

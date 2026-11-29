@@ -299,16 +299,23 @@ class TestWebhookDedupAndOrdering(BillingTestCase):
 		profile_doc = profile(self.one)
 		self.assertEqual((profile_doc.last_event_created, profile_doc.last_event_rank), (now, 1))
 
-	def test_stale_success_still_books_the_payment_but_not_the_status(self):
+	def test_a_late_success_books_the_payment_but_a_newer_unpaid_invoice_keeps_past_due(self):
 		now = int(time.time())
+		newer = second_invoice(self.invoice)
+		self.assertEqual(deliver(event(PAYMENT_FAILED, self.one, invoice=newer, created=now - 60)), "Applied")
 		late = event(PAYMENT_SUCCEEDED, self.one, invoice=self.invoice, created=now - 120)
-		profile_doc = profile(self.one)
-		# A newer failure (another invoice) was applied first.
-		billing._remember(profile_doc, now - 60, 0, "evt_newer", "Failed")
-		lifecycle.payment_failed(self.one, "synthetic: newer invoice failed")
-		self.assertEqual(deliver(late), "Stale")
+		self.assertEqual(deliver(late), "Applied")
 		self.assertEqual(status(self.one), lifecycle.PAST_DUE)
-		self.assertEqual(invoices(self.one)[0].outstanding_amount, 0)
+		self.assertEqual(frappe.db.get_value("Sales Invoice", self.invoice, "outstanding_amount"), 0)
+		self.assertEqual(profile(self.one).last_payment_status, "Failed")  # the newest event stays
+
+	def test_two_invoices_paid_in_the_same_second_make_the_clinic_active(self):
+		now = int(time.time())
+		newer = second_invoice(self.invoice)
+		lifecycle.payment_failed(self.one, "synthetic")
+		self.assertEqual(pay(self.one, self.invoice, created=now), "Applied")
+		self.assertEqual(pay(self.one, newer, created=now), "Applied")
+		self.assertEqual(status(self.one), lifecycle.ACTIVE)
 
 	def test_concurrent_duplicate_is_caught_by_the_primary_key(self):
 		payload = event(PAYMENT_FAILED, self.one, invoice=self.invoice)

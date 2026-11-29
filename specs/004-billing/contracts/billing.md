@@ -101,13 +101,15 @@ signature check (`_system` refuses to run in a signed-in user's request). In ord
    platform Payment Entry for this Customer with that gateway payment id and a reference to this
    invoice means it's booked; one referencing another invoice → `Rejected`.
 6. **Failed** for an invoice already paid → `Stale`.
-7. **Ordering**: key = (`created`, 1 for success / 0 for failure). If not greater than the
-   profile's last applied key → `Stale` (a booked payment stays booked). Otherwise the profile
-   records the key and status. A success while other platform invoices of the clinic are unpaid
-   → `Applied`, status unchanged. Otherwise the lifecycle is called:
-   `payment_succeeded(company, reason)` or `payment_failed(company, reason)`. A success for a
-   Cancelled/Archived clinic raises `IllegalTransition` in the lifecycle → `Ignored` (payment kept,
-   no reactivation).
+7. **Ordering**: key = (`created`, 1 for success / 0 for failure). A **failure** whose key isn't
+   greater than the profile's last applied key → `Stale` (a stale "failed" can't move a clinic to
+   Past due after a newer "succeeded"). A **success** isn't ordered: it's booked, and the clinic
+   is Active exactly when no platform invoice of it is unpaid, whatever order events came in
+   (two invoices paid in the same second both count). A newer key is recorded on the profile.
+   A success while other platform invoices are unpaid → `Applied`, status unchanged. Otherwise the
+   lifecycle is called: `payment_succeeded(company, reason)` or `payment_failed(company, reason)`.
+   A success for a Cancelled/Archived clinic raises `IllegalTransition` in the lifecycle →
+   `Ignored` (payment kept, no reactivation).
 8. One **Clinic Billing Event** row with the outcome.
 
 Outcomes: `Applied`, `Stale`, `Ignored`, `Rejected` (and `Duplicate`, not stored).
