@@ -14,10 +14,11 @@ a clinical app declares later is included without a change here:
 | Records | every installed, non-virtual DocType with `scope_of(dt) == "direct"` and a `company` field, `company = <clinic>` | yes | deleted |
 | Child rows (`via_parent`) | the table fields of those DocTypes, `parenttype` + `parent` | nested in the parent's JSON, plus a CSV per table field | deleted with the parent |
 | Files | `File` rows of the clinic (File is `direct`, stamped from what it's attached to), plus any File attached to a purged record | contents under `files/` | rows deleted; stored file removed unless another clinic's File row uses the same `file_url` |
-| References to its records | `framework` DocTypes' Dynamic Link pairs (Version, DocShare, User Permission, Activity Log, Notification Log, Email Queue, ...) naming a purged record | no | deleted |
+| References to its records | `framework` rows naming a purged record by DocType and name: every Dynamic Link pair (DocShare, User Permission, Activity Log, View Log, ...) and the Data-field pairs in `purge.DATA_REFERENCES` (Version, Email Queue, Error Log, Notification Log, Milestone, Access Log), with their child rows | no | deleted |
+| Its rows in shared records | child rows with `company` = the clinic under records it doesn't own (a global Item's Item Default, a Supplier's Party Account) | no | deleted (they point at its deleted accounts and warehouses) |
 | Deleted Document copies | `Deleted Document` of a `direct` DocType whose stored `company` is the clinic | no | deleted, with their references |
 | Audit seals | `Clinic Audit Seal` of the clinic (platform scope, hashes only) | no | deleted (decision D5) |
-| Users | users whose only clinic membership is this clinic | no | deleted; the primary contact is disabled and loses its memberships (D3) |
+| Users | users whose only clinic membership is this clinic (staff by User Permission, portal clients by `Patient.user_id`), with the unstamped Contact Frappe made for each | no | deleted; the primary contact is disabled and loses its memberships (D3) |
 | Export files | `private/clinic_exports/<sha256(company)[:16]>/` | — | deleted |
 | Data key | `Clinic Account.wrapped_data_key` | used to decrypt | cleared last |
 
@@ -106,13 +107,15 @@ rerun carries on; the whole run is one `api.cross_clinic("purge of a cancelled c
 
 1. `purge_allowed(company)` or stop, recording nothing. Open (or resume) the clinic's Clinic Purge
    Log: status Running, attempts + 1.
-2. For each clinic DocType, in batches of names: Files attached to the batch (stored file removed
+2. Users (D3), first: portal clients are found through `Patient.user_id`, which the next step
+   deletes.
+3. For each clinic DocType, in batches of names: Files attached to the batch (stored file removed
    unless still used), framework references naming the batch, child rows, then the rows.
    `File` rows of the clinic: stored file removed unless another File row uses the same URL.
-3. Deleted Document copies of the clinic's records, and their references.
-4. Users (D3), then the remaining User Permissions on the Company.
-5. Clinic Audit Seals; the export folder.
-6. `wrapped_data_key` cleared (and the in-process key cache), then `lifecycle.mark_purged(company,
+4. The clinic's child rows in shared records.
+5. Deleted Document copies of the clinic's records, and their references.
+6. The remaining User Permissions on the Company; Clinic Audit Seals; the export folder.
+7. `wrapped_data_key` cleared (and the in-process key cache), then `lifecycle.mark_purged(company,
    reason with counts)`, in the same transaction; log Done.
 
 A failure rolls back the current batch, marks the log Failed (error class), writes the traceback

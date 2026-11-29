@@ -116,6 +116,15 @@ class TestPurge(IntegrationTestCase):
 			patient = frappe.get_doc("Patient", c.patient)
 			audit.write_entries([audit._entry(patient, "read", None)])
 			audit.seal_company(c.company)
+		cls.item = frappe.get_doc(
+			{
+				"doctype": "Item",
+				"item_code": "Purge Test Item (Test)",
+				"item_group": "All Item Groups",
+				"stock_uom": "Nos",
+				"item_defaults": [{"company": cls.p.company}, {"company": cls.q.company}],
+			}
+		).insert()
 		tenancy.clear_membership_cache()
 
 	def setUp(self):
@@ -152,6 +161,10 @@ class TestPurge(IntegrationTestCase):
 		}
 		p_names = {dt: names for dt, names in p_names.items() if names}
 		p_users = [p.admin, p.staff, p.client]
+		self.assertTrue(frappe.db.exists("Contact", {"user": p.staff}))  # Frappe's own contact of the user
+		own_contacts = frappe.db.count(
+			"Contact", {"user": ["in", [p.staff, p.client]], "company": ["is", "not set"]}
+		)
 		p_paths = {k: file_path(n) for k, n in self.files["P"].items()}
 		self.assertEqual(p_paths["shared"], file_path(self.files["Q"]["shared"]))  # stored once
 		os.makedirs(os.path.dirname(export.folder_path(p.company)), exist_ok=True)
@@ -209,6 +222,10 @@ class TestPurge(IntegrationTestCase):
 		)
 		for user in (p.staff, p.client):
 			self.assertFalse(frappe.db.exists("User", user), user)
+			self.assertFalse(frappe.db.exists("Contact", {"user": user}), user)
+		# a shared record keeps only the other clinics' rows
+		defaults = frappe.get_all("Item Default", filters={"parent": self.item.name}, pluck="company")
+		self.assertEqual(defaults, [q.company])
 		# the primary contact is kept for the Clinic Account, disabled and in no clinic (D3)
 		self.assertEqual(frappe.db.get_value("User", p.admin, "enabled"), 0)
 		self.assertFalse(frappe.get_all("User Permission", filters={"user": p.admin}))
@@ -230,7 +247,9 @@ class TestPurge(IntegrationTestCase):
 		log = frappe.get_doc("Clinic Purge Log", log)
 		self.assertEqual((log.status, log.attempts), ("Done", 2))
 		counts = json.loads(log.deleted)
-		self.assertEqual({dt: counts.get(dt) for dt in p_names}, {dt: len(n) for dt, n in p_names.items()})
+		expected = {dt: len(n) for dt, n in p_names.items()}
+		expected["Contact"] += own_contacts
+		self.assertEqual({dt: counts.get(dt) for dt in p_names}, expected)
 		self.assertEqual(log.users_deleted, 2)
 		self.assertGreaterEqual(log.files_deleted, 1)
 		for name in (p.patient, "Patient P", p.admin):

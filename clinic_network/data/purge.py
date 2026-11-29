@@ -118,6 +118,7 @@ class _Purge:
 		self._checkpoint()
 		for doctype in clinic_doctypes():
 			self._doctype(doctype)
+		self._company_rows_of_shared_records()
 		self._deleted_documents()
 		self._delete("User Permission", {"allow": "Company", "for_value": self.company})
 		self._delete("Clinic Audit Seal", {"company": self.company})
@@ -188,6 +189,12 @@ class _Purge:
 
 				clear_sessions(user=user, force=True)
 				continue
+			# The Contact Frappe made for the user (not stamped with a clinic): User.on_trash only
+			# unlinks it, which would keep the person's name and email.
+			if own := frappe.get_all(
+				"Contact", filters={"user": user, "company": ["is", "not set"]}, pluck="name"
+			):
+				self._records("Contact", own, company=None)
 			# force: the platform's own records may still name the user (Clinic Lifecycle Event.user);
 			# permanently: no Deleted Document copy of the user.
 			with api.cross_clinic(REASON):
@@ -215,15 +222,28 @@ class _Purge:
 			self._records(doctype, names)
 			self._checkpoint()
 
-	def _records(self, doctype: str, names: list[str]) -> None:
-		"""One batch: its files, the framework rows pointing at it, its child rows, then the rows."""
+	def _records(self, doctype: str, names: list[str], company: str | None = "") -> None:
+		"""One batch: its files, the framework rows pointing at it, its child rows, then the rows.
+		Rows are the clinic's (`company` = the clinic) unless `company=None`: unstamped rows the
+		caller selected as the clinic's."""
 		self._attached_files(doctype, names)
 		if doctype == "File":
 			self._files(names)
 		self._references(doctype, names)
 		for child in sorted({c for _f, c in child_tables(doctype)}):
 			frappe.db.delete(child, {"parenttype": doctype, "parent": ["in", names]})
-		self._delete(doctype, {"company": self.company, "name": ["in", names]})
+		owner = ["is", "not set"] if company is None else self.company
+		self._delete(doctype, {"company": owner, "name": ["in", names]})
+
+	def _company_rows_of_shared_records(self) -> None:
+		"""Child rows that name the clinic's Company inside records it doesn't own (a global Item's
+		Item Default for the clinic, a Supplier's Party Account, ...): they point at its deleted
+		accounts and warehouses, and would stop those records from being saved."""
+		for child in frappe.get_all("DocType", filters={"istable": 1, "is_virtual": 0}, pluck="name"):
+			df = frappe.get_meta(child).get_field("company")
+			if df and df.fieldtype == "Link" and df.options == "Company" and frappe.db.table_exists(child):
+				self._delete(child, {"company": self.company})
+		self._checkpoint()
 
 	def _references(self, doctype: str, names: list[str]) -> None:
 		for holder, type_field, name_field in self.holders:
