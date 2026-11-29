@@ -1,0 +1,77 @@
+# Implementation Plan: Password reset on the clinic's address, and no user probing through links
+
+**Branch**: `012-user-link-fixes` | **Date**: 2026-11-28 | **Spec**: [spec.md](spec.md)
+
+## Summary
+
+Two internal modules, each with its own hooks part so no other feature's part is edited:
+
+- `clinic_network/passwords.py` + `hooks_parts/passwords.py`
+  - `extend_doctype_class["User"] = ClinicUserMixin`: overrides `User._reset_password`, the one
+    place Frappe builds every set-password link (Forgot Password, welcome email, expired password
+    at sign-in, user invitations). It calls `super()` without sending, swaps the host for the
+    member's clinic domain (`clinic_reset_link`), then sends the mail itself. A user with no clinic
+    yet and no platform role gets the request's clinic: Marley's "Invite as User" creates the
+    portal user (and builds its welcome link) before it sets `Patient.user_id`. Upstream's
+    `reset_password` endpoint is untouched, so its rate limit and generic answer stay as they are.
+  - `override_whitelisted_methods["frappe.core.doctype.user.user.update_password"]`: when a key
+    is given, looks the key's user up and, if they may not sign in on this host
+    (`tenancy.sign_in_refusal`), answers 410 with upstream's invalid-link text before upstream
+    changes the password, clears sessions or touches the redirect cache. Otherwise it calls
+    upstream's `update_password` unchanged. On the right host nothing else is needed: `login_as`
+    then passes `on_login`.
+- `clinic_network/user_links.py` + `hooks_parts/user_links.py`
+  - `has_permission["*"]`: Frappe runs permission hooks in `Document.insert`/`_save` right before
+    `_validate_links`, and no document event runs earlier, so this is the only generic hook that
+    can answer before "Could not find User". For a clinic member acting as themselves, on
+    `create`/`write`/`submit`, every Link-to-User value (from `meta.get_link_fields()` of the
+    DocType and of its child tables, plus Dynamic Links set to `User`) must be a member of the
+    record's clinic (`doc.company`, else the member's clinic: on insert this runs before
+    `stamp_company`), or equal to a stored value of that field. Otherwise one `PermissionError`.
+  - `override_whitelisted_methods` for `frappe.desk.form.assign_to.add` / `add_multiple` and
+    `frappe.share.add` / `set_permission`: they insert the ToDo / DocShare with
+    `ignore_permissions=True`, so the hook above never sees the user; each checks the users it is
+    given (`check_users`, same rule and answer) and then calls upstream unchanged.
+
+Why not the alternatives:
+
+- `doc_events` on User `validate_reset_password` runs too late in `update_password` (after the
+  password is written) and can't change the link.
+- Overriding `reset_password` would mean copying its rate limit and generic answer, and would miss
+  the welcome email, the expired-password link and invitations.
+- Setting `frappe.local.conf.host_name` around the call would also change every other URL built
+  in the request and depends on how the site config object is shared.
+- Putting the link check into `scope.has_permission` would mix it into the read path; a separate
+  hook is simpler and Frappe runs all `has_permission` hooks for writes (any denial wins).
+
+## Coordination with PR #5 (`003-provisioning`, not merged)
+
+PR #5's `_send_activation` parses the key out of `user._reset_password()` and builds the link to
+the clinic host itself, because upstream's link points to the platform. With this change,
+`user._reset_password()` already returns the clinic link for a member, so `_send_activation` can
+use it directly (or call `passwords.clinic_reset_link`). Whichever PR merges second drops the
+duplicate. PR #5 also takes the scheme from `Clinic Provisioning Settings.url_scheme`; this change
+keeps the site's scheme (that setting doesn't exist on main). PR #5's practitioner `user_id` guard
+stays: it is stricter (staff only, not portal clients); both run.
+
+## Technical Context
+
+**Language/Version**: Python 3.14; Frappe v16.61.0, ERPNext v16.61.0, Marley v16.9.0 (pinned)
+
+**Storage**: none new
+
+**Testing**: `tests/test_passwords.py` (link host per user kind; update on the right and wrong
+hosts through `frappe.app`; generic Forgot Password answer) and `tests/test_user_links.py` (probe
+from Clinic A for Clinic B's user, a nonexistent user and Clinic A's user; unchanged foreign
+value; child rows; Dynamic Link; platform user unaffected; metadata enumeration of every
+affected DocType)
+
+**Constraints**: `clinic_network.api`, `scope.py`, `classification.py` and other features' hooks
+parts unchanged; `tenancy.py` gains one public helper.
+
+## Constitution Check
+
+- No upstream edits; extension order respected (`extend_doctype_class` for the link, one
+  `override_whitelisted_methods` that delegates to upstream for the early refusal).
+- No raw SQL, no `ignore_permissions`, no clinical app named.
+- Tests written first and seen failing.
