@@ -12,9 +12,9 @@ from contextlib import contextmanager
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, cint, flt, getdate, now_datetime, today
+from frappe.utils import cint, flt, getdate, now_datetime, today
 
-from clinic_network import api, lifecycle
+from clinic_network import api, lifecycle, tenancy
 from clinic_network.billing import gateway as gateways
 from clinic_network.billing.gateway import PAYMENT_FAILED, PAYMENT_METHOD_ATTACHED, PAYMENT_SUCCEEDED
 
@@ -104,6 +104,13 @@ def _leaf(doctype: str) -> str | None:
 	return frappe.db.get_value(doctype, {"is_group": 0}, "name", order_by="lft asc")
 
 
+def refuse_platform_clinic(doc, method=None):
+	"""Clinic Account validate: the platform Company that invoices the clinics is never a clinic."""
+	platform = frappe.db.get_single_value(SETTINGS, "platform_company")
+	if platform and doc.company == platform:
+		frappe.throw(_("The platform Company can't be a clinic."))
+
+
 # --- running ERPNext's accounting as the system ----------------------------------------------------
 
 
@@ -115,6 +122,10 @@ def _system(reason: str):
 	logged cross_clinic block. Never used for a signed-in user's request: set_user resets the
 	request's session and form_dict."""
 	user = frappe.session.user
+	if tenancy.in_request() and user not in ("Guest", "Administrator"):
+		frappe.throw(
+			_("Billing's system work doesn't run in a signed-in user's request."), frappe.PermissionError
+		)
 	with api.cross_clinic(reason):
 		# Reviewed: only after billing has authorised the actor itself (see the docstring).
 		if user != "Administrator":
@@ -141,32 +152,50 @@ def on_lifecycle_event(event, method=None):
 			)
 		return
 	if event.to_status == lifecycle.CANCELLED:
-		_safely(_set_subscription, event.company, active=False)
-	elif event.from_status == lifecycle.CANCELLED and event.to_status == lifecycle.ACTIVE:
-		_safely(_set_subscription, event.company, active=True)
+		_safely(_cancel_subscription, event.company)
+	elif event.from_status == lifecycle.CANCELLED and event.to_status in BILLED and enabled():
+		# A new Subscription from today, by the setup job after commit. Not ERPNext's
+		# restart_subscription: it keeps start_date, so its next period ends before it starts and
+		# can_generate_new_invoice never lets it invoice again.
+		frappe.enqueue(
+			"clinic_network.billing.setup_clinic", company=event.company, enqueue_after_commit=True
+		)
+
+
+@contextmanager
+def _savepoint(name: str):
+	"""A savepoint whose rollback also drops the after-commit jobs queued inside it. Frappe's
+	rollback(save_point=...) keeps db.after_commit, so a rolled-back step (an invoice submit that
+	queued its charge) would still run its jobs."""
+	queued = frappe.db.after_commit._functions
+	mark = len(queued)
+	frappe.db.savepoint(name)
+	try:
+		yield
+	except BaseException:
+		frappe.db.rollback(save_point=name)
+		while len(queued) > mark:
+			queued.pop()
+		raise
 
 
 def _safely(fn, *args, **kwargs):
-	savepoint = "clinic_billing_listener"
-	frappe.db.savepoint(savepoint)
 	try:
-		fn(*args, **kwargs)
+		with _savepoint("clinic_billing_listener"):
+			fn(*args, **kwargs)
 	except Exception:
-		frappe.db.rollback(save_point=savepoint)
-		frappe.log_error(title=_("Clinic billing: {0} failed").format(fn.__name__))
+		frappe.log_error(title=_("Clinic billing: {0} failed").format(getattr(fn, "__name__", "listener")))
 
 
-def _set_subscription(company: str, active: bool) -> None:
+def _cancel_subscription(company: str) -> None:
 	name = frappe.db.get_value(PROFILE, company, "subscription")
 	if not name:
 		return
-	with api.cross_clinic(_("billing: follow the clinic's lifecycle on its subscription")):
+	with api.cross_clinic(_("billing: cancel a cancelled clinic's subscription")):
 		sub = frappe.get_doc("Subscription", name)
-		sub.flags.ignore_permissions = True  # the platform's own record; the actor is the lifecycle
-		if not active and sub.status != "Cancelled":
+		if sub.status != "Cancelled":
+			sub.flags.ignore_permissions = True  # the platform's own record; the actor is the lifecycle
 			sub.cancel_subscription()
-		elif active and sub.status == "Cancelled":
-			sub.restart_subscription()
 
 
 def setup_clinic(company: str) -> None:
@@ -181,7 +210,7 @@ def setup_clinic(company: str) -> None:
 		account = frappe.db.get_value(
 			"Clinic Account",
 			company,
-			["company", "clinic_name", "status", "customer", "trial_ends_on", "created_on", "creation"],
+			["company", "clinic_name", "status", "customer", "trial_ends_on"],
 			as_dict=True,
 			for_update=True,
 		)
@@ -194,7 +223,8 @@ def setup_clinic(company: str) -> None:
 		if profile.customer != customer or not profile.gateway:
 			profile.customer, profile.gateway = customer, profile.gateway or s.gateway
 			profile.save()
-		if not profile.subscription or not frappe.db.exists("Subscription", profile.subscription):
+		if not _running(profile.subscription):
+			# None yet, lost, or cancelled (a reactivated clinic): a new one from today.
 			profile.subscription = _open_subscription(customer, s) or _make_subscription(customer, account, s)
 			profile.save()
 	if not profile.gateway_customer:
@@ -226,6 +256,11 @@ def _make_customer(account, s) -> str:
 	return customer.name
 
 
+def _running(subscription: str | None) -> bool:
+	status = subscription and frappe.db.get_value("Subscription", subscription, "status")
+	return bool(status) and status != "Cancelled"
+
+
 def _open_subscription(customer: str, s) -> str | None:
 	"""The customer's existing, not cancelled Subscription (a profile lost after setup)."""
 	return frappe.db.get_value(
@@ -241,7 +276,14 @@ def _open_subscription(customer: str, s) -> str | None:
 
 
 def _make_subscription(customer: str, account, s) -> str:
-	start = getdate(account.created_on or account.creation or today())
+	"""The trial is a future start date, not ERPNext's trial fields: once `trial_period_end` is set,
+	ERPNext's get_current_invoice_start returns trial_period_end + 1 for every period, so only one
+	invoice would ever be generated (also after restart_subscription). A future start skips
+	invoicing in after_insert; the first paid period starts on trial_ends_on. Never a past start:
+	a late setup must not bill (or post into) a period that has gone by."""
+	start = getdate(today())
+	if account.status == lifecycle.TRIAL and account.trial_ends_on:
+		start = max(start, getdate(account.trial_ends_on))
 	sub = frappe.get_doc(
 		{
 			"doctype": "Subscription",
@@ -256,11 +298,6 @@ def _make_subscription(customer: str, account, s) -> str:
 			"sales_tax_template": s.sales_tax_template,
 		}
 	)
-	if account.status == lifecycle.TRIAL and account.trial_ends_on:
-		# Free from signup through the day before the lifecycle ends the trial: the first paid
-		# period, and its invoice, start on trial_ends_on. Length = trial_days.
-		sub.trial_period_start = start
-		sub.trial_period_end = add_days(account.trial_ends_on, -1)
 	sub.insert()
 	return sub.name
 
@@ -281,27 +318,48 @@ def ensure_gateway_customer(company: str) -> None:
 			reference=company,
 			name=(account or {}).get("clinic_name") or company,
 			email=(account or {}).get("primary_contact"),
+			idempotency_key=f"customer:{company}",
 		)
 		profile.save()
-		_queue_unpaid(profile.customer)
+		_queue_unpaid(profile)
 
 
 def daily() -> None:
-	"""Repair what a lost job or a late enable left out: every billed clinic gets its setup."""
+	"""Repair what a lost job, a failed listener or ERPNext itself left out of step: every billed
+	clinic has its setup and a running Subscription; a cancelled or archived clinic's Subscription
+	is cancelled."""
 	if not enabled():
 		return
 	for company in frappe.get_all("Clinic Account", filters={"status": ["in", BILLED]}, pluck="company"):
 		profile = frappe.db.get_value(PROFILE, company, ["subscription", "gateway_customer"], as_dict=True)
-		if profile and profile.subscription and profile.gateway_customer:
-			continue
-		savepoint = "clinic_billing_daily"
-		frappe.db.savepoint(savepoint)
-		try:
-			setup_clinic(company)
-			ensure_gateway_customer(company)
-		except Exception:
-			frappe.db.rollback(save_point=savepoint)
-			frappe.log_error(title=_("Clinic billing: setup failed for {0}").format(company))
+		if not (profile and _running(profile.subscription) and profile.gateway_customer):
+			_daily_step(company, _repair_setup, company)
+	for row in frappe.get_all(
+		PROFILE, filters={"subscription": ["is", "set"]}, fields=["company", "subscription"]
+	):
+		if lifecycle.status_of(row.company) not in BILLED and _running(row.subscription):
+			_daily_step(row.company, _cancel_subscription, row.company)
+
+
+def _repair_setup(company: str) -> None:
+	setup_clinic(company)
+	ensure_gateway_customer(company)
+
+
+def _daily_step(company: str, fn, *args, **kwargs) -> None:
+	"""One clinic's repair, committed on its own (as lifecycle.daily does): a failure costs only
+	that clinic, and no row lock or gateway call is held across clinics. Scheduler only."""
+	try:
+		with _savepoint("clinic_billing_daily"):
+			fn(*args, **kwargs)
+	except Exception:
+		frappe.log_error(title=_("Clinic billing: daily repair failed for {0}").format(company))
+	_commit()
+
+
+def _commit() -> None:
+	"""Scheduler only (daily); tests replace it."""
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 
 # --- charging ------------------------------------------------------------------------------------
@@ -311,18 +369,21 @@ def queue_charge(doc, method=None):
 	"""Sales Invoice on_submit: charge the platform's invoice to a clinic, after commit."""
 	if not enabled() or doc.company != settings().platform_company:
 		return
-	if not frappe.db.exists(PROFILE, {"customer": doc.customer}):
-		return
+	company = frappe.db.get_value(PROFILE, {"customer": doc.customer}, "company")
+	if not company or lifecycle.status_of(company) not in BILLED:
+		return  # not a clinic's invoice, or a cancelled/archived clinic: never charged automatically
 	frappe.enqueue("clinic_network.billing.charge_invoice", invoice=doc.name, enqueue_after_commit=True)
 
 
-def _queue_unpaid(customer: str | None) -> None:
-	if not customer:
+def _queue_unpaid(profile) -> None:
+	"""Charge the clinic's unpaid invoices again (a payment method was added). Only for a clinic
+	that is still billed: a cancelled clinic's old debt is a person's decision."""
+	if not profile.customer or lifecycle.status_of(profile.company) not in BILLED:
 		return
 	for invoice in frappe.get_all(
 		"Sales Invoice",
 		filters={
-			"customer": customer,
+			"customer": profile.customer,
 			"company": settings().platform_company,
 			"docstatus": 1,
 			"outstanding_amount": [">", 0],
@@ -348,13 +409,25 @@ def charge_invoice(invoice: str) -> str | None:
 		if flt(inv.outstanding_amount) <= 0:
 			return None
 		profile = frappe.db.get_value(
-			PROFILE, {"customer": inv.customer}, ["gateway", "gateway_customer"], as_dict=True
+			PROFILE, {"customer": inv.customer}, ["company", "gateway", "gateway_customer"], as_dict=True
 		)
 		if not profile or not profile.gateway_customer:
 			return None  # ensure_gateway_customer queues the unpaid invoices once the customer exists
-		attempt = frappe.db.count(
-			EVENT, {"invoice": inv.name, "event_type": PAYMENT_FAILED, "outcome": ["in", (APPLIED, STALE)]}
+		if lifecycle.status_of(profile.company) not in BILLED:
+			return None  # cancelled or archived: never charged automatically
+		# One attempt per distinct failed gateway payment: a second failure event for the same
+		# charge doesn't open a new attempt (that would charge twice).
+		failed = frappe.get_all(
+			EVENT,
+			filters={
+				"invoice": inv.name,
+				"event_type": PAYMENT_FAILED,
+				"outcome": ["in", (APPLIED, STALE)],
+				"payment": ["is", "set"],
+			},
+			pluck="payment",
 		)
+		attempt = len(set(failed))
 		return gateways.get(profile.gateway).charge(
 			customer=profile.gateway_customer,
 			amount=minor_units(inv.outstanding_amount),
@@ -378,22 +451,25 @@ def apply_event(event: gateways.GatewayEvent, gateway: str) -> str:
 		return DUPLICATE
 	with _system(_("billing: verified payment webhook")):
 		profile_name = frappe.db.get_value(
-			PROFILE, {"gateway": gateway, "gateway_customer": event.customer}, "name", for_update=True
+			PROFILE, {"gateway": gateway, "gateway_customer": event.customer}, "name"
 		)
+		if profile_name:
+			# One lock order everywhere: the Clinic Account row (the lifecycle locks it too), then
+			# the profile. Concurrent events for one clinic are applied one after the other.
+			frappe.db.get_value("Clinic Account", profile_name, "name", for_update=True)
+			frappe.db.get_value(PROFILE, profile_name, "name", for_update=True)
 		if _seen(name):  # a concurrent delivery finished while this one waited for the lock
 			return DUPLICATE
-		savepoint = "clinic_billing_event"
-		frappe.db.savepoint(savepoint)
 		try:
-			if not profile_name:
-				outcome, detail, company = IGNORED, "Unknown gateway customer", None
-			else:
-				profile = frappe.get_doc(PROFILE, profile_name)
-				company = profile.company
-				outcome, detail = _apply(profile, event)
-			_record(gateway, event, company, outcome, detail)
+			with _savepoint("clinic_billing_event"):
+				if not profile_name:
+					outcome, detail, company = IGNORED, "Unknown gateway customer", None
+				else:
+					profile = frappe.get_doc(PROFILE, profile_name)
+					company = profile.company
+					outcome, detail = _apply(profile, event)
+				_record(gateway, event, company, outcome, detail)
 		except frappe.DuplicateEntryError:
-			frappe.db.rollback(save_point=savepoint)
 			return DUPLICATE
 	return outcome
 
@@ -402,7 +478,7 @@ def _apply(profile, event) -> tuple[str, str]:
 	if event.type == PAYMENT_METHOD_ATTACHED:
 		profile.payment_method_on_file = 1
 		profile.save()
-		_queue_unpaid(profile.customer)
+		_queue_unpaid(profile)
 		return APPLIED, ""
 	if event.type not in (PAYMENT_SUCCEEDED, PAYMENT_FAILED):
 		return IGNORED, "Event type not handled"
@@ -423,6 +499,10 @@ def _apply(profile, event) -> tuple[str, str]:
 	):
 		return STALE, "Older than the last payment event applied to this clinic"
 	_remember(profile, event.created, rank, event.id, "Succeeded" if succeeded else "Failed")
+	if succeeded and _unpaid(profile.customer):
+		# Paying an old invoice while newer ones are open doesn't make the clinic Active (that
+		# would restart the grace period every month).
+		return APPLIED, "Other platform invoices are still unpaid; status unchanged"
 	try:
 		if succeeded:
 			reason = _("Payment {0} for invoice {1} succeeded").format(event.payment, inv.name)
@@ -434,6 +514,18 @@ def _apply(profile, event) -> tuple[str, str]:
 		frappe.clear_last_message()
 		return IGNORED, "The clinic is cancelled or archived; a payment doesn't reactivate it"
 	return APPLIED, ""
+
+
+def _unpaid(customer: str) -> int:
+	return frappe.db.count(
+		"Sales Invoice",
+		{
+			"customer": customer,
+			"company": settings().platform_company,
+			"docstatus": 1,
+			"outstanding_amount": [">", 0],
+		},
+	)
 
 
 def _clinic_invoice(profile, name: str | None):
@@ -455,8 +547,26 @@ def _book_payment(inv, event) -> tuple[str, str] | None:
 	"""A Payment Entry for the gateway payment, once. Returns an (outcome, detail) refusal or None."""
 	if not event.payment:
 		return REJECTED, "No gateway payment id"
-	if frappe.db.exists("Payment Entry", {"reference_no": event.payment, "docstatus": 1}):
-		return None  # booked by an earlier event for the same payment
+	# Only the platform's own entries for this clinic's Customer count (a clinic can't create those;
+	# an entry of another Company that happens to carry the same reference is no evidence).
+	booked = frappe.get_all(
+		"Payment Entry",
+		filters={
+			"reference_no": event.payment,
+			"docstatus": 1,
+			"company": inv.company,
+			"party_type": "Customer",
+			"party": inv.customer,
+		},
+		pluck="name",
+	)
+	if booked:
+		if frappe.db.exists(
+			"Payment Entry Reference",
+			{"parent": ["in", booked], "reference_doctype": "Sales Invoice", "reference_name": inv.name},
+		):
+			return None  # booked by an earlier event for the same payment
+		return REJECTED, "This gateway payment is already booked against another invoice"
 	if flt(inv.outstanding_amount) <= 0:
 		return IGNORED, "The invoice is already paid: possible double charge, for a person to refund"
 	if (

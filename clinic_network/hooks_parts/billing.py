@@ -9,6 +9,7 @@ doc_events = {
 		"on_trash": "clinic_network.audit.refuse_delete",
 	},
 	"Sales Invoice": {"on_submit": "clinic_network.billing.queue_charge"},
+	"Clinic Account": {"validate": "clinic_network.billing.refuse_platform_clinic"},
 }
 
 scheduler_events = {"daily": ["clinic_network.billing.daily"]}

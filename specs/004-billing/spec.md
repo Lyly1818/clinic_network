@@ -44,8 +44,9 @@ trial dates.
    Customer owned by the platform Company, sets `Clinic Account.customer`, and creates one
    Subscription for that Customer on the platform plan.
 2. **Given** `Clinic Lifecycle Settings.trial_days` = N and a clinic in Trial, **When** its
-   Subscription is created, **Then** its trial runs from the signup day for N days and ends the
-   day before `trial_ends_on`, so the first invoice is dated `trial_ends_on`.
+   Subscription is created, **Then** it starts on `trial_ends_on` (N days after signup), nothing is
+   invoiced before, and the first invoice is dated `trial_ends_on`; every later month is invoiced
+   too, also after a reactivation.
 3. **Given** a clinic created directly in Active, **When** its Subscription is created, **Then**
    it has no trial and the first month is invoiced at once.
 4. **Given** the setup job ran already, **When** it runs again (retry, daily reconciliation),
@@ -150,7 +151,8 @@ arguments, on the clinic's host and on another clinic's host.
 5. **Given** a platform user (not a clinic member) or a Guest, **When** they call the clinic
    billing endpoints, **Then** they are refused.
 6. **Given** any clinic, **When** it is Cancelled from any source, **Then** its Subscription is
-   cancelled; **When** a person reactivates it, **Then** the Subscription restarts.
+   cancelled; **When** a person reactivates it, **Then** a new Subscription starts from that day
+   and keeps invoicing every month.
 
 ### Edge Cases
 
@@ -176,8 +178,10 @@ arguments, on the clinic's host and on another clinic's host.
   `setup_clinic` after commit for a new account; `setup_clinic` is idempotent and creates the
   Customer (platform Company), sets `Clinic Account.customer`, creates the Subscription and the
   Clinic Billing Profile, then the gateway customer.
-- **FR-003**: Trial: `trial_period_start` = the account's signup day, `trial_period_end` =
-  `trial_ends_on` − 1 day; length = `trial_days`.
+- **FR-003**: Trial: the Subscription's `start_date` is `trial_ends_on` (a future start), not
+  ERPNext's trial fields: once `trial_period_end` is set, ERPNext's `get_current_invoice_start`
+  returns `trial_period_end + 1` for every period and only one invoice is ever generated. A
+  Subscription never starts in the past (a late setup bills from today).
 - **FR-004**: A submitted Sales Invoice of the platform Company for a clinic's Customer is charged
   through the gateway adapter by a background job after commit, with the invoice as idempotency
   key. Results arrive only by webhook.
@@ -195,7 +199,20 @@ arguments, on the clinic's host and on another clinic's host.
   cancel endpoint requires the export-window acknowledgement and records source `Clinic`.
 - **FR-009**: The three new DocTypes are classified `platform` in `hooks_parts/billing.py`.
 - **FR-010**: A daily reconciliation creates any missing billing setup (a lost job, billing
-  enabled after clinics existed).
+  enabled after clinics existed) and keeps each Subscription in step with the lifecycle in both
+  directions (billed clinic → running; Cancelled/Archived → cancelled).
+- **FR-011**: Only billed clinics (Trial, Active, Past due, Suspended) are ever charged; a
+  Cancelled clinic adding a card is not charged its old invoices.
+- **FR-012**: A payment makes the clinic Active only when none of its platform invoices is still
+  unpaid.
+- **FR-013**: A payment counts as booked only by a platform Payment Entry for the clinic's
+  Customer that references that invoice; the same gateway payment booked against another invoice
+  is rejected.
+- **FR-014**: Billing can't be enabled while `Subscription Settings.cancel_after_grace` is on, with
+  a currency that hasn't two decimals, with accounts or a tax template of another Company, or with
+  the Test gateway on a production site. The platform Company can never get a Clinic Account.
+- **FR-015**: Webhook hardening: signatures compared as bytes, event ids capped at 100 characters,
+  one generic rejection message.
 
 ### Key Entities
 

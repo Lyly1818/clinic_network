@@ -12,7 +12,7 @@ Clinic Account inserted ──(lifecycle event, source Signup)──▶ billing.
         │ enqueue after commit
         ▼
 billing.setup_clinic(company)       Customer (platform Company) · Clinic Account.customer
-                                    Subscription (plan, trial = trial_days) · Clinic Billing Profile
+                                    Subscription (plan, start = trial_ends_on) · Clinic Billing Profile
         │ enqueue after commit
         ▼
 billing.ensure_gateway_customer      adapter.create_customer → profile.gateway_customer
@@ -86,22 +86,25 @@ The clinic comes from the payload (`customer` → Clinic Billing Profile), never
 ## Applying an event (`billing.apply_event`)
 
 Runs as a system user inside `api.cross_clinic("billing: verified payment webhook")`, after the
-signature check. In order:
+signature check (`_system` refuses to run in a signed-in user's request). In order:
 
 1. **Dedup**: a Clinic Billing Event named `<gateway>:<event id>` exists → `Duplicate`.
-2. **Clinic**: Clinic Billing Profile with that `gateway_customer`, row locked (`for_update`)
-   so concurrent events for one clinic apply one after the other. None → `Ignored`.
+2. **Clinic**: Clinic Billing Profile with that `gateway_customer`. None → `Ignored`. Locks, in
+   the one order used everywhere: the Clinic Account row, then the profile row, so concurrent
+   events for one clinic apply one after the other.
 3. **Type**: `payment_method.attached` → `payment_method_on_file = 1`, unpaid invoices queued for
-   charging → `Applied`. Unknown type → `Ignored`.
+   charging if the clinic is still billed → `Applied`. Unknown type → `Ignored`.
 4. **Invoice**: must be a submitted Sales Invoice of the platform Company for the profile's
    Customer. Otherwise → `Rejected`.
-5. **Succeeded**: amount (minor units) and currency must equal the invoice's grand total and
-   currency, else `Rejected`. A Payment Entry is submitted against the invoice (once per gateway
-   payment id; skipped if the invoice is already paid).
+5. **Succeeded**: amount (minor units) and currency must equal the invoice's outstanding amount
+   and currency, else `Rejected`. A Payment Entry is submitted against the invoice once: a
+   platform Payment Entry for this Customer with that gateway payment id and a reference to this
+   invoice means it's booked; one referencing another invoice → `Rejected`.
 6. **Failed** for an invoice already paid → `Stale`.
 7. **Ordering**: key = (`created`, 1 for success / 0 for failure). If not greater than the
    profile's last applied key → `Stale` (a booked payment stays booked). Otherwise the profile
-   records the key and status, and the lifecycle is called:
+   records the key and status. A success while other platform invoices of the clinic are unpaid
+   → `Applied`, status unchanged. Otherwise the lifecycle is called:
    `payment_succeeded(company, reason)` or `payment_failed(company, reason)`. A success for a
    Cancelled/Archived clinic raises `IllegalTransition` in the lifecycle → `Ignored` (payment kept,
    no reactivation).
@@ -115,7 +118,7 @@ Outcomes: `Applied`, `Stale`, `Ignored`, `Rejected` (and `Duplicate`, not stored
 | --- | --- |
 | New account (`from_status` empty) | enqueue `setup_clinic(company)` after commit (if billing enabled) |
 | → Cancelled | cancel the clinic's Subscription (stops invoicing) |
-| Cancelled → Active (reactivated by a person) | restart the Subscription |
+| Cancelled → a billed status (reactivated by a person) | enqueue `setup_clinic` after commit: a **new** Subscription from today (ERPNext's `restart_subscription` keeps `start_date`, so its next period ends before it starts and it never invoices again) |
 
 Listeners never raise for a billing problem: a failure is logged (Error Log) and repaired by the
 daily reconciliation, so billing can't block a signup or a cancellation.
@@ -136,6 +139,30 @@ Desk page `clinic-billing` shows these.
 
 ## Scheduled
 
-- `billing.daily` (daily): `setup_clinic` for every Trial/Active/Past due/Suspended clinic without
-  a complete profile; `ensure_gateway_customer` for profiles without one.
-- Invoices themselves come from ERPNext's own Subscription processing.
+- `billing.daily` (daily): `setup_clinic` and `ensure_gateway_customer` for every billed clinic
+  without a complete profile; then each Subscription is put in step with the lifecycle: a billed
+  clinic whose Subscription is cancelled gets a new one (from `trial_ends_on` for a clinic still in
+  Trial), a Cancelled/Archived clinic's running Subscription is cancelled. Each clinic's repair
+  runs in its own savepoint and is **committed on its own** (scheduler only; tests replace
+  `billing._commit`), so no row lock or gateway call is held across clinics.
+- Invoices themselves come from ERPNext's own Subscription processing. ERPNext's own
+  `cancel_after_grace` must stay off (enabling billing refuses it).
+- `queue_charge`, `charge_invoice` and the re-charge on `payment_method.attached` act only for
+  billed clinics.
+- Charge attempts: the idempotency key is `invoice:<name>:attempt-<n>`, n = the number of
+  **distinct** failed gateway payments recorded for the invoice, so a repeated failure event for one
+  charge never opens a second charge.
+- Savepoints: billing's `_savepoint` also drops the `after_commit` jobs queued inside a rolled-back
+  step (Frappe's `rollback(save_point=...)` keeps them). The lifecycle's own savepoints have the
+  same gap (for the lifecycle's owner).
+- `create_customer` takes `idempotency_key="customer:<company>"`.
+
+## Guards
+
+- Clinic Account `validate`: no account for the platform Company.
+- Clinic Billing Settings: platform Company not a clinic; currency = the platform Company's, with
+  two decimals; deposit account and tax template of the platform Company; enabling refused while
+  `Subscription Settings.cancel_after_grace` is on, or with the Test gateway unless the site is a
+  developer site, a test run or has `clinic_billing_allow_test_gateway` in its config (staging).
+- Webhooks: signatures compared as bytes; event id ≤ 100 characters, other ids ≤ 140; every
+  rejection answers the same "Webhook rejected" (401).
