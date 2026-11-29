@@ -3,8 +3,13 @@
 Frappe builds every set-password link in `User._reset_password` with
 `get_url(..., allow_header_override=False)`: the site's address, which is the platform. A clinic
 member can't sign in there (`tenancy.check_login`), so `update_password`'s sign-in would fail and
-roll the new password back. The link is rebuilt on the member's clinic domain instead, and a key
-used on a host its user can't sign in on is refused before anything changes.
+roll the new password back. The link is rebuilt on the clinic's platform subdomain
+(`<slug>.<platform domain>`) instead, and a key used on a host its user can't sign in on is
+refused before anything changes.
+
+Only the platform subdomain, never a clinic's own domain: whoever controls that domain's DNS
+could point it at their own server and collect every reset key of the clinic's staff and
+patients, and a key works on any host where its user may sign in.
 """
 
 from urllib.parse import urlsplit, urlunsplit
@@ -15,42 +20,76 @@ from frappe.utils.data import sha256_hash
 
 from clinic_network import tenancy
 
+# Provisioning's settings (specs/003-provisioning); used once that feature is installed.
+PROVISIONING_SETTINGS = "Clinic Provisioning Settings"
 
-def clinic_domain(company: str) -> str | None:
-	"""The clinic's primary verified domain, else its oldest verified one."""
+
+def _provisioning_setting(fieldname: str) -> str | None:
+	if not frappe.db.exists("DocType", PROVISIONING_SETTINGS):
+		return None
+	return frappe.db.get_single_value(PROVISIONING_SETTINGS, fieldname) or None
+
+
+def platform_domain() -> str | None:
+	"""The domain the platform's DNS and certificates control, with one subdomain per clinic:
+	Clinic Provisioning Settings.platform_domain, else the site config `clinic_platform_domain`."""
+	value = _provisioning_setting("platform_domain") or frappe.conf.get("clinic_platform_domain")
+	return tenancy.normalise_host(value) or None
+
+
+def platform_subdomain(company: str) -> str | None:
+	"""The clinic's verified `<slug>.<platform domain>`, or None (no platform domain configured, or
+	a clinic without one: its members then get upstream's link, which fails closed)."""
+	base = platform_domain()
+	if not base:
+		return None
 	domains = frappe.get_all(
 		"Clinic Domain",
 		filters={"company": company, "dns_verified": 1},
 		pluck="domain",
-		order_by="is_primary desc, creation asc",
-		limit=1,
+		order_by="creation asc",
 	)
-	return tenancy.normalise_host(domains[0]) if domains else None
+	for domain in (tenancy.normalise_host(d) for d in domains):
+		label = domain[: -len(base) - 1] if domain.endswith("." + base) else ""
+		if label and "." not in label:
+			return domain
+	return None
 
 
 def _clinic_of(user: str) -> str | None:
 	clinics = tenancy.user_clinics(user)
 	if clinics:
 		return next(iter(clinics)) if len(clinics) == 1 else None
-	# A user who joins a clinic in this very request: Marley's "Invite as User" sets Patient.user_id
-	# only after the new user's welcome email is built. The request's clinic is the one they join.
-	# Platform users and superusers keep the site's address.
+	# A user who joins a clinic in this very request: Marley's "Invite as User" (staff, signed in
+	# on their clinic's address) sets Patient.user_id only after the new user's welcome email is
+	# built. Never for a guest, who could otherwise pick the clinic by the host they ask on; never
+	# for platform users and superusers.
+	if not tenancy.in_request() or frappe.session.user in (None, "", "Guest"):
+		return None
 	if set(frappe.get_roles(user)) & (tenancy.PLATFORM_ROLES | tenancy.SUPERUSER_ROLES):
 		return None
-	return tenancy.request_clinic() if tenancy.in_request() else None
+	return tenancy.request_clinic()
+
+
+def _scheme(upstream: str) -> str:
+	"""Provisioning's url_scheme; else https, except in developer mode (upstream's scheme). The
+	site's own scheme is http unless `ssl_certificate` is set, which a site behind a TLS proxy
+	doesn't need: the key would travel in clear text."""
+	return _provisioning_setting("url_scheme") or (upstream if frappe.conf.get("developer_mode") else "https")
 
 
 def clinic_reset_link(user: str, link: str) -> str:
-	"""`link` (built by upstream for the site's address) moved to the clinic domain of `user`, if
-	they are a member of exactly one clinic that has one; the scheme, port and path are kept. The
-	host comes from Clinic Domain, never from the Host header itself."""
+	"""`link` (built by upstream for the site's address) moved to the platform subdomain of the
+	clinic of `user`, if they are a member of exactly one clinic that has one. The path and query
+	are kept; the port only in developer mode."""
 	clinic = _clinic_of(user)
-	domain = clinic_domain(clinic) if clinic else None
+	domain = platform_subdomain(clinic) if clinic else None
 	if not domain:
 		return link
 	parts = urlsplit(link)
-	netloc = f"{domain}:{parts.port}" if parts.port else domain
-	return urlunsplit(parts._replace(netloc=netloc))
+	dev = frappe.conf.get("developer_mode")
+	netloc = f"{domain}:{parts.port}" if parts.port and dev else domain
+	return urlunsplit(parts._replace(scheme=_scheme(parts.scheme), netloc=netloc))
 
 
 class ClinicUserMixin:
@@ -64,7 +103,9 @@ class ClinicUserMixin:
 		return link
 
 
-@frappe.whitelist(allow_guest=True, methods=["POST"])
+# Reviewed guest endpoint (specs/012 US1): the same guest method upstream exposes; it only adds a
+# refusal (upstream's own invalid-link answer) before calling upstream with the same arguments.
+@frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
 def update_password(
 	new_password: str, logout_all_sessions: int = 0, key: str | None = None, old_password: str | None = None
 ):

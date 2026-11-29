@@ -10,9 +10,11 @@ Two internal modules, each with its own hooks part so no other feature's part is
   - `extend_doctype_class["User"] = ClinicUserMixin`: overrides `User._reset_password`, the one
     place Frappe builds every set-password link (Forgot Password, welcome email, expired password
     at sign-in, user invitations). It calls `super()` without sending, swaps the host for the
-    member's clinic domain (`clinic_reset_link`), then sends the mail itself. A user with no clinic
-    yet and no platform role gets the request's clinic: Marley's "Invite as User" creates the
-    portal user (and builds its welcome link) before it sets `Patient.user_id`. Upstream's
+    clinic's platform subdomain (`clinic_reset_link`, `platform_subdomain`), then sends the mail
+    itself. Never a clinic's own domain: its DNS is the clinic's, so whoever controls it could
+    collect the keys. https outside developer mode. A user with no clinic yet and no platform role
+    gets the request's clinic when a signed-in user asks (Marley's "Invite as User" creates the
+    portal user, and builds its welcome link, before it sets `Patient.user_id`); never a guest. Upstream's
     `reset_password` endpoint is untouched, so its rate limit and generic answer stay as they are.
   - `override_whitelisted_methods["frappe.core.doctype.user.user.update_password"]`: when a key
     is given, looks the key's user up and, if they may not sign in on this host
@@ -26,12 +28,16 @@ Two internal modules, each with its own hooks part so no other feature's part is
     can answer before "Could not find User". For a clinic member acting as themselves, on
     `create`/`write`/`submit`, every Link-to-User value (from `meta.get_link_fields()` of the
     DocType and of its child tables, plus Dynamic Links set to `User`) must be a member of the
-    record's clinic (`doc.company`, else the member's clinic: on insert this runs before
-    `stamp_company`), or equal to a stored value of that field. Otherwise one `PermissionError`.
+    member's own clinic, or equal to a stored value of that field on a record the member can read.
+    Otherwise one `PermissionError`. Not `doc.company`: this hook runs before
+    `scope.has_permission` (Frappe calls permission hooks in reverse), so a payload naming another
+    clinic would learn its members, and "unchanged" on its record would show what it holds.
   - `override_whitelisted_methods` for `frappe.desk.form.assign_to.add` / `add_multiple` and
     `frappe.share.add` / `set_permission`: they insert the ToDo / DocShare with
     `ignore_permissions=True`, so the hook above never sees the user; each checks the users it is
-    given (`check_users`, same rule and answer) and then calls upstream unchanged.
+    given (`check_users`, same rule and answer) and then calls upstream unchanged. `share.add`
+    drops a request's `flags` (upstream hands `**kwargs` to `add_docshare(flags=...)`, where
+    `ignore_share_permission` skips the share permission check).
 
 Why not the alternatives:
 
@@ -50,8 +56,9 @@ PR #5's `_send_activation` parses the key out of `user._reset_password()` and bu
 the clinic host itself, because upstream's link points to the platform. With this change,
 `user._reset_password()` already returns the clinic link for a member, so `_send_activation` can
 use it directly (or call `passwords.clinic_reset_link`). Whichever PR merges second drops the
-duplicate. PR #5 also takes the scheme from `Clinic Provisioning Settings.url_scheme`; this change
-keeps the site's scheme (that setting doesn't exist on main). PR #5's practitioner `user_id` guard
+duplicate. `passwords.platform_domain()` and the scheme read `Clinic Provisioning Settings`
+(`platform_domain`, `url_scheme`) once that DocType exists, else site config
+`clinic_platform_domain` and https. PR #5's practitioner `user_id` guard
 stays: it is stricter (staff only, not portal clients); both run.
 
 ## Technical Context

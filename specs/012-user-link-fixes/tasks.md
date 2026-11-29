@@ -30,3 +30,13 @@ description: "Task list for the Wave 1 user-link fixes (password reset, Link-to-
 
 - [X] T010 Full app suite, ruff, import-linter, Semgrep
 - [X] T011 Hand-over note for PR #5 (`_send_activation` can use `user._reset_password()` directly)
+
+## Phase 4: Review of #11 (cb75120)
+
+- [X] T012 R1 tests: explicit foreign `company` (Clinical Note, ToDo) and a save of Clinic B's note give one answer for B's staff, B's client and nobody
+- [X] T013 R1: check against the member's own clinic only; "unchanged" only on a record the member can read
+- [X] T014 R2 tests: platform subdomain only (never the clinic's own domain, even TLS Active); no platform domain or subdomain → upstream link; guest can't pick the clinic
+- [X] T015 R2: `platform_domain`, `platform_subdomain`; request-clinic fallback only for a signed-in requester
+- [X] T016 S1: https outside developer mode (Provisioning's `url_scheme` once installed)
+- [X] T017 S3: `share.add` drops request `flags`; S7: `set_permission` with a falsy value needs no check; S5: `test_hooks_parts` fails on an override key in two parts
+

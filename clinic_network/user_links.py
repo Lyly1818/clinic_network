@@ -10,6 +10,7 @@ from typing import Any
 
 import frappe
 from frappe import _
+from frappe.utils import cint
 
 from clinic_network import tenancy
 
@@ -52,10 +53,19 @@ def _values(doc):
 				yield table, df.fieldname, row.get(df.fieldname)
 
 
+def _readable(doc) -> bool:
+	"""Whether the member may read the stored record: only then may "unchanged" count, or a save
+	of a record they can't see would tell them what its fields hold."""
+	if doc.is_new() or not doc.name:
+		return False
+	try:
+		return frappe.has_permission(doc.doctype, "read", doc=doc.name)  # the stored record, by name
+	except frappe.DoesNotExistError:
+		return False
+
+
 def _stored(doc, table: str | None, fieldname: str) -> set:
 	"""Values the field holds in the database (any row of the table, for a child field)."""
-	if doc.is_new() or not doc.name:
-		return set()
 	if not table:
 		return {frappe.db.get_value(doc.doctype, doc.name, fieldname)}
 	child = doc.meta.get_field(table).options
@@ -70,18 +80,22 @@ def _refuse():
 
 def has_permission(doc, ptype=None, user=None, debug=False) -> bool:
 	"""has_permission["*"]: can only deny. For a clinic member writing as themselves, each new or
-	changed user value must belong to the record's clinic. On insert this runs before
-	`stamp_company`, so an unstamped record is the member's clinic."""
+	changed user value must belong to the member's own clinic. Never the record's `company`: Frappe
+	runs this before `scope.has_permission`, so a payload naming another clinic would otherwise
+	learn who belongs to it. A value counts as unchanged only on a stored record the member can
+	read."""
 	if ptype not in CHECKED_PTYPES or (user and user != frappe.session.user):
 		return True
 	kind, clinic = tenancy.access(user)
 	if kind != tenancy.CLINIC:
 		return True
-	company = doc.get("company") or clinic
+	readable = None
 	for table, fieldname, value in _values(doc):
-		if not value or not isinstance(value, str) or tenancy.user_clinics(value) == {company}:
+		if not value or not isinstance(value, str) or tenancy.user_clinics(value) == {clinic}:
 			continue
-		if value not in _stored(doc, table, fieldname):
+		if readable is None:
+			readable = _readable(doc)
+		if not readable or value not in _stored(doc, table, fieldname):
 			_refuse()
 	return True
 
@@ -103,8 +117,8 @@ def check_users(users) -> None:
 			_refuse()
 
 
-def _assignees(args) -> list:
-	value = (args if args is not None else frappe.local.form_dict).get("assign_to")
+def _assignees(request_args) -> list:
+	value = (request_args if request_args is not None else frappe.local.form_dict).get("assign_to")
 	if isinstance(value, str):
 		try:
 			value = frappe.parse_json(value)
@@ -113,7 +127,8 @@ def _assignees(args) -> list:
 	return value if isinstance(value, list) else [value]
 
 
-@frappe.whitelist()
+# The overrides keep upstream's signature, `args` included: Frappe calls them in its place.
+@frappe.whitelist()  # nosemgrep: overusing-args
 def assign_to_add(args: dict[str, Any] | None = None):
 	from frappe.desk.form import assign_to
 
@@ -121,7 +136,7 @@ def assign_to_add(args: dict[str, Any] | None = None):
 	return assign_to.add(args)
 
 
-@frappe.whitelist()
+@frappe.whitelist()  # nosemgrep: overusing-args
 def assign_to_add_multiple(args: dict[str, Any] | None = None):
 	from frappe.desk.form import assign_to
 
@@ -131,10 +146,14 @@ def assign_to_add_multiple(args: dict[str, Any] | None = None):
 
 @frappe.whitelist()
 def share_add(doctype: str, name: str | int, user: str | None = None, **kwargs):
-	"""Every argument but `user` goes to upstream as given (read, write, share, everyone, ...)."""
+	"""Every argument but `user` and `flags` goes to upstream as given (read, write, share, ...).
+	Upstream hands `**kwargs` on to `add_docshare(flags=...)`, whose `ignore_share_permission` skips
+	the share permission check. Frappe already drops `flags` from request arguments
+	(`frappe.get_newargs`); dropping it here too keeps that true for any other caller."""
 	from frappe import share
 
 	check_users([user])
+	kwargs.pop("flags", None)
 	return share.add(doctype, name, user=user, **kwargs)
 
 
@@ -149,5 +168,6 @@ def share_set_permission(
 ):
 	from frappe import share
 
-	check_users([user])
+	if cint(value):  # removing a share needs no check (and may name a user who has left)
+		check_users([user])
 	return share.set_permission(doctype, name, user, permission_to, value=value, everyone=everyone)

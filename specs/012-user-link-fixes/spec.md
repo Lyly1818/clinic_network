@@ -27,15 +27,15 @@ name (the platform host). On the platform host `update_password` signs the user 
 refuses clinic members there, the request rolls back, and the password is never saved.
 
 **Independent Test**: request a reset for a member of Clinic A from any host; the link's host is
-Clinic A's primary verified domain; POST the key and a new password on Clinic A's host through
-`frappe.app`; the new password works.
+Clinic A's platform subdomain (`<slug>.<platform domain>`); POST the key and a new password there
+through `frappe.app`; the new password works.
 
 **Acceptance Scenarios**:
 
 1. **Given** a member (staff or portal client) of Clinic A, **When** a reset link is built for
    them (Forgot Password on any host, the welcome email, an expired password at sign-in, an
-   invitation), **Then** the link points to Clinic A's primary verified domain, keeping the
-   site's scheme and port.
+   invitation), **Then** the link points to Clinic A's platform subdomain, over https (outside
+   developer mode), never to a domain the clinic controls itself.
 2. **Given** that link, **When** the member sets a new password on Clinic A's host, **Then** it is
    saved and they are signed in.
 3. **Given** the same key, **When** it is used on Clinic B's host or the platform host, **Then**
@@ -93,26 +93,35 @@ message; (c) succeeds.
   417 "Could not find" for a missing one. Each gets an override that checks the named users with
   the same rule and answer, then calls upstream unchanged. Other `ignore_permissions` saves take
   their users from code, not from the requester.
-- A clinic with no verified domain: the reset link stays upstream's (its members can't sign in
-  anywhere until the clinic has a domain).
+- A clinic with no verified platform subdomain, or a site with no platform domain configured: the
+  reset link stays upstream's (it fails closed; no key is sent to a host the clinic controls).
+- A clinic's own domain (verified, TLS Active, even primary) never receives a reset link: whoever
+  controls its DNS could point it at their own server and collect every key (review of #11, R2).
+- A save naming another clinic's `company`, or of another clinic's record: the user values are
+  checked against the member's own clinic, and "unchanged" counts only on a record the member can
+  read, so neither the other clinic's members nor its stored values show (review of #11, R1).
 
 ## Requirements *(mandatory)*
 
-- **FR-001**: Every reset link built for a member of exactly one clinic uses that clinic's primary
-  verified domain (else its oldest verified one); the host comes from Clinic Domain, never from
-  the request's Host header. A user with no clinic yet and no platform or superuser role (Marley's
-  "Invite as User" builds the welcome link before it sets `Patient.user_id`) gets the clinic of
-  the request's address; outside a request, upstream's link.
+- **FR-001**: Every reset link built for a member of exactly one clinic uses that clinic's verified
+  platform subdomain `<slug>.<platform domain>` (platform domain: Clinic Provisioning Settings once
+  installed, else site config `clinic_platform_domain`), never a clinic's own domain and never the
+  request's Host header; https unless the site is in developer mode (or Provisioning's
+  `url_scheme`). A user with no clinic yet and no platform or superuser role (Marley's "Invite as
+  User" builds the welcome link before it sets `Patient.user_id`) gets the request's clinic, only
+  when a signed-in user (not a guest) makes the request; otherwise upstream's link.
 - **FR-002**: `update_password` with a key refuses, before changing anything, a key whose user may
   not sign in on the request's host (`tenancy` sign-in rules), with upstream's invalid-link answer.
 - **FR-003**: Forgot Password's response and status are identical for every input.
 - **FR-004**: For a clinic member acting as themselves, a create, write or submit permission check
   refuses any new or changed Link-to-User value (fields, child-table fields, Dynamic Links whose
-  type is User) that isn't a member of the same clinic (`doc.company`, else the member's clinic),
-  with one message.
+  type is User) that isn't a member of the member's own clinic (never the record's `company`,
+  which a payload can name), with one message. A value counts as unchanged only on a stored
+  record the member can read.
 - **FR-005**: The check runs inside `has_permission`, which Frappe calls before `_validate_links`.
 - **FR-006**: Assign To and Share endpoints apply FR-004's rule to the users they are given, before
-  upstream runs, with the same answer.
+  upstream runs, with the same answer. Share never passes request `flags` upstream (they would
+  skip the share permission check); removing a share needs no user check.
 
 ## Success Criteria
 
