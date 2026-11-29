@@ -57,6 +57,10 @@ calls; no secrets in the repo
   signature, its own queued job). No `ignore_permissions` on clinic data.
 - **Clinic admin** = member of the clinic with role `Clinic Admin` or the account's
   `primary_contact` (provisioning owns the role; billing doesn't create it).
+- **Trial as a future start date** (review finding 1): ERPNext's trial fields pin every period
+  to `trial_period_end + 1` (`get_current_invoice_start`), so only one invoice would ever be
+  generated. The Subscription starts on `trial_ends_on` instead and never in the past.
+- **One lock order**: Clinic Account row, then the billing profile (webhook, setup, lifecycle).
 - **Settings of its own** (Clinic Billing Settings), not fields on Clinic Lifecycle Settings,
   which belongs to the lifecycle.
 - **Test double in the package, not only in tests** (spec 8: "a mock provider for tests and
