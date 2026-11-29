@@ -35,12 +35,16 @@ def without_built_assets():
 
 
 def assert_token_stays_on_the_page(test, page):
-	"""A page opened with ?token=... sends no Referer and takes the token out of the address bar."""
+	"""A page opened with ?token=... sends no Referer and takes the token out of the address bar
+	before anything a site adds to the page's head (Website Settings: analytics, say) has run."""
 	test.assertEqual(page.status_code, 200)
 	test.assertEqual(page.headers.get("Referrer-Policy"), "no-referrer")
 	html = page.get_data(as_text=True)
-	test.assertIn('<meta name="referrer" content="no-referrer">', html)
-	test.assertIn('history.replaceState(null, "", window.location.pathname)', html)
+	meta = html.index('<meta name="referrer" content="no-referrer">')
+	script = html.index('history.replaceState(null, "", window.location.pathname)')
+	# base.html: meta block, title, favicon, head, then the site's own head HTML
+	test.assertLess(meta, script)
+	test.assertLess(script, html.index("<title>"))
 
 
 def clear_rate_limits():

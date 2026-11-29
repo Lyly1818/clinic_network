@@ -5,6 +5,9 @@
 {% block meta_block %}
 	{{ super() }}
 	<meta name="referrer" content="no-referrer">
+	{#- Here, not at the end of the page: before anything a site adds to the head (Website Settings:
+	analytics, say) can read the address. The form's hidden field already holds the token. -#}
+	<script>history.replaceState(null, "", window.location.pathname);</script>
 {% endblock %}
 
 {% block page_content %}
@@ -20,8 +23,6 @@
 
 {% block script %}
 <script>
-	// the form holds the token now: take it out of the address bar and the browser's history
-	history.replaceState(null, "", window.location.pathname);
 	frappe.ready(() => {
 		const form = document.getElementById("clinic-activate");
 		form.addEventListener("submit", (event) => {

@@ -10,6 +10,9 @@ refused before anything changes.
 Only the platform subdomain, never a clinic's own domain: whoever controls that domain's DNS
 could point it at their own server and collect every reset key of the clinic's staff and
 patients, and a key works on any host where its user may sign in.
+
+No link at all for a user whose mailbox is on a clinic domain that has stopped verifying or was
+withdrawn for it (`domains.suspect_domains`): that mail may be in other hands.
 """
 
 from urllib.parse import urlsplit, urlunsplit
@@ -41,6 +44,18 @@ def platform_subdomain(company: str) -> str | None:
 		if label and domain == f"{label}.{base}":
 			return domain
 	return None
+
+
+def held_domain(user: str) -> str | None:
+	"""The clinic domain that the user's mailbox (or this address) is on and that has stopped
+	verifying or was withdrawn for it (`domains.suspect_domains`), or None. Such a domain may have
+	changed hands, and its mail with it: a set-password link sent there could hand the account to
+	someone else, on any host where the user may sign in."""
+	suspect = domains.suspect_domains()
+	if not suspect:
+		return None
+	address = frappe.db.get_value("User", user, "email") or user
+	return next((domain for domain in sorted(suspect) if domains.on_domain(address, domain)), None)
 
 
 def _clinic_of(user: str) -> str | None:
@@ -77,6 +92,16 @@ class ClinicUserMixin:
 	link at sign-in and user invitations all build their link here."""
 
 	def _reset_password(self, send_email=False, password_expired=False):
+		if domain := held_domain(self.name):
+			if send_email:
+				# Forgot Password: no key and no email, and upstream's one answer for everyone
+				return None
+			frappe.throw(
+				_(
+					"Set-password links are on hold for addresses on {0}. A platform administrator has"
+					" to confirm the address first."
+				).format(domain)
+			)
 		link = clinic_reset_link(self.name, super()._reset_password(password_expired=password_expired))
 		if send_email:
 			self.password_reset_mail(link)
@@ -89,15 +114,18 @@ class ClinicUserMixin:
 def update_password(
 	new_password: str, logout_all_sessions: int = 0, key: str | None = None, old_password: str | None = None
 ):
-	"""override_whitelisted_methods: refuse a key on a host its user can't sign in on, before
-	upstream writes the password, clears sessions or reads the redirect cache. Upstream would
-	otherwise fail only at the sign-in (after logging the user out elsewhere), or succeed without a
-	sign-in when two-factor authentication is on."""
+	"""override_whitelisted_methods: refuse a key on a host its user can't sign in on, or of a user
+	whose mailbox is on a withdrawn domain (`held_domain`), before upstream writes the password,
+	clears sessions or reads the redirect cache. Upstream would otherwise fail only at the sign-in
+	(after logging the user out elsewhere), or succeed without a sign-in when two-factor
+	authentication is on."""
 	from frappe.core.doctype.user import user as upstream
 
-	if key and tenancy.in_request():
-		user = frappe.db.get_value("User", {"reset_password_key": sha256_hash(key)}, "name")
-		if user and tenancy.sign_in_refusal(user, frappe.local.request.host):
+	user = key and frappe.db.get_value("User", {"reset_password_key": sha256_hash(key)}, "name")
+	if user:
+		wrong_host = tenancy.in_request() and tenancy.sign_in_refusal(user, frappe.local.request.host)
+		# held: also a key that was sent before the user's domain was withdrawn
+		if wrong_host or held_domain(user):
 			frappe.local.response.http_status_code = 410
 			# Upstream's answer for an unknown or used key: no hint which host the key belongs to.
 			return _("The reset password link has either been used before or is invalid")

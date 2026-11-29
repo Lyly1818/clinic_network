@@ -1,6 +1,8 @@
 """Signup, provisioning and clinic domains (spec 3.1, 3.5; specs/003-provisioning)."""
 
-clinic_scope = {"platform": ["Clinic Signup", "Clinic Provisioning Settings", "Clinic Domain Claim"]}
+clinic_scope = {
+	"platform": ["Clinic Signup", "Clinic Provisioning Settings", "Clinic Domain Claim", "Clinic Reset Hold"]
+}
 
 after_install = "clinic_network.provisioning.ensure_setup"
 after_migrate = "clinic_network.provisioning.ensure_setup"

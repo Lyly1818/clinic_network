@@ -742,6 +742,10 @@ class TestProvisioning(ProvisioningCase):
 		self.assertEqual(len(notices), before + 1)  # the Platform Admin who asked is told the outcome
 		self.assertIn("1 released", notices[0])
 		self.assertIn("3 left alone", notices[0])
+		# a signup that is gone is not a failure: nothing to look at in the Error Log
+		self.assertFalse(
+			frappe.db.exists("Error Log", {"reference_doctype": "Clinic Signup", "reference_name": gone})
+		)
 
 	def test_one_row_that_fails_does_not_undo_the_batch(self):
 		with mailbox() as box:

@@ -21,7 +21,9 @@ Internal to `clinic_network` (not part of `clinic_network.api`). Source spec: 3.
   and counted; it never undoes the others. The caller gets a notification with both counts. Each
   signup runs in `transaction.atomic()` (specs/002, D12), so a failed one also loses what it queued
   for the commit. A deadlock costs the chunk it happened in (logged; those signups stay Held) and
-  the job goes on; if the transaction can't even be rolled back, the job ends.
+  the job goes on; if the transaction can't even be rolled back, the job ends. If the job is
+  killed, the chunks already committed stay released and no notification is sent; calling
+  `release_held` again is safe (it only ever touches Held signups).
 - A released signer is emailed that the sign-up wasn't completed and to sign up again (best effort:
   the release doesn't depend on outgoing mail).
 - **Off by default**: `signup_enabled` is 0 until a person switches it on.
@@ -114,10 +116,15 @@ Platform Admin.
 - The token is compared again (`hmac.compare_digest`) once the signup's row is locked, so a
   request that found the signup just before a resend can't use the replaced token.
 - The pages opened with a token in the address (`/clinic-activate`, `/clinic-signup-verify`) send
-  `Referrer-Policy: no-referrer` (header and `<meta>`), so nothing the page loads (scripts, fonts
-  or tracking a site adds through Website Settings) receives the address, and they take the token
-  out of the address bar and the browser's history (`history.replaceState`) once the form holds it.
-  After a reload the form has no token: the person opens the emailed link again (it isn't burned).
+  `Referrer-Policy: no-referrer` (header and `<meta>`), so requests the page makes (scripts, fonts
+  or tracking a site adds through Website Settings) don't carry the address in `Referer`. An
+  inline script right after that `<meta>`, before the site's own head HTML, takes the token out
+  of the address bar (`history.replaceState`), so scripts that read `location.href` later don't
+  see it. After a reload the form has no token: the person opens the emailed link again (it isn't
+  burned). Limits: the address stays in the browser's history list and in the web server's
+  access log; behind bench's nginx, which adds its own `Referrer-Policy`, the browser applies
+  nginx's value to the first requests and the `<meta>` to later ones (both keep the path and
+  query from other sites).
 - `activate` checks the token, burns it, creates a fresh Frappe reset key for the admin and returns
   Frappe's set-password page to go to. Frappe's own expiry (`reset_password_link_expiry_duration`,
   20 minutes by default, unchanged) therefore starts at the click, not when the email was sent.
@@ -179,10 +186,34 @@ clinic; pending claims expire after `domain_claim_days` (7).
   someone else, who would then receive the clinic's logins. On the first of those days the Platform
   Admins and the clinic's admins are told, the clinic by email too, with the record to publish. The
   counts are not started again; only the record verifying again ends the 7 days. After them the
-  clinic gets a platform subdomain made from its name (same rules as a signup's address), which
-  becomes its primary domain, the domain is withdrawn, and the clinic's admins are emailed the new
-  address. With no platform domain configured the domain is withdrawn all the same and the Platform
-  Admins are told the clinic has no address.
+  clinic gets a platform subdomain made from its name (same rules as a signup's address; a name
+  that is a reserved label or holds a brand name becomes `clinic-<random>`), which becomes its
+  primary domain, the domain is withdrawn, and the clinic's admins are emailed the new address.
+  With no platform domain configured the domain is withdrawn all the same and the Platform Admins
+  are told the clinic has no address. A lookup that fails (timeout) never withdraws a domain in
+  those days: only a definite "no record", or the 14 days without any answer.
+- **A domain that stops verifying may have changed hands, and its mail with it.** A
+  set-password link sent to a mailbox on it would work on any host where its user may sign in. So:
+  - `domains.suspect_domains()` are the verified domains that have stopped verifying, from the
+    first failed daily check (record missing, or no answer while the control lookup succeeds)
+    until they verify again, plus the domains withdrawn for it (**Clinic Reset Hold**, platform
+    scope, created at every withdrawal by the daily job). A Platform Admin deletes a hold once the
+    addresses are changed or confirmed; nothing else lifts it. A domain the clinic's admin removes
+    with `remove_domain` gets no hold.
+  - While a user's address is on a suspect domain or a subdomain of it (`passwords.held_domain`;
+    users of any clinic), no set-password link is made for them: Forgot Password answers as
+    always and sends nothing; a caller that needs the link (an invitation's welcome email,
+    `activate`) gets an error; `update_password` refuses a key issued earlier; and no activation
+    mail is sent (`resend_activation` is refused, a build fails). The Platform Admins are told on
+    the first failed check, with the number of users, to change those addresses if the domain has
+    changed hands.
+  - Emails about the domain never go to an admin whose own mailbox is on it; the Platform Admins
+    are told how many were left out. A primary contact who is no longer a member of the clinic
+    gets nothing.
+  - On the first of an **only** domain's last 7 days, and again at its withdrawal, every session
+    of the clinic's members (staff and portal clients) is ended and their API keys are removed:
+    neither is tied to a host, so a cookie or key sent to whoever holds the domain would work on
+    any address of the clinic. Members sign in again; integrations need new keys.
 - On verification, `domains.request_certificate(domain)` is queued after commit.
 
 ### TLS adapter (hook point)

@@ -110,14 +110,19 @@ def check_slug(slug: str | None) -> str:
 
 def slug_available(slug: str) -> bool:
 	"""Whether a normalised slug is well-formed, not reserved, not a brand name and not taken."""
-	brands = [re.sub(r"[^a-z0-9]", "", brand) for brand in domains.brand_names()]
 	return bool(
 		_SLUG.fullmatch(slug)
 		and "--" not in slug
 		and not domains.is_reserved(slug)
-		and not any(brand and brand in slug.replace("-", "") for brand in brands)
+		and not has_brand(slug)
 		and not _slug_taken(slug)
 	)
+
+
+def has_brand(slug: str) -> bool:
+	"""Whether a slug holds one of the platform's brand names, however it is hyphenated."""
+	brands = [re.sub(r"[^a-z0-9]", "", brand.lower()) for brand in domains.brand_names()]
+	return any(brand and brand in slug.replace("-", "") for brand in brands)
 
 
 def _slug_taken(slug: str) -> bool:
@@ -432,14 +437,15 @@ def _release_if_held(name: str) -> int:
 	try:
 		# atomic(), not a bare savepoint: a row that fails also loses what it queued for the commit
 		with transaction.atomic("clinic_release"):
-			if not frappe.db.exists(SIGNUP, name):
-				return 0
 			doc = frappe.get_doc(SIGNUP, name, for_update=True)
 			if doc.status != HELD:
 				return 0
 			_release(doc)
 	except transaction.TransactionLost:
 		raise
+	except frappe.DoesNotExistError:
+		frappe.clear_messages()
+		return 0  # deleted since the request: nothing to release, and nothing to look into
 	except Exception:
 		frappe.clear_messages()
 		frappe.log_error(
@@ -739,6 +745,9 @@ def _send_activation(doc, host: str) -> None:
 	only on the clinic's addresses). Never on a clinic's own domain: whoever controls that domain's
 	DNS would receive the token. Only the token's hash is kept; Frappe's short-lived reset key is
 	made at the click."""
+	if domain := passwords.held_domain(doc.email):
+		# a clinic domain that no longer verifies: its mail may be in other hands
+		frappe.throw(_("Mail to addresses on {0} is on hold: the domain no longer verifies.").format(domain))
 	token = secrets.token_urlsafe(32)  # 256 bits
 	days = cint(domains.settings().activation_days) or 7
 	doc.update(
