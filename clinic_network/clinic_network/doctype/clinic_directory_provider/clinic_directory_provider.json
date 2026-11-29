@@ -1,0 +1,87 @@
+{
+ "actions": [],
+ "creation": "2026-11-29 00:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "practitioner",
+  "practitioner_name",
+  "listed",
+  "specialty",
+  "location",
+  "virtual",
+  "languages",
+  "booking_link"
+ ],
+ "fields": [
+  {
+   "fieldname": "practitioner",
+   "fieldtype": "Link",
+   "label": "Provider",
+   "options": "Healthcare Practitioner",
+   "reqd": 1,
+   "in_list_view": 1
+  },
+  {
+   "fetch_from": "practitioner.practitioner_name",
+   "fieldname": "practitioner_name",
+   "fieldtype": "Data",
+   "label": "Name",
+   "read_only": 1,
+   "in_list_view": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "listed",
+   "fieldtype": "Check",
+   "label": "Show in Directory",
+   "in_list_view": 1
+  },
+  {
+   "description": "Empty: the practitioner's Medical Department, else the clinic's.",
+   "fieldname": "specialty",
+   "fieldtype": "Data",
+   "label": "Specialty",
+   "in_list_view": 1
+  },
+  {
+   "description": "Empty: the clinic's.",
+   "fieldname": "location",
+   "fieldtype": "Data",
+   "label": "Location"
+  },
+  {
+   "default": "0",
+   "fieldname": "virtual",
+   "fieldtype": "Check",
+   "label": "Virtual",
+   "in_list_view": 1
+  },
+  {
+   "description": "Comma-separated. Empty: the clinic's.",
+   "fieldname": "languages",
+   "fieldtype": "Data",
+   "label": "Languages"
+  },
+  {
+   "description": "https:// only. Empty: the clinic's.",
+   "fieldname": "booking_link",
+   "fieldtype": "Data",
+   "label": "Booking Link",
+   "length": 500,
+   "options": "URL"
+  }
+ ],
+ "istable": 1,
+ "links": [],
+ "modified": "2026-11-29 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Clinic Directory Provider",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}
