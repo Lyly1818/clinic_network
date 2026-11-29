@@ -34,8 +34,8 @@ through `frappe.app`; the new password works.
 
 1. **Given** a member (staff or portal client) of Clinic A, **When** a reset link is built for
    them (Forgot Password on any host, the welcome email, an expired password at sign-in, an
-   invitation), **Then** the link points to Clinic A's platform subdomain, over https (outside
-   developer mode), never to a domain the clinic controls itself.
+   invitation), **Then** the link points to Clinic A's platform subdomain, over provisioning's
+   `url_scheme` (https by default), never to a domain the clinic controls itself.
 2. **Given** that link, **When** the member sets a new password on Clinic A's host, **Then** it is
    saved and they are signed in.
 3. **Given** the same key, **When** it is used on Clinic B's host or the platform host, **Then**
@@ -104,10 +104,9 @@ message; (c) succeeds.
 ## Requirements *(mandatory)*
 
 - **FR-001**: Every reset link built for a member of exactly one clinic uses that clinic's verified
-  platform subdomain `<slug>.<platform domain>` (platform domain: Clinic Provisioning Settings once
-  installed, else site config `clinic_platform_domain`), never a clinic's own domain and never the
-  request's Host header; https unless the site is in developer mode (or Provisioning's
-  `url_scheme`). A user with no clinic yet and no platform or superuser role (Marley's "Invite as
+  platform subdomain `<slug>.<platform domain>` (`Clinic Provisioning Settings.platform_domain`),
+  never a clinic's own domain and never the request's Host header; scheme `url_scheme` of the same
+  settings, else https; no port. A user with no clinic yet and no platform or superuser role (Marley's "Invite as
   User" builds the welcome link before it sets `Patient.user_id`) gets the request's clinic, only
   when a signed-in user (not a guest) makes the request; otherwise upstream's link.
 - **FR-002**: `update_password` with a key refuses, before changing anything, a key whose user may

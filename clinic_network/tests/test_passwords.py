@@ -46,10 +46,10 @@ def tearDownModule():
 
 
 class PlatformDomainCase:
-	"""Patches the platform domain (Clinic Provisioning Settings or site config in production)."""
+	"""Patches the platform domain (Clinic Provisioning Settings.platform_domain in production)."""
 
 	def setUp(self):
-		patcher = patch("clinic_network.passwords.platform_domain", return_value=PLATFORM)
+		patcher = patch("clinic_network.domains.platform_domain", return_value=PLATFORM)
 		patcher.start()
 		self.addCleanup(patcher.stop)
 		super().setUp()
@@ -74,7 +74,7 @@ class TestResetLinks(PlatformDomainCase, IntegrationTestCase):
 	def assert_host(self, link: str, host: str):
 		parts = urlsplit(link)
 		self.assertEqual(parts.hostname, host)
-		self.assertEqual(parts.scheme, "https")  # outside developer mode, whatever the site's scheme
+		self.assertEqual(parts.scheme, "https")  # no url_scheme set: https, whatever the site's own scheme
 		self.assertIsNone(parts.port)
 		self.assertEqual(parts.path, "/update-password")
 
@@ -112,7 +112,7 @@ class TestResetLinks(PlatformDomainCase, IntegrationTestCase):
 		self.assertEqual(urlsplit(link_for(self.f.B.staff)).hostname, self.upstream.hostname)
 
 	def test_no_platform_domain_keeps_the_upstream_link(self):
-		with patch("clinic_network.passwords.platform_domain", return_value=None):
+		with patch("clinic_network.domains.platform_domain", return_value=""):
 			self.assertEqual(urlsplit(link_for(self.f.A.staff)).hostname, self.upstream.hostname)
 
 	def test_expired_password_link_keeps_its_flag(self):
@@ -123,13 +123,11 @@ class TestResetLinks(PlatformDomainCase, IntegrationTestCase):
 	def test_platform_user_keeps_the_upstream_link(self):
 		self.assertEqual(urlsplit(link_for(PLATFORM_USER)).hostname, self.upstream.hostname)
 
-	def test_developer_mode_keeps_the_sites_scheme_and_port(self):
-		with patch.dict(frappe.local.conf, {"developer_mode": 1}):
-			upstream = urlsplit(get_url("/", allow_header_override=False))
+	def test_provisioning_url_scheme_is_used(self):
+		settings = frappe._dict(url_scheme="http")
+		with patch("clinic_network.domains.settings", return_value=settings):
 			parts = urlsplit(link_for(self.f.A.staff))
-		self.assertEqual(
-			(parts.hostname, parts.scheme, parts.port), (SUBDOMAIN["A"], upstream.scheme, upstream.port)
-		)
+		self.assertEqual((parts.hostname, parts.scheme, parts.port), (SUBDOMAIN["A"], "http", None))
 
 	def test_mail_carries_the_clinic_link(self):
 		user = frappe.get_doc("User", self.f.A.staff)

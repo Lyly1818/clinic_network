@@ -73,9 +73,11 @@ def _stored(doc, table: str | None, fieldname: str) -> set:
 	return set(frappe.get_all(child, filters=filters, pluck=fieldname))
 
 
-def _refuse():
-	# One answer whether the user exists in another clinic, is a platform user, or doesn't exist.
-	frappe.throw(_("Only users of your clinic can be named here."), frappe.PermissionError)
+def refuse(exception=frappe.PermissionError):
+	"""The one answer to a user value a clinic member may not set, whether that user exists in
+	another clinic, is a platform user, doesn't exist, or (for stricter fields such as Healthcare
+	Practitioner.user_id) isn't allowed there. Shared, so the guards can't be told apart."""
+	frappe.throw(_("This user can't be linked here."), exception)
 
 
 def has_permission(doc, ptype=None, user=None, debug=False) -> bool:
@@ -96,7 +98,7 @@ def has_permission(doc, ptype=None, user=None, debug=False) -> bool:
 		if readable is None:
 			readable = _readable(doc)
 		if not readable or value not in _stored(doc, table, fieldname):
-			_refuse()
+			refuse()
 	return True
 
 
@@ -114,7 +116,7 @@ def check_users(users) -> None:
 		return
 	for user in users:
 		if user and (not isinstance(user, str) or tenancy.user_clinics(user) != {clinic}):
-			_refuse()
+			refuse()
 
 
 def _assignees(request_args) -> list:

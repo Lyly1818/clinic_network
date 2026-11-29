@@ -12,7 +12,7 @@ Two internal modules, each with its own hooks part so no other feature's part is
     at sign-in, user invitations). It calls `super()` without sending, swaps the host for the
     clinic's platform subdomain (`clinic_reset_link`, `platform_subdomain`), then sends the mail
     itself. Never a clinic's own domain: its DNS is the clinic's, so whoever controls it could
-    collect the keys. https outside developer mode. A user with no clinic yet and no platform role
+    collect the keys. Scheme: provisioning's `url_scheme`, else https. A user with no clinic yet and no platform role
     gets the request's clinic when a signed-in user asks (Marley's "Invite as User" creates the
     portal user, and builds its welcome link, before it sets `Patient.user_id`); never a guest. Upstream's
     `reset_password` endpoint is untouched, so its rate limit and generic answer stay as they are.
@@ -50,16 +50,20 @@ Why not the alternatives:
 - Putting the link check into `scope.has_permission` would mix it into the read path; a separate
   hook is simpler and Frappe runs all `has_permission` hooks for writes (any denial wins).
 
-## Coordination with PR #5 (`003-provisioning`, not merged)
+## Coordination with PR #5 (`003-provisioning`, merged first: 495ddbf)
 
-PR #5's `_send_activation` parses the key out of `user._reset_password()` and builds the link to
-the clinic host itself, because upstream's link points to the platform. With this change,
-`user._reset_password()` already returns the clinic link for a member, so `_send_activation` can
-use it directly (or call `passwords.clinic_reset_link`). Whichever PR merges second drops the
-duplicate. `passwords.platform_domain()` and the scheme read `Clinic Provisioning Settings`
-(`platform_domain`, `url_scheme`) once that DocType exists, else site config
-`clinic_platform_domain` and https. PR #5's practitioner `user_id` guard
-stays: it is stricter (staff only, not portal clients); both run.
+- This change reuses PR #5's helpers: `domains.platform_domain()`, `domains.platform_label()` and
+  `domains.settings().url_scheme`. It doesn't use `domains._platform_subdomain`, which falls back
+  to any verified domain (a clinic's own included) for a clinic set up by hand;
+  `passwords.platform_subdomain(company)` is the strict version, available to PR #14 (resent
+  activation link).
+- PR #5's activation keeps working: `provisioning.activate` parses the key out of
+  `user._reset_password()` and returns a relative `/update-password` on the clinic host it is
+  called on.
+- PR #5's practitioner `user_id` guard stays; it is stricter (staff only, not portal clients) and
+  both run. Both raise through `user_links.refuse()` (one message): the generic guard runs first
+  for clinic members, so two texts would tell a member which guard refused. That is the one line
+  this change makes in `provisioning.py`.
 
 ## Technical Context
 

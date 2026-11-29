@@ -18,40 +18,26 @@ import frappe
 from frappe import _
 from frappe.utils.data import sha256_hash
 
-from clinic_network import tenancy
-
-# Provisioning's settings (specs/003-provisioning); used once that feature is installed.
-PROVISIONING_SETTINGS = "Clinic Provisioning Settings"
-
-
-def _provisioning_setting(fieldname: str) -> str | None:
-	if not frappe.db.exists("DocType", PROVISIONING_SETTINGS):
-		return None
-	return frappe.db.get_single_value(PROVISIONING_SETTINGS, fieldname) or None
-
-
-def platform_domain() -> str | None:
-	"""The domain the platform's DNS and certificates control, with one subdomain per clinic:
-	Clinic Provisioning Settings.platform_domain, else the site config `clinic_platform_domain`."""
-	value = _provisioning_setting("platform_domain") or frappe.conf.get("clinic_platform_domain")
-	return tenancy.normalise_host(value) or None
+from clinic_network import domains, tenancy
 
 
 def platform_subdomain(company: str) -> str | None:
-	"""The clinic's verified `<slug>.<platform domain>`, or None (no platform domain configured, or
-	a clinic without one: its members then get upstream's link, which fails closed)."""
-	base = platform_domain()
+	"""The clinic's verified `<slug>.<platform domain>` (Clinic Provisioning Settings), or None: no
+	platform domain set, or a clinic without one. Its members then get upstream's link, which
+	fails closed. Stricter than `domains._platform_subdomain`, which falls back to any verified
+	domain for a clinic set up by hand."""
+	base = domains.platform_domain()
 	if not base:
 		return None
-	domains = frappe.get_all(
+	names = frappe.get_all(
 		"Clinic Domain",
 		filters={"company": company, "dns_verified": 1},
 		pluck="domain",
 		order_by="creation asc",
 	)
-	for domain in (tenancy.normalise_host(d) for d in domains):
-		label = domain[: -len(base) - 1] if domain.endswith("." + base) else ""
-		if label and "." not in label:
+	for domain in (domains.normalise(n) for n in names):
+		label = domains.platform_label(domain)
+		if label and domain == f"{label}.{base}":
 			return domain
 	return None
 
@@ -71,25 +57,18 @@ def _clinic_of(user: str) -> str | None:
 	return tenancy.request_clinic()
 
 
-def _scheme(upstream: str) -> str:
-	"""Provisioning's url_scheme; else https, except in developer mode (upstream's scheme). The
-	site's own scheme is http unless `ssl_certificate` is set, which a site behind a TLS proxy
-	doesn't need: the key would travel in clear text."""
-	return _provisioning_setting("url_scheme") or (upstream if frappe.conf.get("developer_mode") else "https")
-
-
 def clinic_reset_link(user: str, link: str) -> str:
 	"""`link` (built by upstream for the site's address) moved to the platform subdomain of the
-	clinic of `user`, if they are a member of exactly one clinic that has one. The path and query
-	are kept; the port only in developer mode."""
+	clinic of `user`, if they are a member of exactly one clinic that has one. Scheme as for
+	provisioning's links (`url_scheme`, else https: the site's own scheme is http unless
+	`ssl_certificate` is set, which a site behind a TLS proxy doesn't need); no port; path and
+	query kept."""
 	clinic = _clinic_of(user)
 	domain = platform_subdomain(clinic) if clinic else None
 	if not domain:
 		return link
-	parts = urlsplit(link)
-	dev = frappe.conf.get("developer_mode")
-	netloc = f"{domain}:{parts.port}" if parts.port and dev else domain
-	return urlunsplit(parts._replace(scheme=_scheme(parts.scheme), netloc=netloc))
+	scheme = domains.settings().url_scheme or "https"
+	return urlunsplit(urlsplit(link)._replace(scheme=scheme, netloc=domain))
 
 
 class ClinicUserMixin:
