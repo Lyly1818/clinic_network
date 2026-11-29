@@ -312,6 +312,7 @@ class TestNoLeak(DirectoryCase):
 class TestLifecycle(DirectoryCase):
 	def test_listed_exactly_in_trial_and_active(self):
 		s = make_clinic_s()
+		put_in(s.company, "Active")  # other modules may leave Clinic S in any status
 		set_listing(s.company, "Clinic S Public", [(s.practitioner, 1)])
 		try:
 			# no cache drop between statuses: the status must be read live
@@ -647,6 +648,7 @@ class TestConsent(DirectoryCase):
 
 	def test_withdrawal_works_while_the_clinic_is_suspended(self):
 		s = make_clinic_s()
+		put_in(s.company, "Active")  # other modules may leave Clinic S in any status
 		set_listing(s.company, "Clinic S Public", [(s.practitioner, 1)])
 		user = frappe.db.get_value("Healthcare Practitioner", s.practitioner, "user_id")
 		try:
