@@ -48,7 +48,9 @@ clinic's member or invite, a portal patient, or a name that doesn't exist is "no
 5. At most 3 invite emails (links or notices) per clinic and address per day, and 10 per address
    across clinics (so another clinic can't use up this clinic's). The cap is checked before the
    token changes: past it nothing is sent, the link already sent keeps working, and the response is
-   the same.
+   the same. Each send counts itself on both counters first and is decided on the counts that
+   gives back, so two sends at the same moment can't both take the last place; a refused send is
+   taken off both again.
 6. If the roles include Clinic Admin, the clinic's primary contact gets an in-app alert.
 
 ### `set_roles(user, roles)`
@@ -115,6 +117,10 @@ handed to `staff.accept(token)`:
   clinic that can't `write`; an email that has an account by now; a role no longer assignable; a
   sender who is no longer an active Clinic Admin of the clinic (deactivated, demoted or disabled,
   also outside this module). The token is compared again under the invite's row lock.
+- Locks, in the same order as `deactivate` and `set_roles`: the clinic's Clinic Account row first,
+  then the invite row, then the locking read of the admins. Without the clinic lock first, an
+  acceptance (invite row, then the admins' User rows) and a deactivation (the admin's User row, then
+  their invites) running at the same moment would deadlock, and MariaDB would roll one back.
 - On success, in one transaction: the User (System User, the invited roles, no welcome email), its
   Company User Permission (`apply_to_all_doctypes`, `is_default`) and default Company; the invite
   is `Accepted` (token cleared, `user`, `accepted_on`); an audit row. Returns
@@ -135,6 +141,7 @@ acceptance), `reference_doctype` / `reference_name` = the User or the Clinic Sta
 | revoke | Clinic Staff Invite | `Invite to <masked email> revoked` (`: its sender <user> was deactivated` / `is no longer a Clinic Admin` when it went with its sender) |
 | role change | User | `Roles of <user>: <old> -> <new>` |
 | deactivate | User | `Deactivated <user>` |
+| job refused (`check_job`) | User | `Background job <method> of a deactivated account refused` (queued, not in a change's transaction: `user` = the member) |
 
 Invitee addresses are masked in audit rows (`i***@example.org`): an invite that is never accepted
 is deleted 30 days after it ends, while the audit row stays for ever.
@@ -161,7 +168,10 @@ resumed while the deactivation was committing, a deactivation outside a request.
 `staff.check_job` (`before_job`): a background job queued by a clinic member who is disabled by the
 time it runs (bulk update, data import, prepared report) is refused; Frappe's `execute_job` runs it
 as them without checking `enabled`. The audit writers (`audit.write_entries`,
-`audit.write_cross_clinic_log`) still run, so the member's last requests are audited.
+`audit.write_cross_clinic_log`) still run, so the member's last requests are audited. Frappe calls
+`before_job` outside `execute_job`'s `try`, so a refusal leaves no Error Log row and only shows as
+failed in RQ: before refusing, `check_job` queues a Clinic Audit Log row for the member's clinic
+(action `staff`, the job's method name, never its arguments).
 
 **Known limit** (traced, not tested): a realtime socket opened before deactivation stays in the
 `doc:` rooms it had joined until it disconnects: Frappe's realtime server checks the session when a
