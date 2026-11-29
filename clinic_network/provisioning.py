@@ -20,7 +20,7 @@ from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.utils import add_to_date, cint, escape_html, get_datetime, now_datetime, validate_email_address
 
-from clinic_network import domains, tenancy
+from clinic_network import domains, tenancy, user_links
 
 SIGNUP = "Clinic Signup"
 PENDING, VERIFIED, PROVISIONED, FAILED, EXPIRED = "Pending", "Verified", "Provisioned", "Failed", "Expired"
@@ -724,7 +724,9 @@ def _practitioner_user_allowed(doc, user: str | None = None) -> bool:
 
 
 def _refuse_practitioner_user(exception=None):
-	frappe.throw(_("This user can't be linked to the practitioner."), exception or frappe.ValidationError)
+	# The generic Link-to-User guard (user_links) runs first for clinic members; the same answer
+	# keeps the two guards from telling a member which one refused.
+	user_links.refuse(exception or frappe.ValidationError)
 
 
 def practitioner_has_permission(doc, ptype=None, user=None, debug=False) -> bool:

@@ -1,7 +1,10 @@
 """hooks_parts merge rules. Pure Python: runs under `bench run-tests` and plain `python -m unittest`."""
 
+import importlib
+import pkgutil
 import unittest
 
+from clinic_network import hooks_parts
 from clinic_network.hooks_parts import _combine
 
 
@@ -32,6 +35,18 @@ class TestHooksPartsMerge(unittest.TestCase):
 			_combine("export_python_type_annotations", True, True)
 		with self.assertRaises(ValueError):
 			_combine("doc_events", {"*": {}}, ["x"])
+
+
+class TestOverridesAreUnique(unittest.TestCase):
+	def test_no_whitelisted_method_is_overridden_twice(self):
+		"""Two parts overriding one method would merge into a list, and Frappe calls only the last:
+		the other part's check would silently stop running."""
+		owners: dict[str, list[str]] = {}
+		for info in pkgutil.iter_modules(hooks_parts.__path__):
+			part = importlib.import_module(f"{hooks_parts.__name__}.{info.name}")
+			for method in getattr(part, "override_whitelisted_methods", {}):
+				owners.setdefault(method, []).append(info.name)
+		self.assertEqual({m: parts for m, parts in owners.items() if len(parts) > 1}, {})
 
 
 if __name__ == "__main__":
