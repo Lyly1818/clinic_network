@@ -30,7 +30,9 @@ touches another's data). Found while reviewing PR 15 (per-clinic export and purg
      rewrote its hash and was deleted, upstream would delete that content.
    - The private/public toggle is refused when another clinic's row has the same content.
      Upstream's move (`update_existing_file_docs`) rewrites every row with that hash, so A's
-     toggle would make B's file public.
+     toggle would make B's file public. Only a move that will happen counts: a file on a clinic
+     record stays private anyway (`scope.ClinicFileMixin`), so unticking Private there is still
+     ignored, not refused.
    - Upstream's own changes still work: the private/public move rewrites `file_url` later, in
      validate, and thumbnails use `db_set`.
    - A local URL with a control character is refused, because a NUL makes `realpath` raise.
@@ -55,7 +57,8 @@ touches another's data). Found while reviewing PR 15 (per-clinic export and purg
 - A control character is refused.
 - A's upload of bytes identical to B's file shares B's stored file. Rewriting its
   `content_hash` is refused, and a planted hash followed by a delete leaves B's file.
-- Toggling public on that shared row is refused, and B's row stays private.
+- Unticking Private on that shared row stays a no-op on A's patient; on a file attached to nothing
+  it's refused, and B's row stays private.
 - Rows changed before the fix with `db_set` (remote or local, either field): deleting them
   leaves B's file.
 - What upstream does on its own still works:

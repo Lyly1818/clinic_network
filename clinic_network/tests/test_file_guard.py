@@ -109,12 +109,15 @@ class TestFileGuard(IntegrationTestCase):
 		with set_user(self.f.A.staff), self.assertRaises(frappe.ValidationError):
 			frappe.client.set_value("File", name, "file_url", "/private/files/\x00/report.pdf")
 
-	def shared_with_b(self) -> str:
+	def shared_with_b(self, on_patient: bool = True) -> str:
 		"""A file of A's with the same bytes as B's: Frappe stores it once, so A's row gets B's
-		file_url and content_hash."""
+		file_url and content_hash. On A's patient, or attached to nothing."""
 		content = frappe.get_doc("File", self.b_file).get_content()
 		with set_user(self.f.A.staff):
-			name = attach("Patient", self.f.A.patient, "same-as-B.txt", content)
+			if on_patient:
+				name = attach("Patient", self.f.A.patient, "same-as-B.txt", content)
+			else:
+				name = attach(None, None, "same-as-B.txt", content)
 		row = frappe.db.get_value("File", name, ["file_url", "content_hash"], as_dict=True)
 		self.assertEqual(row.file_url, self.b_url)
 		return name
@@ -128,7 +131,13 @@ class TestFileGuard(IntegrationTestCase):
 		self.assertTrue(self.b_exists())
 
 	def test_shared_content_cant_be_made_public(self):
-		name = self.shared_with_b()
+		# a file on a clinic record stays private anyway (scope.ClinicFileMixin): no error, no move
+		on_patient = self.shared_with_b()
+		with set_user(self.f.A.staff):
+			frappe.client.set_value("File", on_patient, "is_private", 0)
+		self.assertEqual(frappe.db.get_value("File", on_patient, "is_private"), 1)
+		# a file attached to nothing would move, and upstream would move B's row with it
+		name = self.shared_with_b(on_patient=False)
 		with set_user(self.f.A.staff), self.assertRaises(frappe.ValidationError):
 			frappe.client.set_value("File", name, "is_private", 0)
 		self.assertEqual(

@@ -56,7 +56,10 @@ def before_validate(doc, method=None) -> None:
 	if (before.content_hash or None) != (doc.get("content_hash") or None):
 		_refuse(doc, "content_hash")
 	# upstream's private/public move rewrites every row with the same content_hash
-	# (update_existing_file_docs): never another clinic's
+	# (update_existing_file_docs): never another clinic's. scope.ClinicFileMixin keeps a clinic
+	# record's file private in validate; apply that first so only a move that will happen counts.
+	if keep_private := getattr(doc, "_keep_private", None):
+		keep_private()
 	if bool(before.is_private) != bool(doc.is_private) and _shared_with_another_clinic(doc):
 		frappe.throw(
 			_("This file's content is also used by another clinic, so it can't be made public or private."),
