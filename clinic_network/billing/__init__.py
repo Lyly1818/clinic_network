@@ -184,17 +184,40 @@ def _savepoint(name: str):
 	try:
 		yield
 	except BaseException:
-		frappe.db.rollback(save_point=name)
-		while len(queued) > mark:
+		while len(queued) > mark:  # first: the rollback below fails if the transaction is gone
 			queued.pop()
+		frappe.db.rollback(save_point=name)
 		raise
 
 
+# MariaDB errors after which the transaction (or the statement's work in it) can't be trusted:
+# record changed since the snapshot, lock wait timeout, deadlock (the server rolled the whole
+# transaction back), savepoint does not exist (it went with it).
+TRANSACTION_ENDED = frozenset({1020, 1205, 1213, 1305})
+
+
+def db_error_code(error: BaseException | None) -> int | None:
+	"""The MariaDB error code behind an exception, following its cause/context chain."""
+	seen = set()
+	while error is not None and id(error) not in seen:
+		seen.add(id(error))
+		code = error.args[0] if getattr(error, "args", None) else None
+		if isinstance(code, int):
+			return code
+		error = error.__cause__ or error.__context__
+	return None
+
+
 def _safely(fn, *args, **kwargs):
+	"""Listener steps: a billing failure is logged and repaired daily, never raised, except when
+	the database ended the transaction. Then the caller's work is gone too, and carrying on would
+	commit half of it (a purge notice without the status change): re-raise."""
 	try:
 		with _savepoint("clinic_billing_listener"):
 			fn(*args, **kwargs)
-	except Exception:
+	except Exception as e:
+		if db_error_code(e) in TRANSACTION_ENDED:
+			raise
 		frappe.log_error(title=_("Clinic billing: {0} failed").format(getattr(fn, "__name__", "listener")))
 
 
@@ -381,14 +404,18 @@ def _reactivate_if_paid(company: str) -> None:
 		order_by="posting_date desc, creation desc",
 		limit=1,
 	)
-	settled_on = latest and _settled_on(latest[0])
-	if not settled_on or not account.past_due_since or getdate(settled_on) < getdate(account.past_due_since):
+	recorded = latest and _settlement_recorded(latest[0])
+	# When the settlement was recorded, not its accounting date: an advance or a backdated entry
+	# can be dated before the clinic fell behind although it was entered after. Compared with the
+	# day the clinic fell behind (past_due_since, kept while Suspended), not status_since, which
+	# moves on at suspension and would miss a payment entered on the day grace ended.
+	if not recorded or not account.past_due_since or getdate(recorded) < getdate(account.past_due_since):
 		return
 	lifecycle.payment_succeeded(company, _("All platform invoices are paid (daily check)"))
 
 
-def _settled_on(invoice: str):
-	"""The day the invoice's last payment or credit was posted (ERPNext's Payment Ledger)."""
+def _settlement_recorded(invoice: str):
+	"""When the invoice's last payment or credit was recorded (ERPNext's Payment Ledger row)."""
 	settled = frappe.get_all(
 		"Payment Ledger Entry",
 		filters={
@@ -397,8 +424,8 @@ def _settled_on(invoice: str):
 			"voucher_no": ["!=", invoice],
 			"delinked": 0,
 		},
-		pluck="posting_date",
-		order_by="posting_date desc",
+		pluck="creation",
+		order_by="creation desc",
 		limit=1,
 	)
 	return settled[0] if settled else None
@@ -415,7 +442,11 @@ def _daily_step(company: str, fn, *args, **kwargs) -> None:
 	try:
 		with _savepoint("clinic_billing_daily"):
 			fn(*args, **kwargs)
-	except Exception:
+	except Exception as e:
+		if db_error_code(e) in TRANSACTION_ENDED:
+			# Only this clinic's step is lost (each step commits on its own): start a fresh
+			# transaction and go on with the other clinics.
+			frappe.db.rollback()
 		frappe.log_error(title=_("Clinic billing: daily repair failed for {0}").format(company))
 	_commit()
 
@@ -565,11 +596,21 @@ def apply_event(event: gateways.GatewayEvent, gateway: str) -> str:
 
 
 def _flag_unbooked(gateway: str, event, company: str | None, outcome: str, detail: str) -> None:
-	"""Money moved at the gateway but wasn't booked: a person must refund it or book it by hand."""
+	"""Money moved at the gateway and a person must act: it wasn't booked (refund it or book it by
+	hand), or it was booked for a clinic it can't reactivate (refund it, or reactivate the clinic)."""
+	booked = bool(
+		event.payment
+		and frappe.db.exists(
+			"Payment Entry",
+			{"reference_no": event.payment, "docstatus": 1, "company": settings().platform_company},
+		)
+	)
 	frappe.log_error(
 		title=_("Clinic billing: a gateway payment needs a person"),
 		message=(
-			f"{outcome}: {detail}\nclinic: {company}\ngateway: {gateway}\nevent: {event.id}\n"
+			f"{outcome}: {detail}\n"
+			f"{'booked, clinic not reactivated' if booked else 'not booked'}\n"
+			f"clinic: {company}\ngateway: {gateway}\nevent: {event.id}\n"
 			f"payment: {event.payment}\ninvoice: {event.invoice}\namount: {event.amount} {event.currency}"
 		),
 	)

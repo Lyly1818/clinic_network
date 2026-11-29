@@ -79,7 +79,7 @@ the header is missing or malformed, `v1` doesn't match (constant-time compare), 
 | Bad or missing signature, expired timestamp, no secret configured, malformed body | 401 | nothing |
 | Event id seen before | 200 `{"outcome": "Duplicate"}` | nothing new |
 | Processed | 200 `{"outcome": <outcome>}` | one Clinic Billing Event |
-| The database asks to restart the transaction (1020 record changed since the snapshot, 1205 lock wait timeout, 1213 deadlock) | retried in a fresh transaction, up to 3 attempts | as above |
+| The database asks to restart the transaction (1020 record changed since the snapshot, 1213 deadlock) | retried in a fresh transaction with the failed attempt's messages dropped, up to 3 attempts (not a 1205 lock wait timeout: it already waited ~50 s; the gateway retries the 500) | as above |
 | Unexpected error | 500 | nothing (rolled back; the gateway retries) |
 
 The clinic comes from the payload (`customer` → Clinic Billing Profile), never from the host.
@@ -153,9 +153,13 @@ Desk page `clinic-billing` shows these.
   runs in its own savepoint and is **committed on its own** (scheduler only; tests replace
   `billing._commit`), so no row lock or gateway call is held across clinics.
 - Then every Past due or Suspended clinic with no open unpaid platform invoice, whose latest
-  invoice was settled (Payment Ledger: payment or credit note) on or after `past_due_since`, is made
+  invoice's last settlement (Payment Ledger row: payment or credit note) was **entered** (`creation`,
+  not its possibly backdated `posting_date`) on or after the day it fell behind (`past_due_since`), is made
   Active through `lifecycle.payment_succeeded` (a payment booked by hand, no webhook). Right after a
   trial ends, before the first invoice exists, nothing happens.
+- Listener and daily steps never raise a billing failure, except when the database ended the
+  transaction (1020, 1205, 1213, 1305): a listener re-raises it (its caller's work is gone too);
+  the daily job rolls back fully and goes on with the next clinic (each clinic commits on its own).
 - Open invoices leave out those of a cancelled Subscription: a cancelled clinic's old debt
   neither blocks its reactivation nor is charged automatically (a person decides).
 - Invoices themselves come from ERPNext's own Subscription processing. ERPNext's own

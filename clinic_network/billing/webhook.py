@@ -18,8 +18,10 @@ def receive() -> dict:
 
 
 # MariaDB errors that mean "start the transaction again": record changed since the transaction's
-# snapshot (snapshot isolation, MariaDB 11.6+), lock wait timeout, deadlock.
-RETRYABLE = frozenset({1020, 1205, 1213})
+# snapshot (snapshot isolation, MariaDB 11.6+), deadlock. Not a lock wait timeout: it already
+# waited innodb_lock_wait_timeout (50 s by default), and three of those would outlast the
+# gateway's own timeout; the gateway retries a 500 later instead.
+RETRYABLE = frozenset({1020, 1213})
 ATTEMPTS = 3
 
 
@@ -29,7 +31,8 @@ def process_with_retry(body: bytes, headers) -> str:
 	A webhook's first reads take the transaction's snapshot before it waits for the clinic's
 	lock; if a concurrent webhook for the same clinic commits meanwhile, MariaDB refuses the
 	locking reads that follow (error 1020). A fresh transaction reads the latest rows. The
-	request has written nothing before this, so rolling back loses nothing."""
+	request has written nothing before this, so rolling back loses nothing; the failed
+	attempt's messages are dropped too, so they don't reach the gateway."""
 	for attempt in range(1, ATTEMPTS + 1):
 		try:
 			return process(body, headers)
@@ -37,17 +40,11 @@ def process_with_retry(body: bytes, headers) -> str:
 			if attempt == ATTEMPTS or not retryable(e):
 				raise
 			frappe.db.rollback()
+			frappe.clear_messages()
 
 
 def retryable(error: BaseException | None) -> bool:
-	seen = set()
-	while error is not None and id(error) not in seen:
-		seen.add(id(error))
-		code = error.args[0] if getattr(error, "args", None) else None
-		if isinstance(code, int) and code in RETRYABLE:
-			return True
-		error = error.__cause__ or error.__context__
-	return False
+	return billing.db_error_code(error) in RETRYABLE
 
 
 def process(body: bytes, headers) -> str:

@@ -756,7 +756,8 @@ class TestSettingsAndHardening(BillingTestCase):
 	def test_only_restartable_database_errors_are_retried(self):
 		import MySQLdb
 
-		for code, expected in ((1020, True), (1213, True), (1205, True), (1062, False)):
+		# Not 1205: a lock wait already took innodb_lock_wait_timeout; the gateway retries later.
+		for code, expected in ((1020, True), (1213, True), (1205, False), (1062, False)):
 			try:
 				try:
 					raise MySQLdb.OperationalError(code, "synthetic")
@@ -776,13 +777,63 @@ class TestSettingsAndHardening(BillingTestCase):
 class TestPaidUpAndOldDebt(BillingTestCase):
 	"""Re-review R2(b), S1, S2, S4."""
 
-	def settle_by_hand(self, invoice):
+	def settle_by_hand(self, invoice, posting_date=None):
 		from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
 
 		entry = get_payment_entry("Sales Invoice", invoice)
-		entry.reference_no, entry.reference_date = "bank-transfer-1", today()
+		entry.reference_no, entry.reference_date = "bank-transfer-1", posting_date or today()
+		if posting_date:
+			entry.posting_date = posting_date
 		entry.insert()
 		entry.submit()
+
+	def test_daily_counts_a_backdated_settlement_entered_after_falling_behind(self):
+		# Re-review R3: an advance received earlier but reconciled now has an earlier
+		# accounting date; what counts is when it was entered.
+		deliver(event(PAYMENT_FAILED, self.one, invoice=self.invoice))
+		past_due_since = frappe.get_doc("Clinic Account", self.one).past_due_since
+		self.settle_by_hand(self.invoice, posting_date=add_days(past_due_since, -5))
+		billing.daily()
+		self.assertEqual(status(self.one), lifecycle.ACTIVE)
+
+	def test_a_settlement_entered_before_falling_behind_doesnt_count(self):
+		self.settle_by_hand(self.invoice)
+		lifecycle.payment_failed(self.one, "synthetic")  # behind since today
+		frappe.db.set_value(  # entered two days before the clinic fell behind
+			"Payment Ledger Entry",
+			{"against_voucher_no": self.invoice, "voucher_no": ["!=", self.invoice]},
+			"creation",
+			add_days(today(), -2),
+		)
+		billing.daily()
+		self.assertEqual(status(self.one), lifecycle.PAST_DUE)
+
+	def test_lost_transaction_in_a_listener_step_is_raised_not_logged(self):
+		import MySQLdb
+
+		def deadlocked():
+			raise MySQLdb.OperationalError(1213, "Deadlock found when trying to get lock")
+
+		with self.assertRaises(MySQLdb.OperationalError):
+			billing._safely(deadlocked)
+
+	def test_lost_transaction_in_a_daily_step_doesnt_stop_the_other_clinics(self):
+		import MySQLdb
+
+		real_rollback, full_rollbacks, ran = frappe.db.rollback, [], []
+
+		def rollback(*args, **kwargs):
+			if kwargs.get("save_point"):
+				return real_rollback(*args, **kwargs)
+			full_rollbacks.append(1)  # the test's own data stays
+
+		def deadlocked():
+			raise MySQLdb.OperationalError(1213, "Deadlock found when trying to get lock")
+
+		with patch.object(frappe.db, "rollback", side_effect=rollback):
+			billing._daily_step("Clinic One", deadlocked)
+			billing._daily_step("Clinic Two", lambda: ran.append(1))
+		self.assertEqual((full_rollbacks, ran), ([1], [1]))
 
 	def test_daily_makes_a_clinic_paid_by_hand_active(self):
 		deliver(event(PAYMENT_FAILED, self.one, invoice=self.invoice))
@@ -826,6 +877,16 @@ class TestPaidUpAndOldDebt(BillingTestCase):
 		ss.cancel_after_grace = 1
 		with self.assertRaises(frappe.ValidationError):
 			ss.save()
+
+	def test_a_booked_payment_for_a_cancelled_clinic_is_flagged_as_booked(self):
+		title = "Clinic billing: a gateway payment needs a person"
+		lifecycle.cancel(self.one, "synthetic: clinic cancelled", "Clinic")
+		self.assertEqual(deliver(event(PAYMENT_SUCCEEDED, self.one, invoice=self.invoice)), "Ignored")
+		[message] = frappe.get_all(
+			"Error Log", filters={"method": title}, pluck="error", order_by="creation desc", limit=1
+		)
+		self.assertIn("booked, clinic not reactivated", message)
+		self.assertNotIn("not booked", message.replace("booked, clinic not reactivated", ""))
 
 	def test_money_received_but_not_booked_is_flagged_for_a_person(self):
 		title = "Clinic billing: a gateway payment needs a person"
@@ -1162,6 +1223,61 @@ class TestWebhookChangesStatusEndToEnd(FrappeAPITestCase):
 		)
 		frappe.db.rollback()  # see what the request's connection committed
 		return response.status_code, (response.json or {}).get("message", {}).get("outcome")
+
+	def test_a_deadlock_after_booking_is_retried_cleanly(self):
+		"""Re-review S7: the first attempt books the Payment Entry, then the database deadlocks;
+		the retry starts over in a fresh transaction. One entry, nothing queued or said twice."""
+		import threading
+
+		import MySQLdb
+
+		fresh_account(self.company, "Active")
+		invoice = invoices(self.company)[0].name
+		lifecycle.payment_failed(self.company, "synthetic: behind")
+		frappe.db.commit()
+		payload = event(PAYMENT_SUCCEEDED, self.company, invoice=invoice)
+		body, headers = TestGateway.signed(payload, SECRET)
+		real, calls, seen = lifecycle.payment_succeeded, [], {}
+
+		def failed_attempts_job():
+			pass
+
+		def deadlock_once(*args, **kwargs):
+			calls.append(1)
+			if len(calls) == 1:
+				frappe.db.after_commit.add(failed_attempts_job)  # work the failed attempt had queued
+				frappe.msgprint("synthetic message from the failed attempt")
+				raise MySQLdb.OperationalError(1213, "Deadlock found when trying to get lock")
+			return real(*args, **kwargs)
+
+		site = frappe.local.site
+
+		def run():
+			frappe.init(site)
+			frappe.connect()
+			try:
+				frappe.set_user("Guest")
+				seen["outcome"] = webhook.process_with_retry(body, headers)
+				seen["queued"] = failed_attempts_job in frappe.db.after_commit._functions
+				seen["messages"] = [str(m) for m in frappe.local.message_log]
+				frappe.db.commit()
+			except Exception as e:
+				seen["error"] = repr(e)
+				frappe.db.rollback()
+			finally:
+				frappe.destroy()
+
+		with patch.object(lifecycle, "payment_succeeded", side_effect=deadlock_once):
+			thread = threading.Thread(target=run)
+			thread.start()
+			thread.join(timeout=120)
+		self.assertEqual((seen.get("outcome"), len(calls)), ("Applied", 2), seen.get("error"))
+		self.assertFalse(seen["queued"])
+		self.assertFalse([m for m in seen["messages"] if "failed attempt" in m])
+		frappe.db.rollback()
+		reference = payload["data"]["payment"]
+		self.assertEqual(frappe.db.count("Payment Entry", {"reference_no": reference, "docstatus": 1}), 1)
+		self.assertEqual(status(self.company), lifecycle.ACTIVE)
 
 	def test_two_concurrent_successes_leave_the_clinic_active(self):
 		"""Re-review R2(a): two webhooks at once for two invoices, each on its own database
