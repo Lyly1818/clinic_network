@@ -1332,6 +1332,9 @@ class TestWebhookChangesStatusEndToEnd(FrappeAPITestCase):
 			self.assertEqual(frappe.db.get_value("Sales Invoice", invoice, "outstanding_amount"), 0)
 
 	def test_failed_then_succeeded_through_real_requests(self):
+		fresh_account(self.company, "Active")  # each test of this class sets up its own clinic
+		self.invoice = invoices(self.company)[0].name
+		frappe.db.commit()
 		self.assertEqual(
 			self.post(event(PAYMENT_FAILED, self.company, invoice=self.invoice)), (200, "Applied")
 		)
