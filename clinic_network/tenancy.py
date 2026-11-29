@@ -256,7 +256,7 @@ def check_agent_callback():
 		return
 	args, request = frappe.local.form_dict, frappe.local.request
 	method, _doc_method, functions = dispatch.resolve(request.path, args, request.method)
-	if FLOW_CALLBACK not in (method, *map(dispatch.qualified_name, functions)):
+	if FLOW_CALLBACK not in (method, *(dispatch.qualified_name(fn) for fn in functions)):
 		return
 	session = args.get("session_id")
 	owner = frappe.db.get_value("Flow Session", session, "owner") if isinstance(session, str) else None
