@@ -8,4 +8,5 @@ clinic_network.patches.v1_0.backfill_clinic_company
 clinic_network.patches.v2_0.clinic_account_lifecycle_dates
 clinic_network.patches.v2_0.clinic_account_lifecycle_dates_corrections
 clinic_network.patches.v2_0.close_flow_to_restricted_users
+clinic_network.patches.v2_0.remove_clinic_member_user_shares
 clinic_network.patches.v2_0.claims_for_hand_created_domains

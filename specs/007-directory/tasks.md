@@ -36,3 +36,27 @@ lifecycle tests were written first and failed before `directory.py` existed.
 - [X] T013 Review fixes: `TestNotInSearchIndex` (failed with the page in `www/`), build's company
   guard, Clinic Admin cross-clinic practitioner, provider name in the Guest REST check; merged main
 - [X] T012 Ruff, import-linter, Semgrep; classification test; full suite in CI
+
+## Phase 5: Practitioner consent and review fixes (2026-11-29)
+
+- [X] T014 [US5] Tests: no consent, not listed; consent, listed and recorded; withdrawal on a warm
+  cache gone at once; withdrawal while Suspended; the admin can't consent; a platform System
+  Manager and Administrator can't consent or turn `listed` on; nobody edits a consent; no linked
+  user, a moved link, a user staff of two clinics; fresh consent after a name or specialty change;
+  the consent page
+- [X] T015 Clinic Directory Consent DocType, `give_consent` / `withdraw_consent` / `proposal_for`,
+  consent page, build checks (FR-008 to FR-010)
+- [X] T016 `listed` on: the clinic's own Clinic Admin only (FR-002)
+- [X] T017 Cache: generation counter bumped after commit, rebuild lock, tests for the race (fails
+  without the generation check), the lock and the Cross Clinic Access Log row of a Guest rebuild
+- [X] T018 Page on the configured `platform_domain` only; specialty copied from the department
+  into the row; optional provider public name; FR-007 matches the code
+- [X] T019 Review of #18: consent notice (admin account, or linked in the last 30 days) to the
+  practitioner's own address and the other admins, recorded on the consent (FR-011); fresh snapshot
+  before a rebuild (test with a second connection, fails without it); Clinic Admin reads the
+  clinic's consents (test)
+- [X] T020 Re-check of #18: the notice also goes to the previously linked account's own address;
+  no rollback while commit callbacks are queued (tests)
+- [X] T021 Merge of main with support access (#13): a support account under a grant can't give or
+  withdraw a consent, even when a practitioner record is linked to it (real requests; tests)
+- [X] T022 `withdraw_consent` opens its logged cross_clinic block only for a caller with a Given consent (test)
