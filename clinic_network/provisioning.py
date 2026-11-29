@@ -632,7 +632,9 @@ def validate_practitioner_user(doc, method=None):
 
 
 def expire_signups() -> None:
-	"""Expire unconfirmed signups; delete unconfirmed ones after SIGNUP_RETENTION_DAYS."""
+	"""Expire unconfirmed signups; delete unconfirmed and released ones after SIGNUP_RETENTION_DAYS
+	(name, email and IP of people who never became a clinic). Held and Failed ones wait for a
+	Platform Admin (provision or release)."""
 	now = now_datetime()
 	for name in frappe.get_all(
 		SIGNUP, filters={"status": PENDING, "token_expires_on": ["<", now]}, pluck="name"
@@ -642,7 +644,9 @@ def expire_signups() -> None:
 		_save(doc)
 	cutoff = add_to_date(now, days=-SIGNUP_RETENTION_DAYS)
 	for name in frappe.get_all(
-		SIGNUP, filters={"status": ["in", (PENDING, EXPIRED)], "creation": ["<", cutoff]}, pluck="name"
+		SIGNUP,
+		filters={"status": ["in", (PENDING, EXPIRED, RELEASED)], "creation": ["<", cutoff]},
+		pluck="name",
 	):
 		frappe.delete_doc(SIGNUP, name)  # scheduler: runs as Administrator
 

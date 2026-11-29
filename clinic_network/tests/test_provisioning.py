@@ -545,6 +545,30 @@ class TestProvisioning(ProvisioningCase):
 		with set_user(self.f.platform), self.assertRaises(frappe.ValidationError):
 			provisioning.release(provisioned.name)
 
+	def test_released_signups_are_deleted_after_the_retention_period(self):
+		with mailbox() as box:
+			name = confirmed_signup(box)
+		frappe.db.set_value("Clinic Signup", name, "status", "Held")
+		with set_user(self.f.platform):
+			provisioning.release(name)
+		old = add_to_date(now_datetime(), days=-(provisioning.SIGNUP_RETENTION_DAYS + 1))
+		frappe.db.set_value("Clinic Signup", name, "creation", old, update_modified=False)
+		provisioning.expire_signups()
+		self.assertFalse(frappe.db.exists("Clinic Signup", name))
+
+	def test_a_lost_job_is_queued_again(self):
+		with mailbox() as box:
+			stale, fresh = confirmed_signup(box), confirmed_signup(box)
+		two_hours_ago = add_to_date(now_datetime(), hours=-2)
+		frappe.db.set_value("Clinic Signup", stale, "modified", two_hours_ago, update_modified=False)
+		with patch("frappe.enqueue") as enqueue:
+			provisioning.requeue_stale()
+		queued = {call.kwargs["signup"]: call.kwargs for call in enqueue.call_args_list}
+		self.assertIn(stale, queued)
+		self.assertNotIn(fresh, queued)
+		self.assertEqual(queued[stale]["job_id"], f"clinic-provision-{stale}")
+		self.assertTrue(queued[stale]["deduplicate"])
+
 	def test_only_platform_admins_retry(self):
 		with self.assertRaises(frappe.PermissionError), set_user(self.f.A.staff):
 			provisioning.retry("anything")
