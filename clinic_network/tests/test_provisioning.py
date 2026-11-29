@@ -642,10 +642,24 @@ class TestProvisioning(ProvisioningCase):
 		_host, first = box.activation_for(signup.email)
 		with set_user(self.f.A.staff), self.assertRaises(frappe.PermissionError):
 			provisioning.resend_activation(signup.name)
+		# even when the clinic's primary domain is its own: whoever controls that domain's DNS
+		# must not receive the token
+		subdomain = f"{signup.slug}.{PLATFORM_DOMAIN}"
+		frappe.db.set_value("Clinic Domain", subdomain, "is_primary", 0)
+		frappe.get_doc(
+			{
+				"doctype": "Clinic Domain",
+				"domain": f"www.{signup.slug}.example",
+				"company": signup.company,
+				"is_primary": 1,
+				"dns_verified": 1,
+				"tls_status": "Active",
+			}
+		).insert()
 		with mailbox() as again, set_user(self.f.platform):
 			provisioning.resend_activation(signup.name)
 		host, second = again.activation_for(signup.email)
-		self.assertEqual(host, f"{signup.slug}.{PLATFORM_DOMAIN}")
+		self.assertEqual(host, subdomain)
 		self.assertNotEqual(first, second)
 		signup.reload()
 		self.assertEqual(

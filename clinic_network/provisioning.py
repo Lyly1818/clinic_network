@@ -355,10 +355,7 @@ def resend_activation(signup: str) -> None:
 	doc = frappe.get_doc(SIGNUP, signup, for_update=True)
 	if doc.status != PROVISIONED or not _awaits_activation(doc):
 		frappe.throw(_("This signup's admin has no activation pending."))
-	primary = frappe.db.get_value(
-		"Clinic Domain", {"company": doc.company, "is_primary": 1, "dns_verified": 1}
-	)
-	_send_activation(doc, primary or f"{doc.claimed_slug}.{domains.platform_domain()}")
+	_send_activation(doc, f"{doc.claimed_slug}.{domains.platform_domain()}")
 	_save(doc)
 
 
@@ -601,8 +598,10 @@ def _create_admin(doc, company: str):
 
 
 def _send_activation(doc, host: str) -> None:
-	"""Email a single-use activation link on the clinic's own address (the admin signs in only
-	there). Only the token's hash is kept; Frappe's short-lived reset key is made at the click."""
+	"""Email a single-use activation link on the clinic's platform subdomain (the admin signs in
+	only on the clinic's addresses). Never on a clinic's own domain: whoever controls that domain's
+	DNS would receive the token. Only the token's hash is kept; Frappe's short-lived reset key is
+	made at the click."""
 	token = secrets.token_urlsafe(32)  # 256 bits
 	days = cint(domains.settings().activation_days) or 7
 	doc.update(
