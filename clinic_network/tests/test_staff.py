@@ -828,7 +828,8 @@ class TestPrimaryContact(StaffCase):
 		self.assertIn("Clinic Admin", frappe.get_roles(self.contact))
 
 	def test_alerts_dont_go_through_another_features_private_helper(self):
-		with patch("clinic_network.domains._notify", side_effect=AssertionError("private helper")):
+		# (the domains helper is `notify_users` since specs/003's second review; staff still has its own)
+		with patch("clinic_network.domains.notify_users", side_effect=AssertionError("private helper")):
 			self.invite(roles=("Clinic Admin",))
 		self.assertEqual(len(self.alerts()), 1)
 
