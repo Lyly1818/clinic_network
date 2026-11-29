@@ -12,7 +12,20 @@
   "customer",
   "primary_contact",
   "created_on",
-  "wrapped_data_key"
+  "wrapped_data_key",
+  "lifecycle_section",
+  "status_since",
+  "trial_ends_on",
+  "past_due_since",
+  "grace_ends_on",
+  "suspended_on",
+  "column_break_lifecycle",
+  "cancelled_on",
+  "purge_due_on",
+  "purge_notice_30_on",
+  "purge_notice_7_on",
+  "archived_on",
+  "purged_on"
  ],
  "fields": [
   {
@@ -40,7 +53,10 @@
    "default": "Trial",
    "options": "Trial\nActive\nPast due\nSuspended\nCancelled\nArchived",
    "in_list_view": 1,
-   "in_standard_filter": 1
+   "in_standard_filter": 1,
+   "read_only": 1,
+   "no_copy": 1,
+   "description": "Changed only through the lifecycle (Change Status button)."
   },
   {
    "fieldname": "column_break_1",
@@ -75,10 +91,108 @@
    "report_hide": 1,
    "permlevel": 1,
    "read_only": 1
+  },
+  {
+   "fieldname": "lifecycle_section",
+   "fieldtype": "Section Break",
+   "label": "Lifecycle"
+  },
+  {
+   "fieldname": "status_since",
+   "fieldtype": "Datetime",
+   "label": "Status Since",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "trial_ends_on",
+   "fieldtype": "Date",
+   "label": "Trial Ends On",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "trial_ends_on"
+  },
+  {
+   "fieldname": "past_due_since",
+   "fieldtype": "Date",
+   "label": "Past Due Since",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "past_due_since"
+  },
+  {
+   "fieldname": "grace_ends_on",
+   "fieldtype": "Date",
+   "label": "Suspension Due On",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "grace_ends_on",
+   "description": "End of the grace period: the clinic is suspended on this day if it still hasn't paid."
+  },
+  {
+   "fieldname": "suspended_on",
+   "fieldtype": "Date",
+   "label": "Suspended On",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "suspended_on"
+  },
+  {
+   "fieldname": "column_break_lifecycle",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "cancelled_on",
+   "fieldtype": "Date",
+   "label": "Cancelled On",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "cancelled_on"
+  },
+  {
+   "fieldname": "purge_due_on",
+   "fieldtype": "Date",
+   "label": "Purge Due On",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "purge_due_on",
+   "description": "The clinic can export until the day before; only ever postponed."
+  },
+  {
+   "fieldname": "purge_notice_30_on",
+   "fieldtype": "Date",
+   "label": "30-Day Purge Notice On",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "purge_notice_30_on"
+  },
+  {
+   "fieldname": "purge_notice_7_on",
+   "fieldtype": "Date",
+   "label": "7-Day Purge Notice On",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "purge_notice_7_on"
+  },
+  {
+   "fieldname": "archived_on",
+   "fieldtype": "Date",
+   "label": "Archived On",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "archived_on"
+  },
+  {
+   "fieldname": "purged_on",
+   "fieldtype": "Date",
+   "label": "Purged On",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "purged_on"
   }
  ],
  "links": [],
- "modified": "2026-11-28 12:00:00.000000",
+ "modified": "2026-11-28 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Account",
