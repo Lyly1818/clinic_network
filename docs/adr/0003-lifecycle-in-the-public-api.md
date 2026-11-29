@@ -63,8 +63,13 @@ clinic_write_capability = {"<Note DocType>": "<app>.notes.write_capability"}
 
 When a Suspended clinic saves a record of a classified DocType, enforcement asks the function
 which capability the write needs; `sign_started_notes` is accepted only for a record that already
-exists. The app decides what a "started note" is (an existing draft whose only change is the
-signature); enforcement decides whether the clinic may.
+exists. The app decides what a "started note" is; enforcement decides whether the clinic may.
+
+A function that returns `sign_started_notes` **must** compare the record with
+`doc.get_doc_before_save()` and return it only when the saved version is an unsigned draft and
+every changed field is one of the signing fields (status, signed by, signed on, signature).
+Anything else it must classify as `write`: otherwise a Suspended clinic could edit a note's
+content by "signing" it. Code review of the clinical app checks this; enforcement can't.
 
 What the hook can't do is let the app's UI *ask* before acting (hide "New session" or "Sign"
 buttons, explain why). `api.clinic_can()` / `api.clinic_status()` as proposed above remain the

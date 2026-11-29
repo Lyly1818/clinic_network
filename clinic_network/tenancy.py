@@ -189,12 +189,24 @@ def check_request():
 	if reason := _refusal(user, request_clinic()):
 		frappe.throw(reason, frappe.PermissionError)
 	kind, clinic = access(user)
+	if kind in (CLINIC, NOBODY) and is_mcp_request():
+		frappe.throw(_("This address doesn't offer the MCP interface."), frappe.PermissionError)
 	if kind == CLINIC:
 		check_arguments(clinic)
 	if kind != ALL:
 		from clinic_network.search import replace_unsafe_query
 
 		replace_unsafe_query(frappe.local.form_dict)
+
+
+# Frappe's MCP endpoint (on by default) dispatches its tools after auth_hooks have run, with their
+# own arguments and method: neither check_arguments below nor the lifecycle gate sees them. Clinic
+# members and closed-out users never get it; platform staff and Administrator keep it.
+MCP_PATHS = ("/api/v2/mcp",)
+
+
+def is_mcp_request() -> bool:
+	return "/" + frappe.local.request.path.strip("/") in MCP_PATHS
 
 
 # Request arguments that name a clinic record. Upstream API methods sometimes read the named

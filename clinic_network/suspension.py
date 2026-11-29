@@ -54,12 +54,73 @@ EXPORT_METHODS = frozenset(
 )
 EXPORT_PAGES = frozenset({"/printview", "/printpreview"})
 
-# Whitelisted Marley methods that write clinic records with db.set_value / db_set, which fire no
-# document hooks: they need `write` at the request. test_suspension scans Marley for new ones.
+# Whitelisted upstream methods (Frappe, ERPNext, Marley) that write with db.set_value / db_set /
+# SQL or a status update, which fire no document hooks: they need `write` at the request.
+# test_suspension scans the installed apps for new ones (a heuristic; see the contract's limits).
 WRITES_WITHOUT_HOOKS = frozenset(
 	{
+		# found by review, not by the scan (they write through a helper)
+		"healthcare.healthcare.doctype.patient_appointment.patient_appointment.update_fee_validity",
+		"healthcare.healthcare.doctype.service_request.service_request.set_service_request_status",
+		"erpnext.accounts.doctype.account.account.merge_account",
+		"erpnext.accounts.doctype.bank_reconciliation_tool.bank_reconciliation_tool.clear_clearing_date",
+		"erpnext.accounts.doctype.bank_reconciliation_tool.bank_reconciliation_tool.update_clearance_date",
+		"erpnext.accounts.doctype.cheque_print_template.cheque_print_template.create_or_update_cheque_print_format",
+		"erpnext.accounts.doctype.process_payment_reconciliation.process_payment_reconciliation.pause_job_for_doc",
+		"erpnext.accounts.doctype.process_payment_reconciliation.process_payment_reconciliation.trigger_job_for_doc",
+		"erpnext.accounts.doctype.process_period_closing_voucher.process_period_closing_voucher.schedule_next_date",
+		"erpnext.accounts.doctype.process_statement_of_accounts.process_statement_of_accounts.send_emails",
+		"erpnext.accounts.doctype.repost_payment_ledger.repost_payment_ledger.start_payment_ledger_repost",
+		"erpnext.accounts.doctype.sales_invoice.sales_invoice.get_loyalty_programs",
+		"erpnext.accounts.utils.update_cost_center",
+		"erpnext.assets.doctype.asset.depreciation.restore_asset",
+		"erpnext.assets.doctype.asset.depreciation.scrap_asset",
+		"erpnext.buying.doctype.purchase_order.purchase_order.close_or_unclose_purchase_orders",
+		"erpnext.buying.doctype.purchase_order.purchase_order.update_status",
+		"erpnext.buying.report.supplier_quotation_comparison.supplier_quotation_comparison.set_default_supplier",
+		"erpnext.controllers.accounts_controller.update_child_qty_rate",
+		"erpnext.controllers.accounts_controller.update_company_master_and_address",
+		"erpnext.manufacturing.doctype.work_order.work_order.close_work_order",
+		"erpnext.manufacturing.doctype.work_order.work_order.stop_unstop",
+		"erpnext.projects.doctype.project.project.create_duplicate_project",
+		"erpnext.projects.doctype.project.project.update_costing_and_billing",
+		"erpnext.selling.doctype.proforma_invoice.proforma_invoice.send_proforma_email",
+		"erpnext.selling.doctype.sales_order.sales_order.close_or_unclose_sales_orders",
+		"erpnext.selling.doctype.sales_order.sales_order.update_status",
+		"erpnext.setup.doctype.employee.employee.create_user",
+		"erpnext.setup.doctype.employee.employee.deactivate_sales_person",
+		"erpnext.stock.doctype.delivery_note.delivery_note.update_delivery_note_status",
+		"erpnext.stock.doctype.delivery_trip.delivery_trip.notify_customers",
+		"erpnext.stock.doctype.material_request.material_request.update_status",
+		"erpnext.stock.doctype.purchase_receipt.purchase_receipt.update_purchase_receipt_status",
+		"erpnext.stock.report.stock_qty_vs_batch_qty.stock_qty_vs_batch_qty.update_batch_qty",
+		"erpnext.support.doctype.issue.issue.set_multiple_status",
+		"erpnext.support.doctype.issue.issue.set_status",
+		"erpnext.utilities.doctype.video.video.batch_update_youtube_data",
+		"frappe.automation.doctype.auto_repeat.auto_repeat.update_reference",
+		"frappe.core.doctype.communication.email.undo_email_send",
+		"frappe.core.doctype.data_import.data_import.stop_data_import",
+		"frappe.core.doctype.deleted_document.deleted_document.restore",
+		"frappe.core.doctype.prepared_report.prepared_report.stop_prepared_report",
+		"frappe.core.doctype.user_permission.user_permission.clear_user_permissions",
+		"frappe.custom.doctype.custom_field.custom_field.rename_fieldname",
+		"frappe.desk.doctype.event.event.update_attending_status",
+		"frappe.desk.form.assign_to.close",
+		"frappe.email.__init__.relink",
+		"frappe.email.inbox.create_email_flag_queue",
+		"frappe.flow.api.api.set_general_access",
+		"frappe.flow.api.api.submit_feedback",
+		"frappe.integrations.doctype.google_calendar.google_calendar.authorize_access",
+		"frappe.integrations.doctype.google_calendar.google_calendar.google_callback",
+		"frappe.printing.doctype.print_format.print_format.discard_draft",
+		"frappe.printing.doctype.print_format.print_format.restore_version",
+		"frappe.printing.doctype.print_format.print_format.save_draft",
+		"frappe.printing.doctype.print_settings.print_settings.follow_print_settings_pdf_generator",
+		"frappe.templates.includes.comments.comments.add_comment",
+		"frappe.website.doctype.help_article.help_article.add_feedback",
+		"frappe.website.doctype.web_form.web_form.accept",
+		"frappe.website.doctype.web_form.web_form.delete",
 		"healthcare.controllers.service_request_controller.set_request_status",
-		"healthcare.healthcare.utils.get_drugs_to_invoice",  # sets Patient.customer
 		"healthcare.healthcare.doctype.clinical_procedure_template.clinical_procedure_template.change_item_code_from_template",
 		"healthcare.healthcare.doctype.healthcare_service_unit_type.healthcare_service_unit_type.change_item_code",
 		"healthcare.healthcare.doctype.inpatient_record.inpatient_record.schedule_discharge",
@@ -71,25 +132,83 @@ WRITES_WITHOUT_HOOKS = frozenset(
 		"healthcare.healthcare.doctype.observation.observation.add_note",
 		"healthcare.healthcare.doctype.patient_appointment.patient_appointment.update_status",
 		"healthcare.healthcare.doctype.patient_encounter.patient_encounter.create_service_request",
+		"healthcare.healthcare.doctype.sample_collection.collection_consumables.issue_collection_consumables",
 		"healthcare.healthcare.doctype.service_request.service_request.make_observation",
 		"healthcare.healthcare.doctype.therapy_type.therapy_type.change_item_code_from_therapy",
 		"healthcare.healthcare.doctype.treatment_counselling.treatment_counselling.create_ip_from_treatment_counselling",
+		"healthcare.healthcare.utils.get_drugs_to_invoice",
 	}
 )
-# Whitelisted document methods (run_doc_method) of Marley DocTypes that write the same way.
+# Whitelisted document methods (run_doc_method, v1 run_method, v2 document/.../method/...) that
+# write the same way, as "DocType.method".
 WRITE_DOC_METHODS = frozenset(
 	{
+		"Attachment Queue.link_to_document",
+		"BOM Creator.enqueue_create_boms",
+		"Bank Clearance.update_clearance_date",
+		"Batch.recalculate_batch_qty",
+		"Bisect Accounting Statements.build_tree",
 		"Clinical Procedure.complete_procedure",
 		"Clinical Procedure.start_procedure",
+		"Customize Form.reset_layout",
+		"Document Naming Settings.update_amendment_rule",
 		"Emergency Record.create_insurance_coverage",
 		"Emergency Record.create_sales_invoice",
 		"Emergency Record.merge_patient",
+		"Flow Knowledge Source.resync",
+		"Import Supplier Invoice.process_file_data",
 		"Inpatient Record.create_insurance_coverage",
+		"Job Card.pause_job",
+		"Job Card.resume_job",
+		"Module Onboarding.reset_progress",
+		"POS Invoice.update_payments",
+		"Personal Data Deletion Request.put_on_hold",
+		"Production Plan.set_status",
+		"Purchase Invoice.block_invoice",
+		"Purchase Invoice.change_release_date",
+		"Purchase Invoice.unblock_invoice",
+		"Purchase Order.update_dropship_received_qty",
+		"Quotation.declare_enquiry_lost",
+		"Report.toggle_disable",
+		"Repost Accounting Ledger.start_repost",
+		"Repost Item Valuation.restart_reposting",
+		"Stock Closing Entry.enqueue_job",
+		"Stock Reposting Settings.convert_to_item_wh_reposting",
+		"Studio App.disable_app_export",
+		"Studio App.enable_app_export",
 	}
 )
 RUN_DOC_METHOD = frozenset({"run_doc_method", "runserverobj", "frappe.handler.run_doc_method"})
-# Whitelisted Marley methods the scan flags that were reviewed as not writing clinic records.
-REVIEWED_NOT_CLINIC_WRITES: frozenset[str] = frozenset()
+# Whitelisted methods that call another whitelisted method named in one of their arguments: the
+# request needs what that method needs.
+DISPATCHER_ARGS = {
+	"frappe.model.mapper.make_mapped_doc": "method",
+	"frappe.model.mapper.map_docs": "method",
+	"frappe.desk.treeview.get_all_nodes": "tree_method",
+	"frappe.desk.search.search_widget": "query",
+	"frappe.desk.search.search_link": "query",
+}
+# Frappe Flow's tools call any whitelisted method or document action the model picks, after the
+# request checks: closed unless the clinic may write (it can do anything the member can).
+DISPATCHER_PREFIXES = ("frappe.flow.",)
+# Flagged by the scan but reviewed: they change only the acting user's own state, not clinic data.
+REVIEWED_NOT_CLINIC_WRITES = frozenset(
+	{
+		"frappe.apps.set_app_as_default",  # the user's own default app
+		"frappe.core.doctype.user.user.set_first_password",  # the user's own first password
+		"frappe.core.doctype.user.user.switch_theme",  # the user's own theme
+		"frappe.core.doctype.user.user.update_password",  # the user's own password (spec gap 4)
+		"frappe.desk.desktop.update_onboarding_step",  # Desk onboarding progress
+		"frappe.desk.doctype.dashboard_settings.dashboard_settings.save_chart_config",  # the user's own chart layout
+		"frappe.desk.doctype.form_tour.form_tour.reset_tour",  # the user's own form tour progress
+		"frappe.desk.doctype.form_tour.form_tour.update_user_status",  # the user's own form tour progress
+		"frappe.desk.doctype.notification_log.notification_log.mark_all_as_read",  # the user's own notifications
+		"frappe.desk.doctype.notification_log.notification_log.mark_as_read",  # the user's own notifications
+		"frappe.desk.doctype.notification_settings.notification_settings.set_seen_value",  # the user's own notification settings
+		"frappe.onboarding.update_user_onboarding_status",  # the user's own onboarding status
+		"frappe.utils.change_log.update_last_known_versions",  # the user's own 'what's new' marker
+	}
+)
 
 APPOINTMENT_DOCTYPES = ("Patient Appointment",)
 # Records written as a side effect of reading (the read audit of a print, a cached report run).
@@ -108,9 +227,9 @@ def _member_clinic(user: str | None = None) -> str | None:
 	return clinic if kind == CLINIC else None
 
 
-def _write_clinic(doc) -> str | None:
+def _write_clinic(doc, user: str | None = None) -> str | None:
 	"""The clinic whose capabilities govern this write, or None (unrestricted)."""
-	kind, clinic = tenancy.access()
+	kind, clinic = tenancy.access(user)
 	if kind == ALL:
 		return None
 	if not _is_clinic_data(doc):
@@ -149,8 +268,10 @@ def _own_contact(doc) -> bool:
 
 def required_capability(doc, ptype: str) -> str | None:
 	"""The one capability a write of `doc` needs (contracts/suspension.md); None if exempt."""
-	if doc.doctype in READ_SIDE_EFFECTS or _own_contact(doc):
-		return None
+	if ptype == "create" and doc.doctype in READ_SIDE_EFFECTS:
+		return None  # inserting the row a read leaves behind; changing or deleting one isn't
+	if ptype == "write" and _own_contact(doc):
+		return None  # the profile sync updates it; deleting it isn't covered
 	for path in _classifiers(doc.doctype):
 		capability = frappe.get_attr(path)(doc, ptype)
 		if capability is None:
@@ -166,13 +287,12 @@ def required_capability(doc, ptype: str) -> str | None:
 
 
 def _check_write(doc, ptype: str) -> None:
-	doc.flags.clinic_lifecycle_checked = True
 	clinic = _write_clinic(doc)
-	if not clinic:
-		return
-	capability = required_capability(doc, ptype)
-	if capability and not lifecycle.can(clinic, capability):
-		raise ClinicLifecycleError(_refusal_message(clinic, capability))
+	if clinic:
+		capability = required_capability(doc, ptype)
+		if capability and not lifecycle.can(clinic, capability):
+			raise ClinicLifecycleError(_refusal_message(clinic, capability))
+	doc.flags.clinic_lifecycle_checked = True  # only once it has passed
 
 
 def check_insert(doc, method=None):
@@ -233,9 +353,32 @@ def query_conditions(user: str | None = None, doctype: str | None = None) -> str
 	return "1=0" if scope_of(doctype) in (DIRECT, VIA_PARENT) else ""
 
 
+# has_permission ptypes that change a record, and the write they amount to (required_capability)
+WRITE_PTYPE_ACTIONS = {
+	"create": "create",
+	"amend": "create",
+	"import": "create",
+	"write": "write",
+	"submit": "submit",
+	"cancel": "cancel",
+	"delete": "delete",
+}
+
+
 def has_permission(doc, ptype=None, user=None, debug=False) -> bool:
+	"""Deny what the clinic's status doesn't allow. Writes are denied here as well as in the
+	document hooks: every upstream method that checks permission before writing (including the
+	ones that then write with db.set_value, and dispatchers that call them) is covered, whatever
+	route reached it. The document hooks still catch writes made with ignore_permissions, with a
+	message that names the suspension."""
+	if ptype in WRITE_PTYPE_ACTIONS:
+		clinic = _write_clinic(doc, user)
+		if not clinic:
+			return True
+		capability = required_capability(doc, WRITE_PTYPE_ACTIONS[ptype])
+		return not capability or lifecycle.can(clinic, capability)
 	if ptype not in READ_PTYPES:
-		return True  # writes are refused by the document hooks, with a message that says why
+		return True
 	clinic = _member_clinic(user)
 	if not clinic or scope_of(doc.doctype) != DIRECT:
 		return True
@@ -267,31 +410,38 @@ def _json(value) -> dict:
 	return value if isinstance(value, dict) else {}
 
 
-def _controller_module(doctype: str) -> str | None:
-	from frappe.model.base_document import get_controller
+def _doctype_module(doctype: str) -> str | None:
+	"""The module /api/v2/method/<doctype>/<method> runs from (as frappe.api.v2.handle_rpc_call:
+	load_doctype_module, which class overrides don't change)."""
+	from frappe.modules.utils import load_doctype_module
 
 	try:
-		return get_controller(doctype).__module__
+		return load_doctype_module(doctype).__name__
 	except Exception:
 		return None
 
 
 def requested_method(path: str, args: dict | None = None) -> tuple[str | None, str | None]:
-	"""(dotted method, "DocType.method") a request calls; either may be None."""
+	"""(dotted method, "DocType.method") a request calls; either may be None. Mirrors the routes of
+	frappe.api.v1 and v2 (pinned by test_suspension.TestDispatchRoutes)."""
 	args = args or {}
 	parts = [p for p in path.split("/") if p]
 	if parts[:1] != ["api"]:
 		return None, None
+	v2 = parts[1:2] == ["v2"]
 	if parts[1:2] in (["v1"], ["v2"]):
 		parts = parts[:1] + parts[2:]
-	if parts[1:2] == ["document"] and len(parts) >= 6 and parts[4] == "method":
-		return None, f"{parts[2]}.{parts[5]}"  # /api/v2/document/<doctype>/<name>/method/<method>
-	if parts[1:2] != ["method"] or len(parts) < 3:
+	kind = parts[1] if len(parts) > 1 else None
+	if v2 and kind == "document" and len(parts) >= 6 and parts[-2] == "method":
+		return None, f"{parts[2]}.{parts[-1]}"  # /document/<doctype>/<path:name>/method/<method>
+	if not v2 and kind == "resource" and len(parts) >= 4 and args.get("run_method"):
+		return None, f"{parts[2]}.{args.get('run_method')}"  # v1 execute_doc_method (GET or POST)
+	if kind != "method" or len(parts) < 3:
 		return None, None
-	if len(parts) >= 4:  # /api/v2/method/<doctype>/<method>: a function of the DocType's module
-		module = _controller_module(parts[2])
+	if v2 and len(parts) >= 4:  # /method/<doctype>/<method>: a function of the DocType's module
+		module = _doctype_module(parts[2])
 		return (f"{module}.{parts[3]}" if module else None), None
-	method = parts[2]
+	method = parts[2]  # v1 keeps only the first segment of /method/<path:method>
 	if method in RUN_DOC_METHOD:
 		doc = _json(args.get("docs")) or _json(args.get("document"))
 		doctype = args.get("dt") or doc.get("doctype")
@@ -307,20 +457,33 @@ def request_needs(path: str, cmd: str | None = None, args: dict | None = None) -
 	if doc_method in WRITE_DOC_METHODS:
 		return ("sign_in", "read", "write")
 	if method:
-		if method in REACHABLE_WITHOUT_READ:
-			return ("sign_in",)
-		if method in export_methods():
-			return ("sign_in", "export")
-		if method in EXPORT_METHODS:
-			return ("sign_in", "read", "export")
-		if method in WRITES_WITHOUT_HOOKS:
-			return ("sign_in", "read", "write")
-		return ("sign_in", "read")
+		needs = _method_needs(method)
+		target = (args or {}).get(DISPATCHER_ARGS.get(method) or "")
+		if isinstance(target, str) and target:
+			needs = _merge(needs, ("sign_in", "read"), _method_needs(target))
+		return needs
 	if page in REACHABLE_PAGES_WITHOUT_READ:
 		return ("sign_in",)
 	if page in EXPORT_PAGES:
 		return ("sign_in", "read", "export")
 	return ("sign_in", "read")
+
+
+def _method_needs(method: str) -> tuple[str, ...]:
+	if method in REACHABLE_WITHOUT_READ:
+		return ("sign_in",)
+	if method in export_methods():
+		return ("sign_in", "export")
+	if method in EXPORT_METHODS:
+		return ("sign_in", "read", "export")
+	if method in WRITES_WITHOUT_HOOKS or method.startswith(DISPATCHER_PREFIXES):
+		return ("sign_in", "read", "write")
+	return ("sign_in", "read")
+
+
+def _merge(*needs: tuple[str, ...]) -> tuple[str, ...]:
+	merged = {c for n in needs for c in n}
+	return tuple(c for c in ("sign_in", "read", "write", "export") if c in merged)
 
 
 def _is_page(request) -> bool:
@@ -456,10 +619,6 @@ def banner_for(user: str, company: str | None) -> dict | None:
 def banner() -> dict | None:
 	"""The current user's banner on this address. The clinic is never taken from an argument."""
 	return banner_for(frappe.session.user, api.current_clinic())
-
-
-def boot_session(bootinfo):
-	bootinfo.clinic_banner = banner_for(frappe.session.user, api.current_clinic())
 
 
 def export_page_context() -> dict:

@@ -134,14 +134,20 @@ def as_user(user: str):
 			frappe.clear_messages()
 
 
-def lifecycle_refused(fn) -> bool:
-	"""Refused by the lifecycle enforcement (not by anything else)."""
+def lifecycle_refused(fn, hooks_only: bool = False) -> bool:
+	"""Refused: by the document hooks (ClinicLifecycleError) or by has_permission (a plain
+	PermissionError). In a status that allows the action the probe must not be refused at all, so a
+	PermissionError from anything else fails the test too. Other errors (Marley's own validation)
+	don't count as refusals. `hooks_only`: count only the document hooks' ClinicLifecycleError (for
+	probes that bypass permission checks, where a role check would mean something else)."""
 	from clinic_network.suspension import ClinicLifecycleError
 
 	try:
 		fn()
 	except ClinicLifecycleError:
 		return True
+	except frappe.PermissionError:
+		return not hooks_only
 	except Exception:
 		return False
 	finally:
