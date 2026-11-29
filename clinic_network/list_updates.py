@@ -42,7 +42,11 @@ def has_permission(doctype: str, name: str, ptype: str = "read") -> bool:
 	allowed = upstream_has_permission(doctype, name, ptype)  # throws without read
 	if name or tenancy.access()[0] == tenancy.ALL:
 		return allowed
-	return not DatabaseQuery(doctype, user=frappe.session.user).build_match_conditions()
+	query = DatabaseQuery(doctype, user=frappe.session.user)
+	match = query.build_match_conditions()
+	# A user with no role read but one shared record passes upstream's DocType-level check; their
+	# list is limited to shared records by a condition that lands in query.conditions, not in match.
+	return not (match or query.conditions)
 
 
 def _clinics_of(doc) -> frozenset[str]:
@@ -140,7 +144,7 @@ def _send():
 	try:
 		_publish(_messages(pending))
 	except Exception:
-		frappe.log_error("Clinic list updates were not sent")
+		frappe.log_error("Clinic list updates were not sent", defer_insert=True)  # we run after commit
 	finally:
 		frappe.flags.cross_clinic = depth
 

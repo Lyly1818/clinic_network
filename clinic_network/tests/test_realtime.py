@@ -70,6 +70,25 @@ class TestDocTypeRooms(IntegrationTestCase):
 		frappe.set_user(self.f.platform)
 		self.assertFalse(subscribe("Patient"))
 
+	def test_member_with_only_a_shared_record_cannot_join_the_room(self):
+		# Upstream's DocType-level check passes on one share; the list is then limited to shared
+		# records, so the site-wide room would still tell them about every other record.
+		member = make_user("shared-only-a@clinic-a.test", ["Stock User"])
+		grant_clinic(member, self.f.A.company)
+		doctype, name = "Appointment Type", "Shared Room Check (Test)"
+		if not frappe.db.exists(doctype, name):
+			frappe.get_doc(
+				{"doctype": doctype, "appointment_type": name, "allow_booking_for": "Practitioner"}
+			).insert()
+		meta = frappe.get_meta(doctype)
+		self.assertFalse(
+			frappe.permissions.get_role_permissions(meta, user=member).get("read")
+		)  # precondition
+		frappe.share.add(doctype, name, member, read=1, notify=0)
+		frappe.set_user(member)
+		self.assertFalse(subscribe(doctype))
+		self.assertTrue(subscribe(doctype, name))  # the shared record's own room is fine
+
 
 class TestListUpdates(IntegrationTestCase):
 	@classmethod
@@ -154,6 +173,8 @@ class TestListUpdates(IntegrationTestCase):
 		published = self.published(many)
 		to_staff = [m for room, m in published if room == get_user_room(self.f.A.staff)]
 		self.assertEqual(to_staff, [{"doctype": "Vital Signs", "name": None, "user": "Administrator"}])
+		self.assertFalse(frappe.has_permission("Vital Signs", "read", user=self.no_read))  # precondition
+		self.assertNotIn(get_user_room(self.no_read), [room for room, _m in published])
 
 	def test_changes_inside_cross_clinic_are_still_delivered_to_their_clinic(self):
 		patient = frappe.get_doc("Patient", self.f.A.patient)
@@ -197,6 +218,7 @@ class TestListUpdates(IntegrationTestCase):
 			patient.save()
 			frappe.db.after_commit.run()
 		log_error.assert_called_once()
+		self.assertTrue(log_error.call_args.kwargs.get("defer_insert"))  # after commit: must still be saved
 
 	def test_payload_matches_upstream(self):
 		# _publish pipelines what frappe.realtime.emit_via_redis publishes one call at a time
