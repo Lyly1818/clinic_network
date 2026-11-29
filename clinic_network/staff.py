@@ -211,6 +211,10 @@ def _lock_clinic(company: str) -> None:
 	frappe.db.get_value("Clinic Account", {"company": company}, "name", for_update=True)
 
 
+def _lock_invite(name: str):
+	return frappe.get_doc(INVITE, name, for_update=True)
+
+
 def _revoke_sent_by(company: str, user: str, why: str) -> None:
 	"""Revoke the pending invites `user` sent: they must not outlive the sender's admin rights.
 	`set_value`, not `save`, for the same reason as revoke_invite."""
@@ -527,14 +531,20 @@ def accept(token: str) -> str:
 	"""`provisioning.activate` for a token that matches no signup (already rate-limited there):
 	create the member and return Frappe's set-password page. Every refusal is provisioning's one
 	answer and burns nothing."""
-	name = (
-		frappe.db.get_value(INVITE, {"token_hash": provisioning._hash(token), "status": PENDING}, "name")
+	found = (
+		frappe.db.get_value(
+			INVITE, {"token_hash": provisioning._hash(token), "status": PENDING}, ["name", "company"]
+		)
 		if isinstance(token, str) and token
 		else None
 	)
-	if not name:
+	if not found:
 		provisioning._invalid_link()
-	doc = frappe.get_doc(INVITE, name, for_update=True)
+	name, company = found
+	# the clinic first, as deactivate and set_roles: one lock order, so no deadlock between them
+	# (company is set only once, so it is the same under the lock)
+	_lock_clinic(company)
+	doc = _lock_invite(name)
 	roles = _roles_of(doc)
 	if (
 		doc.status != PENDING
@@ -614,8 +624,31 @@ def check_job(method: str | None = None, **kwargs):
 	user = frappe.session.user
 	if method in JOBS_AFTER_DEACTIVATION or user in (None, "", "Guest", "Administrator"):
 		return
-	if tenancy.user_clinics(user) and not frappe.db.get_value("User", user, "enabled"):
+	clinics = tenancy.user_clinics(user)
+	if clinics and not frappe.db.get_value("User", user, "enabled"):
+		_audit_refused_job(sorted(clinics), user, method)
 		frappe.throw(_("This account is disabled."), frappe.AuthenticationError)
+
+
+def _audit_refused_job(clinics: list[str], user: str, method: str | None) -> None:
+	"""Frappe calls before_job outside execute_job's try: a refusal writes no Error Log and nothing
+	commits. Queue the row instead (audit.write_entries runs for disabled members too), so the clinic
+	sees that a former member's job was stopped: the method's name only, never its arguments."""
+	entries = [
+		{
+			"company": company,
+			"user": user,
+			"action": AUDIT_ACTION,
+			"reference_doctype": "User",
+			"reference_name": user,
+			"reason": f"Background job {method} of a deactivated account refused",
+			"timestamp": now_datetime(),
+		}
+		for company in clinics
+	]
+	frappe.enqueue(
+		"clinic_network.audit.write_entries", queue="short", entries=entries, now=bool(frappe.flags.in_test)
+	)
 
 
 # --- members' own User documents --------------------------------------------------------------
@@ -747,20 +780,21 @@ def _limit_invites(company: str) -> None:
 
 def _mail_allowed(company: str, email: str) -> bool:
 	"""MAILS_PER_ADDRESS per clinic and address (another clinic can't use up this clinic's), and
-	MAILS_PER_ADDRESS_SITE per address across clinics, per day. Both are checked before either is
-	counted, so a refused send uses up neither."""
+	MAILS_PER_ADDRESS_SITE per address across clinics, per day. Each send counts itself first and is
+	decided on the counts that gives back (two sends at the same moment can't both pass the last
+	place); a refused send is taken off both again, so it uses up neither."""
 	keys = (
 		(_counter_key(f"staff_mail:{provisioning._hash(company + chr(10) + email)}"), MAILS_PER_ADDRESS),
 		(_counter_key(f"staff_mail_site:{provisioning._hash(email)}"), MAILS_PER_ADDRESS_SITE),
 	)
-	# the keys come from make_key (site-prefixed), as for the set and incrby calls below
-	used = [cint(frappe.cache.get(k)) for k, _ in keys]  # nosemgrep: frappe-cache-breaks-multitenancy
-	if any(count >= limit for count, (_key, limit) in zip(used, keys, strict=True)):
-		return False
-	for key, _limit in keys:
+	over = False
+	for key, limit in keys:  # the keys come from make_key (site-prefixed)
 		frappe.cache.set(key, 0, ex=24 * 60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
-		frappe.cache.incrby(key, 1)
-	return True
+		over = frappe.cache.incrby(key, 1) > limit or over
+	if over:
+		for key, _limit in keys:
+			frappe.cache.decrby(key, 1)
+	return not over
 
 
 def _counter_key(name: str) -> str:
