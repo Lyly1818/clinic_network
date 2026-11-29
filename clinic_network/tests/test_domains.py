@@ -851,6 +851,167 @@ class TestRecheck(DomainCase):
 		self.assertEqual(frappe.db.get_value("OAuth Bearer Token", other_token, "status"), "Active")
 		self.assertEqual(frappe.db.get_value("OAuth Authorization Code", other_code, "validity"), "Valid")
 
+	# --- domains a Platform Admin created by hand (no claim until now) ------------------------------
+
+	def by_hand(self, domain=None, **values):
+		"""A verified Clinic Domain of clinic A inserted directly, as a Platform Admin does in the
+		desk. Returns (domain, its claim's name or None, the emails that went out)."""
+		domain = domain or own_domain("by-hand")
+		doc = {"doctype": "Clinic Domain", "domain": domain, "company": self.f.A.company, "dns_verified": 1}
+		with domain_mail() as mail:
+			frappe.get_doc({**doc, **values}).insert()
+		return (
+			domain,
+			frappe.db.get_value(CLAIM, {"domain": domain, "company": self.f.A.company}, "name"),
+			mail,
+		)
+
+	def test_a_domain_created_by_hand_gets_a_claim_and_a_notice_period(self):
+		# Without a claim it was never re-checked: no withdrawal, no hold, whatever happened to it.
+		self.undo_afterwards()
+		domain, claim, _mail = self.by_hand()
+		status, check_from, failures, failing_since = frappe.db.get_value(
+			CLAIM, claim, ["status", "check_from", "failures", "failing_since"]
+		)
+		self.assertEqual((status, failures or 0, failing_since), ("Verified", 0, None))
+		days = (frappe.utils.get_datetime(check_from) - now_datetime()).total_seconds() / 86400
+		self.assertAlmostEqual(days, domains.HAND_SET_NOTICE_DAYS, delta=0.1)
+		self.assertNotIn(domain, domains.suspect_domains())
+		# not for a platform subdomain (the wildcard record covers it), nor before it is verified
+		_sub, no_claim, _mail = self.by_hand(
+			f"by-hand-{frappe.generate_hash(length=6).lower()}.{PLATFORM_DOMAIN}"
+		)
+		self.assertIsNone(no_claim)
+		unverified, no_claim, _mail = self.by_hand(dns_verified=0)
+		self.assertIsNone(no_claim)
+		doc = frappe.get_doc("Clinic Domain", unverified)
+		doc.dns_verified = 1
+		with domain_mail():
+			doc.save()
+		self.assertTrue(frappe.db.exists(CLAIM, {"domain": unverified}))
+		# a domain a clinic verified itself keeps the claim it has, with no notice period
+		verified = self.verified("own-claim")
+		self.assertEqual(frappe.db.count(CLAIM, {"domain": verified}), 1)
+		self.assertIsNone(frappe.db.get_value(CLAIM, {"domain": verified}, "check_from"))
+
+	def test_the_record_to_publish_never_goes_to_a_mailbox_on_the_domain(self):
+		# If the domain has already changed hands, whoever holds it now would receive the value,
+		# publish it and be verified.
+		self.undo_afterwards()
+		domain = own_domain("notice")
+		exposed = {self.on_the_domain(domain), self.on_the_domain(f"mail.{domain}", "office")}
+		_domain, _claim, mail = self.by_hand(domain)
+		(notice,) = mail
+		self.assertIn(self.admin_a, notice["to"])
+		self.assertFalse(exposed & set(notice["to"]))
+		record = domains.txt_name(domain), domains.verification_token(self.f.A.company, domain)
+		for part in (*record, f"{domains.HAND_SET_NOTICE_DAYS} days"):
+			self.assertIn(part, notice["message"])
+		told = self.notices(self.f.platform, domain)
+		self.assertTrue(any("2 of the clinic's admins" in s and record[1] in s for s in told), told)
+		self.assertFalse(self.notices(self.admin_b, domain))  # another clinic hears nothing
+		self.assertTrue(self.notices(self.admin_a, domain))  # in the app, for those who can sign in
+
+	def test_when_every_admin_is_on_the_domain_the_platform_is_told_to_reach_the_clinic(self):
+		self.undo_afterwards()
+		domain = own_domain("all-on-it")
+		only_admin = self.on_the_domain(domain)
+		with patch.object(domains, "_clinic_admins", return_value=[only_admin]):
+			_domain, _claim, mail = self.by_hand(domain)
+		self.assertFalse(mail)  # nobody to email safely
+		told = self.notices(self.f.platform, domain)
+		self.assertTrue(any("None of the clinic's admins could be emailed" in s for s in told), told)
+		self.assertTrue(any(domains.verification_token(self.f.A.company, domain) in s for s in told), told)
+
+	def test_nothing_counts_against_a_hand_created_domain_during_its_notice_period(self):
+		# Its clinic was never asked for a record: a check that finds none says nothing yet.
+		self.undo_afterwards()
+		domain, claim, _mail = self.by_hand()
+		exposed = self.on_the_domain(domain)
+		domains.recheck_verified()  # no record
+		with patch.object(domains, "txt_records", side_effect=domains_unreachable):
+			domains.recheck_verified()  # no answer
+		state = ["failures", "failing_since", "unreachable_since", "withdrawal_due_since"]
+		failures, *clocks = frappe.db.get_value(CLAIM, claim, state)
+		self.assertEqual((failures or 0, clocks), (0, [None, None, None]))
+		self.assertTrue(frappe.db.get_value(CLAIM, claim, "last_checked_on"))  # it was looked at
+		self.assertIsNone(passwords.held_domain(exposed))
+		self.assertFalse(self.notices(self.f.platform, f"{domain} ("))  # no "stopped verifying"
+		frappe.delete_doc("Clinic Domain", domain, force=True)
+		frappe.delete_doc(CLAIM, claim, force=True)
+		self.assertFalse(frappe.db.exists(HOLD, domain))  # it never had a record to lose
+
+	def test_seeing_the_record_ends_the_notice_period(self):
+		self.undo_afterwards()
+		domain, claim, _mail = self.by_hand()
+		exposed = self.on_the_domain(domain)
+		self.publish(domain, self.f.A.company)
+		domains.recheck_verified()
+		self.assertIsNone(frappe.db.get_value(CLAIM, claim, "check_from"))
+		del RECORDS[domains.txt_name(domain)]
+		domains.recheck_verified()  # from now on a missing record counts, as for any domain
+		self.assertEqual(frappe.db.get_value(CLAIM, claim, "failures"), 1)
+		self.assertEqual(passwords.held_domain(exposed), domain)
+
+	def test_after_its_notice_period_a_hand_created_domain_is_checked_until_withdrawal(self):
+		# The case the withdrawal was decided for: a clinic set up by hand with one domain of its
+		# own, which someone else may hold by now.
+		self.undo_afterwards()
+		for other in frappe.get_all("Clinic Domain", filters={"company": self.f.A.company}, pluck="name"):
+			frappe.db.set_value("Clinic Domain", other, "dns_verified", 0)
+		tenancy.clear_domain_cache()
+		domain, claim, _mail = self.by_hand(is_primary=0)
+		exposed = self.on_the_domain(domain)
+		staff = self.session_of(self.f.A.staff)
+		frappe.db.set_value(CLAIM, claim, "check_from", add_to_date(now_datetime(), days=-1))
+		with domain_mail():
+			domains.recheck_verified()  # the first check that counts: no record
+			self.assertEqual(frappe.db.get_value(CLAIM, claim, "failures"), 1)
+			self.assertEqual(passwords.held_domain(exposed), domain)  # suspect: its mail is on hold
+			self.assertTrue(self.has_session(staff))
+			self.overdue(claim)
+			domains.recheck_verified()  # three failures over 72 hours: its last days begin
+			self.assertTrue(frappe.db.get_value(CLAIM, claim, "withdrawal_due_since"))
+			self.assertFalse(self.has_session(staff))
+			self.assertEqual(tenancy.clinic_for_host(domain), self.f.A.company)
+			over = add_to_date(now_datetime(), days=-(domains.ONLY_DOMAIN_GRACE_DAYS + 1))
+			frappe.db.set_value(CLAIM, claim, "withdrawal_due_since", over)
+			domains.recheck_verified()
+		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
+		self.assertFalse(frappe.db.exists(CLAIM, claim))
+		self.assertIsNone(tenancy.clinic_for_host(domain))
+		self.assertTrue(frappe.db.exists(HOLD, domain))
+		(subdomain,) = frappe.get_all(
+			"Clinic Domain", filters={"company": self.f.A.company, "dns_verified": 1}, pluck="name"
+		)
+		self.assertTrue(domains.platform_label(subdomain), subdomain)
+
+	def test_the_patch_gives_existing_hand_created_domains_a_claim_without_starting_a_clock(self):
+		from clinic_network.patches.v2_0 import claims_for_hand_created_domains as patch_module
+
+		self.undo_afterwards()
+		domain, claim, _mail = self.by_hand()
+		frappe.db.delete(CLAIM, {"name": claim})  # as before this change: a domain without a claim
+		claimed = self.verified("already-claimed")
+		before = frappe.db.get_value(CLAIM, {"domain": claimed}, ["name", "modified", "check_from"])
+		with domain_mail() as mail:
+			patch_module.execute()
+			patch_module.execute()  # safe to run again
+		self.assertEqual(frappe.db.count(CLAIM, {"domain": domain}), 1)
+		state = ["status", "failures", "failing_since", "unreachable_since", "withdrawal_due_since"]
+		status, failures, *clocks = frappe.db.get_value(CLAIM, {"domain": domain}, state)
+		self.assertEqual((status, failures or 0, clocks), ("Verified", 0, [None, None, None]))
+		self.assertGreater(
+			frappe.utils.get_datetime(frappe.db.get_value(CLAIM, {"domain": domain}, "check_from")),
+			now_datetime(),
+		)
+		self.assertNotIn(domain, domains.suspect_domains())
+		self.assertTrue([m for m in mail if domain in m["subject"]])  # its clinic is told what to publish
+		after = frappe.db.get_value(CLAIM, {"domain": claimed}, ["name", "modified", "check_from"])
+		self.assertEqual(after, before)  # a domain that has its claim is left alone
+		domains.recheck_verified()  # the first daily check after the patch starts nothing either
+		self.assertNotIn(domain, domains.suspect_domains())
+
 	def session_of(self, user) -> str:
 		"""A stored session of `user` (as frappe.sessions.Session.insert_session_record)."""
 		sid_hash = hash_sid(frappe.generate_hash())

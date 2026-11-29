@@ -178,8 +178,22 @@ clinic; pending claims expire after `domain_claim_days` (7).
   SERVFAIL): then it is withdrawn too, and the clinic is told its DNS no longer answers. That
   count runs only while a control lookup succeeds in the same run (the platform domain and at
   least one name outside it, `domains.CONTROL_NAMES`): an outage of the platform's own resolver
-  never counts against anyone. Domains a Platform Admin created by hand have no claim and aren't
-  re-checked.
+  never counts against anyone. Domains a Platform Admin created by hand are checked too (next item).
+- **Domains created by hand.** A clinic's own verified domain that has no claim (a Platform Admin
+  inserted the Clinic Domain directly) gets a Verified claim: `Clinic Domain.on_update`
+  (`domains.ensure_claim`) for new ones, the patch `v2_0.claims_for_hand_created_domains` for
+  existing ones. From then on the daily check, the suspect state, the mail hold, the withdrawal
+  and the end of sessions apply to it as to any claimed domain. Platform subdomains get no claim.
+  - Its clinic was never asked for a verification record, so the claim starts with a **notice
+    period** of 14 days (`domains.HAND_SET_NOTICE_DAYS`, `Clinic Domain Claim.check_from`). Until
+    then a missing record or an unanswered lookup counts for nothing: no failure, no clock, and
+    the domain is not suspect (no mail hold). Seeing the record ends the notice period at once.
+    Removing the domain during it creates no Clinic Reset Hold.
+  - When the claim is made, the clinic's admins are told in the app, and by email, which TXT
+    record to publish and by when. The email never goes to a mailbox on the domain itself or a
+    subdomain of it: if the domain has already changed hands, its holder would receive the value,
+    publish it and be verified. The Platform Admins get the record too, with how many admins were
+    left out, and are told to reach the clinic themselves when none could be emailed.
 - **A clinic's only verified domain** (a clinic set up by hand, with no platform subdomain) that is
   due for withdrawal is kept 7 more days (`domains.ONLY_DOMAIN_GRACE_DAYS`,
   `Clinic Domain Claim.withdrawal_due_since`), not for ever: a lapsed domain can be registered by

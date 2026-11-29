@@ -53,6 +53,7 @@ Desk (the endpoints and the job do). Autoname: hash.
 | failures, failing_since | Int, Datetime | failed daily re-checks of a verified domain |
 | unreachable_since | Datetime | since when the domain's DNS has given no answer at all |
 | withdrawal_due_since | Datetime | since when the clinic's only verified domain is due for withdrawal (it goes 7 days later) |
+| check_from | Datetime | a claim made for a domain created by hand: until then nothing counts against it (14 days' notice); cleared once the record has been seen |
 
 Name: a hash of company and domain (one claim per clinic and domain). Several clinics may claim
 the same domain; the Clinic Domain goes to the first that verifies.
