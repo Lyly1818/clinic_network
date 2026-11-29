@@ -883,14 +883,24 @@ class TestDailyJob(LifecycleTestCase):
 		self.assertEqual(len(set(error_logs(self.one)) - logged_before), 1)
 
 	def test_lost_transaction_that_could_not_be_rolled_back_stops_the_job(self):
-		"""Nothing can be committed on a transaction the server discarded and nobody rolled back."""
+		"""Nothing can be committed on a transaction the server discarded and nobody rolled back.
+		Out of a doc event atomic() rolls back itself, so that is a dead connection: even the full
+		rollback fails."""
 		new_account(self.two)
 		for company in (self.one, self.two):
 			lifecycle.payment_failed(company, "synthetic")
+		real_rollback = frappe.db.rollback
+
+		def rollback(*args, **kwargs):
+			if kwargs.get("save_point"):
+				return real_rollback(*args, **kwargs)
+			raise ConnectionError("synthetic: connection lost")
+
 		with (
 			freeze_time(add_days(today(), 14)),
 			self.past_due_listing(self.one, self.two),
 			self.lost_for(self.one, rolled_back=False),
+			patch.object(frappe.db, "rollback", side_effect=rollback),
 			self.assertRaises(transaction.TransactionLost),
 		):
 			lifecycle.daily()
