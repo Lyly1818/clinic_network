@@ -433,6 +433,8 @@ def request_needs(
 		args = {**(args or {}), "cmd": cmd}
 	method, doc_method = dispatch.requested_method(path, args, http_method)
 	page = "/" + path.strip("/")
+	if method == dispatch.UNRESOLVED:  # an API route the resolver doesn't know may run anything
+		return ("sign_in", "read", "write", "export")
 	if doc_method in WRITE_DOC_METHODS:
 		return ("sign_in", "read", "write")
 	if method:

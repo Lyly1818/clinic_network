@@ -254,9 +254,10 @@ def check_agent_callback():
 	them (a chat, a trigger)."""
 	if not clinic_companies():
 		return
-	args, request = frappe.local.form_dict, frappe.local.request
-	method, _doc_method, functions = dispatch.resolve(request.path, args, request.method)
-	if FLOW_CALLBACK not in (method, *(dispatch.qualified_name(fn) for fn in functions)):
+	args = frappe.local.form_dict
+	method, _doc_method, functions = dispatch.resolve_request()
+	names = (method, *(dispatch.qualified_name(fn) for fn in functions))
+	if method != dispatch.UNRESOLVED and FLOW_CALLBACK not in names:
 		return
 	session = args.get("session_id")
 	owner = frappe.db.get_value("Flow Session", session, "owner") if isinstance(session, str) else None
@@ -303,9 +304,9 @@ def is_agent_interface_request() -> bool:
 	path = "/" + frappe.local.request.path.strip("/")
 	if any(path == p or path.startswith(p + "/") for p in AGENT_PATHS):
 		return True
-	args, request = frappe.local.form_dict, frappe.local.request
-	method, doc_method, functions = dispatch.resolve(request.path, args, request.method)
-	if dispatch.runs_from(method, functions, AGENT_PACKAGES):
+	args = frappe.local.form_dict
+	method, doc_method, functions = dispatch.resolve_request()
+	if dispatch.runs_from(method, functions, AGENT_PACKAGES):  # UNRESOLVED included
 		return True
 	# a Flow DocType's records and document methods
 	doctypes = [args.get("dt"), args.get("doctype")]

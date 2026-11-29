@@ -598,7 +598,7 @@ def log_request():
 		return
 	request, args = frappe.local.request, frappe.local.form_dict
 	reason = f"{REQUEST_ROW}{request.method} {request.path}"
-	method, doc_method, functions = dispatch.resolve(request.path, args, request.method)
+	method, doc_method, functions = dispatch.resolve_request()
 	if isinstance(args.get("cmd"), str) and args.cmd:
 		reason += f" cmd={args.cmd}"
 	records, patient = _records(clinic, args, request.path)
@@ -606,6 +606,8 @@ def log_request():
 		reason += " records: " + ", ".join(records)
 	reason += _listing(args)
 	_queue_audit(grant, clinic, user, reason, patient=patient)
+	if method == dispatch.UNRESOLVED:  # an API route the resolver doesn't know may run anything
+		frappe.throw(_("This request isn't available under support access."), frappe.PermissionError)
 	if dispatch.runs_from(method, functions, ("frappe.realtime",)):
 		frappe.throw(_("Realtime updates aren't available under support access."), frappe.PermissionError)
 	page = [p for p in request.path.split("/") if p][:1]

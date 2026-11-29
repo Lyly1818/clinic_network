@@ -1251,44 +1251,54 @@ class TestDispatchRoutes(IntegrationTestCase):
 	guard rely on how Frappe dispatches a request. A new route must fail here until it is reviewed
 	(the MCP route was one: it dispatches its tools after auth_hooks)."""
 
+	# (rule, HTTP methods, endpoint): dispatch.ENDPOINTS classifies each route by rule and endpoint,
+	# so a changed endpoint must fail here too (and resolves to dispatch.UNRESOLVED meanwhile)
 	API_RULES: ClassVar = [
-		("/api/method/<path:method>", None),
-		("/api/v1/method/<path:method>", None),
-		("/api/resource/<doctype>", ("GET",)),
-		("/api/v1/resource/<doctype>", ("GET",)),
-		("/api/resource/<doctype>", ("POST",)),
-		("/api/v1/resource/<doctype>", ("POST",)),
-		("/api/resource/<doctype>/<path:name>/", ("GET",)),
-		("/api/v1/resource/<doctype>/<path:name>/", ("GET",)),
-		("/api/resource/<doctype>/<path:name>/", ("PUT",)),
-		("/api/v1/resource/<doctype>/<path:name>/", ("PUT",)),
-		("/api/resource/<doctype>/<path:name>/", ("DELETE",)),
-		("/api/v1/resource/<doctype>/<path:name>/", ("DELETE",)),
-		("/api/resource/<doctype>/<path:name>/", ("POST",)),
-		("/api/v1/resource/<doctype>/<path:name>/", ("POST",)),
-		("/api/v2/mcp", ("DELETE", "GET", "POST")),
-		("/api/v2/discovery", ("GET",)),
-		("/api/v2/discovery/search", ("GET",)),
-		("/api/v2/discovery/method", ("GET",)),
-		("/api/v2/discovery/method/<method>", ("GET",)),
-		("/api/v2/discovery/doctype/<doctype>", ("GET",)),
-		("/api/v2/discovery/doctype/<doctype>/method/<method>", ("GET",)),
-		("/api/v2/method/login", None),
-		("/api/v2/method/logout", ("POST",)),
-		("/api/v2/method/ping", None),
-		("/api/v2/method/upload_file", ("POST",)),
-		("/api/v2/method/<doctype>/<method>", None),
-		("/api/v2/method/<method>", None),
-		("/api/v2/method/run_doc_method", ("GET", "POST")),
-		("/api/v2/document/<doctype>", ("GET",)),
-		("/api/v2/document/<doctype>", ("POST",)),
-		("/api/v2/document/<doctype>/<path:name>/", ("GET",)),
-		("/api/v2/document/<doctype>/<path:name>/copy", ("GET",)),
-		("/api/v2/document/<doctype>/<path:name>/", ("PATCH", "PUT")),
-		("/api/v2/document/<doctype>/<path:name>/", ("DELETE",)),
-		("/api/v2/document/<doctype>/<path:name>/method/<method>/", ("GET", "POST")),
-		("/api/v2/doctype/<doctype>/meta", ("GET",)),
-		("/api/v2/doctype/<doctype>/count", ("GET",)),
+		("/api/method/<path:method>", None, "frappe.api.v1.handle_rpc_call"),
+		("/api/v1/method/<path:method>", None, "frappe.api.v1.handle_rpc_call"),
+		("/api/resource/<doctype>", ("GET",), "frappe.api.v1.document_list"),
+		("/api/v1/resource/<doctype>", ("GET",), "frappe.api.v1.document_list"),
+		("/api/resource/<doctype>", ("POST",), "frappe.api.v1.create_doc"),
+		("/api/v1/resource/<doctype>", ("POST",), "frappe.api.v1.create_doc"),
+		("/api/resource/<doctype>/<path:name>/", ("GET",), "frappe.api.v1.read_doc"),
+		("/api/v1/resource/<doctype>/<path:name>/", ("GET",), "frappe.api.v1.read_doc"),
+		("/api/resource/<doctype>/<path:name>/", ("PUT",), "frappe.api.v1.update_doc"),
+		("/api/v1/resource/<doctype>/<path:name>/", ("PUT",), "frappe.api.v1.update_doc"),
+		("/api/resource/<doctype>/<path:name>/", ("DELETE",), "frappe.api.v1.delete_doc"),
+		("/api/v1/resource/<doctype>/<path:name>/", ("DELETE",), "frappe.api.v1.delete_doc"),
+		("/api/resource/<doctype>/<path:name>/", ("POST",), "frappe.api.v1.execute_doc_method"),
+		("/api/v1/resource/<doctype>/<path:name>/", ("POST",), "frappe.api.v1.execute_doc_method"),
+		("/api/v2/mcp", ("DELETE", "GET", "POST"), "frappe.mcp.handle"),
+		("/api/v2/discovery", ("GET",), "frappe.api.discovery.root"),
+		("/api/v2/discovery/search", ("GET",), "frappe.api.v2.<lambda>"),
+		("/api/v2/discovery/method", ("GET",), "frappe.api.discovery.methods"),
+		("/api/v2/discovery/method/<method>", ("GET",), "frappe.api.discovery.method"),
+		("/api/v2/discovery/doctype/<doctype>", ("GET",), "frappe.api.discovery.doctype_methods"),
+		(
+			"/api/v2/discovery/doctype/<doctype>/method/<method>",
+			("GET",),
+			"frappe.api.discovery.doctype_method",
+		),
+		("/api/v2/method/login", None, "frappe.api.v2.login"),
+		("/api/v2/method/logout", ("POST",), "frappe.api.v2.logout"),
+		("/api/v2/method/ping", None, "frappe.ping"),
+		("/api/v2/method/upload_file", ("POST",), "frappe.handler.upload_file"),
+		("/api/v2/method/<doctype>/<method>", None, "frappe.api.v2.handle_rpc_call"),
+		("/api/v2/method/<method>", None, "frappe.api.v2.handle_rpc_call"),
+		("/api/v2/method/run_doc_method", ("GET", "POST"), "frappe.api.v2.<lambda>"),
+		("/api/v2/document/<doctype>", ("GET",), "frappe.api.v2.document_list"),
+		("/api/v2/document/<doctype>", ("POST",), "frappe.api.v2.create_doc"),
+		("/api/v2/document/<doctype>/<path:name>/", ("GET",), "frappe.api.v2.read_doc"),
+		("/api/v2/document/<doctype>/<path:name>/copy", ("GET",), "frappe.api.v2.copy_doc"),
+		("/api/v2/document/<doctype>/<path:name>/", ("PATCH", "PUT"), "frappe.api.v2.update_doc"),
+		("/api/v2/document/<doctype>/<path:name>/", ("DELETE",), "frappe.api.v2.delete_doc"),
+		(
+			"/api/v2/document/<doctype>/<path:name>/method/<method>/",
+			("GET", "POST"),
+			"frappe.api.v2.execute_doc_method",
+		),
+		("/api/v2/doctype/<doctype>/meta", ("GET",), "frappe.api.v2.get_meta"),
+		("/api/v2/doctype/<doctype>/count", ("GET",), "frappe.api.v2.count"),
 	]
 	# frappe.app.application: what it dispatches on besides /api/ (cmd first, then the path)
 	APP_DISPATCH: ClassVar = [
@@ -1303,7 +1313,11 @@ class TestDispatchRoutes(IntegrationTestCase):
 		from frappe.api import API_URL_MAP
 
 		rules = [
-			(r.rule, tuple(sorted(r.methods - {"HEAD", "OPTIONS"})) if r.methods else None)
+			(
+				r.rule,
+				tuple(sorted(r.methods - {"HEAD", "OPTIONS"})) if r.methods else None,
+				dispatch.qualified_name(r.endpoint),
+			)
 			for r in API_URL_MAP.iter_rules()
 		]
 		self.assertEqual(rules, self.API_RULES)
@@ -1436,6 +1450,13 @@ class TestWritesWithoutHooks(IntegrationTestCase):
 		# v1 keeps only the first segment of /api/method/<path:method>
 		v1 = "/api/method/healthcare.healthcare.doctype.patient_appointment.patient_appointment.update_status/x"
 		self.assertEqual(set(suspension.request_needs(v1)), needs)
+		# frappe.handler.runserverobj is run_doc_method under another name
+		self.assertEqual(
+			set(suspension.request_needs("/api/method/frappe.handler.runserverobj", args=args)), needs
+		)
+		# v2's run_doc_method runs the method on `document`: a dt naming another DocType changes nothing
+		spoof = {"dt": "ToDo", "method": "complete_procedure", "document": json.dumps(v2["document"])}
+		self.assertEqual(set(suspension.request_needs("/api/v2/method/run_doc_method", args=spoof)), needs)
 
 	def test_dispatchers_need_what_their_target_needs(self):
 		writer = "healthcare.healthcare.doctype.lab_test.lab_test.update_status"
