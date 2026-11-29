@@ -117,3 +117,8 @@ def test_stand_in(patient):
 # ok: clinic-whitelist-in-tests
 def test_stand_in_not_whitelisted(patient):
 	return patient
+
+
+def whitelist_by_call(fn):
+	# ruleid: clinic-whitelist-in-tests
+	frappe.whitelist()(fn)

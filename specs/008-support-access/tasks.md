@@ -84,3 +84,11 @@ description: "Task list for Support Access Grants (Wave 2, batch B3)"
 - [X] T025 Suggested: approval clears sessions; dispatched document methods, v2 method routes,
   `run_method` and `zip` checked against the print/export filter; the permission hook tested on
   its own; `frappe.flags.read_only` kept to the end of the request (commented)
+
+## Phase 9: Fourth independent review (head 0f24118)
+
+- [X] T026 R-A: the print/export filter checks what Frappe will dispatch (its API URL map, the
+  v2 `/method/<doctype>/<method>` controller method, both dispatcher names, overrides); tests for
+  `download_template` over v2, `frappe.handler.runserverobj` and a document name with "/"
+- [X] T027 R-B: `whitelisted_for_test` changes Frappe's registries in place; the Semgrep rule also
+  matches `frappe.whitelist()(fn)`, and CI scans every Python file under any `tests/` folder

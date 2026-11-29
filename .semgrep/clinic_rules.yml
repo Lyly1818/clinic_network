@@ -61,6 +61,8 @@ rules:
           @whitelist(...)
           def $F(...):
             ...
+      - pattern: frappe.whitelist(...)($FN)
+      - pattern: whitelist(...)($FN)
 
   - id: clinic-network-names-mental-health
     languages: [generic]

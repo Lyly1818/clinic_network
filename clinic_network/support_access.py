@@ -21,6 +21,7 @@ from frappe.permissions import ALL_USER_ROLE, GUEST_ROLE, SYSTEM_USER_ROLE
 from frappe.rate_limiter import rate_limit
 from frappe.sessions import clear_sessions
 from frappe.utils import add_to_date, cint, get_datetime, now_datetime
+from werkzeug.exceptions import HTTPException
 
 from clinic_network import api, crypto, domains, lifecycle, passwords, scope, tenancy
 
@@ -71,7 +72,9 @@ READ_RIGHTS = frozenset({"read", "select", "report"})
 NO_FILE_PAGES = frozenset({"printview", "printpreview"})
 NO_FILE_METHODS = re.compile(r"print|pdf|export|download|zip", re.IGNORECASE)
 # Dispatchers that run a document method named in the request: the method's name is checked too.
-DOC_METHOD_DISPATCHERS = frozenset({"run_doc_method", "frappe.handler.run_doc_method", "runserverobj"})
+DOC_METHOD_DISPATCHERS = frozenset(
+	{"run_doc_method", "frappe.handler.run_doc_method", "runserverobj", "frappe.handler.runserverobj"}
+)
 # The only requests under a grant that write: signing in and out (the session) and the support
 # user ending their own grant. Every other request runs in a read-only database transaction.
 MAY_WRITE = frozenset(
@@ -611,9 +614,7 @@ def log_request():
 	if function and function.startswith("frappe.realtime."):
 		frappe.throw(_("Realtime updates aren't available under support access."), frappe.PermissionError)
 	page = [p for p in request.path.split("/") if p][:1]
-	if (page and page[0] in NO_FILE_PAGES) or any(
-		NO_FILE_METHODS.search(n) for n in _called(request.path, args)
-	):
+	if (page and page[0] in NO_FILE_PAGES) or any(NO_FILE_METHODS.search(n) for n in _called(request, args)):
 		frappe.throw(
 			_("Printing and exporting aren't available under support access."), frappe.PermissionError
 		)
@@ -621,18 +622,39 @@ def log_request():
 		_begin_read_only(user)
 
 
-def _called(path: str, form_dict) -> list[str]:
-	"""The names of what a request runs: the method, and a document method a dispatcher, a v2
-	`/document/<doctype>/<name>/method/<method>` route or a v1 `run_method` names."""
-	function = tenancy._requested_function(path, form_dict)
-	names = [function] if function else []
-	if function in DOC_METHOD_DISPATCHERS:
+def _called(request, form_dict) -> list[str]:
+	"""The names of what a request will run, as Frappe dispatches it: `cmd`; the method its API
+	route resolves to (matched with Frappe's own URL map, so `/api/v2/method/<doctype>/<method>`
+	gives the controller's method and a document name may contain "/"); a document method that a
+	dispatcher (`run_doc_method`, `runserverobj`) or v1's `run_method` names; and any override."""
+	names = [tenancy._requested_function(request.path, form_dict)]
+	if request.path.startswith("/api/"):
+		from frappe.api import API_URL_MAP
+
+		try:
+			_endpoint, arguments = API_URL_MAP.bind_to_environ(request.environ).match()
+		except HTTPException:
+			arguments = {}
+		method, doctype = arguments.get("method"), arguments.get("doctype")
+		names.append(method)
+		if isinstance(method, str) and isinstance(doctype, str):
+			names.append(f"{doctype}.{method}")
+			names.append(_controller_method(doctype, method))
+	if any(n in DOC_METHOD_DISPATCHERS for n in names if isinstance(n, str)):
 		names.append(form_dict.get("method"))
 	names.append(form_dict.get("run_method"))
-	parts = [p for p in path.split("/") if p]
-	if parts[:3] == ["api", "v2", "document"] and len(parts) >= 6 and parts[5] == "method":
-		names.append("/".join(parts[6:]))
-	return [n for n in names if isinstance(n, str) and n]
+	names = [n for n in names if isinstance(n, str) and n]
+	return names + [frappe.override_whitelisted_method(n) for n in names]
+
+
+def _controller_method(doctype: str, method: str) -> str | None:
+	"""The dotted path `/api/v2/method/<doctype>/<method>` runs (api.v2.handle_rpc_call)."""
+	from frappe.modules.utils import load_doctype_module
+
+	try:
+		return f"{load_doctype_module(doctype).__name__}.{method}"
+	except Exception:
+		return None
 
 
 def _begin_read_only(user: str) -> None:

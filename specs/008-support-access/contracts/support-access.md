@@ -143,9 +143,11 @@ Under a grant the support user only reads. After the request's row is queued, `l
 - refuses **print and export** by route: the `/printview` and `/printpreview` pages, and any
   method whose name contains `print`, `pdf`, `export` or `download` (Frappe lets whoever may read
   a record print it, and exports check only the role table, so neither is a permission check a
-  hook can refuse). The names checked are the method's, and a document method's that a dispatcher
-  (`run_doc_method`, `runserverobj`), a v2 `/document/<doctype>/<name>/method/<method>` route or
-  a v1 `run_method` names; `zip` (file archives) counts as export. 403.
+  hook can refuse). The names checked are what Frappe will run: `cmd`; the method the API route
+  resolves to, matched with Frappe's own URL map (so `/api/v2/method/<doctype>/<method>` gives the
+  controller's method, and a document name may contain "/"); a document method that a dispatcher
+  (`run_doc_method`, `runserverobj`, under either name) or v1's `run_method` names; and their
+  overrides. `zip` (file archives) counts as export. 403.
 - runs the rest of the request in a **read-only transaction** (`frappe.db.read_only()`, with
   `frappe.flags.read_only`, as Frappe's maintenance mode does); `end_read_only` (`after_request`)
   ends it. The database refuses every write, including writes made with `ignore_permissions`,

@@ -796,11 +796,29 @@ class TestReadOnly(SupportAccessCase):
 			("post", f"/api/v2/document/Patient/{name}/method/download_record", {}),
 			("post", f"/api/resource/Patient/{name}", {"run_method": "print_record"}),
 			("post", "/api/method/frappe.core.api.file.zip_files", {"files": "[]"}),
+			(
+				"get",
+				"/api/method/frappe.handler.runserverobj",
+				{"dt": "Patient", "dn": name, "method": "make_pdf"},
+			),
+			# a name with "/" in it, and the method Frappe will run, not a path segment
+			("post", "/api/v2/document/Patient/A/B/method/download_record/", {}),
+			(
+				"get",
+				"/api/v2/method/Data Import/download_template",
+				{
+					"doctype": "Patient",
+					"export_records": "all",
+					"file_type": "CSV",
+					"export_fields": '{"Patient": ["name", "first_name"]}',
+				},
+			),
 		):
-			kwargs = {"query_string": args} if method == "get" else {"json": args}
-			response = self.as_(self.support, method, path, SUBDOMAIN["A"], **kwargs)
-			self.assertEqual(response.status_code, 403, (path, response.data))
-			self.assertIn(b"Printing and exporting", response.data, path)
+			with self.subTest(path=path):
+				kwargs = {"query_string": args} if method == "get" else {"json": args}
+				response = self.as_(self.support, method, path, SUBDOMAIN["A"], **kwargs)
+				self.assertEqual(response.status_code, 403, (path, response.data))
+				self.assertIn(b"Printing and exporting", response.data, path)
 
 	def test_no_print_export_or_email(self):
 		host, name = SUBDOMAIN["A"], self.patient
