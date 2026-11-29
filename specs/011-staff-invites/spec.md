@@ -154,9 +154,12 @@ role change, revocation and deactivation has a Clinic Audit Log row of the clini
   only.
 - **FR-005**: Acceptance creates the user with the invited roles, one Company User Permission
   (all DocTypes, default) and the default Company, then hands over to Frappe's set-password page.
-- **FR-006**: Deactivation disables the user and ends all their sessions; every authenticated
-  request of a disabled clinic member is refused (`auth_hooks`), whatever the credential.
-- **FR-007**: A clinic keeps at least one active Clinic Admin.
+- **FR-006**: Deactivation disables the user, ends all their sessions and clears their reset key;
+  every authenticated request and every queued background job of a disabled clinic member is
+  refused (`auth_hooks`, `before_job`), whatever the credential.
+- **FR-007**: A clinic keeps at least one active Clinic Admin (checked under a lock on its Clinic
+  Account row). An invite works only while its sender is an active Clinic Admin of the clinic;
+  deactivating a member or removing their Clinic Admin revokes the invites they sent.
 - **FR-008**: Invite, resend, accept, role change, revocation and deactivation each write one
   Clinic Audit Log row (action `staff`) in the same transaction as the change.
 - **FR-009**: Invite, resend, role change and acceptance require `lifecycle.can(company, "write")`;

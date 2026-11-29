@@ -34,7 +34,9 @@ clinic's member or invite, a portal patient, or a name that doesn't exist is "no
 
 ### `invite`
 
-1. Email lower-cased and validated (`frappe.ValidationError` for a malformed one).
+1. Email lower-cased and validated as one whole address (`frappe.ValidationError` otherwise): no
+   `,`, `;` or space, and `EMAIL_MATCH_PATTERN.fullmatch`. Frappe's `validate_email_address` alone
+   accepts a comma-separated list and checks only the start of each address.
 2. Rate limit: 20 per clinic per hour (`frappe.RateLimitExceededError`, HTTP 429).
 3. A pending invite of this clinic for this email is updated (new roles and names, new token, new
    expiry; the old link stops working); otherwise a new one is inserted.
@@ -49,13 +51,19 @@ clinic's member or invite, a portal patient, or a name that doesn't exist is "no
 ### `set_roles(user, roles)`
 
 Replaces the member's assignable roles with `roles`; roles outside the assignable set that they
-hold are kept. Refused if it would leave the clinic without an active Clinic Admin.
+hold are kept. Refused if it would leave the clinic without an active Clinic Admin (checked under a
+lock on the Clinic Account row, with a locking read of the admins), and for a member with a Role
+Profile (Frappe resets their roles from it on save). Removing Clinic Admin revokes the pending
+invites that member sent, each with an audit row.
 
 ### `deactivate(user)`
 
-Sets `enabled = 0` and ends every session of the user (`frappe.sessions.clear_sessions(force=True)`).
-The User Permission and roles stay (the account remains the clinic's former staff). Refused for
-oneself and for the clinic's last active Clinic Admin. Already disabled: no-op (no audit row).
+Sets `enabled = 0`, clears `reset_password_key` (a reset link sent earlier can't set a password),
+ends every session of the user (`frappe.sessions.clear_sessions(force=True)`, now and after
+commit) and revokes the pending invites they sent, each with an audit row. The User Permission and
+roles stay (the account remains the clinic's former staff). Refused for oneself and for the
+clinic's last active Clinic Admin (under the Clinic Account lock, as in `set_roles`). Already
+disabled: no-op (no audit row).
 
 ## Assignable roles
 
@@ -91,7 +99,9 @@ handed to `staff.accept(token)`:
   valid `activation_days` (Clinic Provisioning Settings, default 7), single use.
 - Refused, with "This link is invalid or has expired." and without burning the token: unknown,
   used, revoked, superseded or expired token; a request host that isn't the clinic's verified platform subdomain (`provisioning._on_platform_subdomain`: not another clinic's, the platform's, or the clinic's own domain); a
-  clinic that can't `write`; an email that has an account by now; a role no longer assignable.
+  clinic that can't `write`; an email that has an account by now; a role no longer assignable; a
+  sender who is no longer an active Clinic Admin of the clinic (deactivated, demoted or disabled,
+  also outside this module). The token is compared again under the invite's row lock.
 - On success, in one transaction: the User (System User, the invited roles, no welcome email), its
   Company User Permission (`apply_to_all_doctypes`, `is_default`) and default Company; the invite
   is `Accepted` (token cleared, `user`, `accepted_on`); an audit row. Returns
@@ -116,10 +126,22 @@ acceptance), `reference_doctype` / `reference_name` = the User or the Clinic Sta
 ## Requests of disabled members (`auth_hooks`)
 
 `staff.check_request`: an authenticated request (cookie, API key, OAuth) by a clinic member whose
-User is disabled is refused (`frappe.AuthenticationError`). Frappe already refuses a disabled
-user's API key and OAuth token and ends their sessions when they are disabled in a request; this
-closes what that leaves (a session started while the deactivation was committing, a deactivation
-outside a request).
+User is disabled is refused (`frappe.AuthenticationError`). Frappe itself refuses a disabled user's
+API key (`validate_api_key_secret` filters on `enabled`) and OAuth token (`validate_oauth` →
+`verify_request` → `OAuthWebRequestValidator.validate_bearer_token`, which checks `enabled`), and
+logs them out when they are disabled in a request. This check closes what that leaves: a session
+resumed while the deactivation was committing, a deactivation outside a request.
+
+`staff.check_job` (`before_job`): a background job queued by a clinic member who is disabled by the
+time it runs (bulk update, data import, prepared report) is refused; Frappe's `execute_job` runs it
+as them without checking `enabled`. The audit writers (`audit.write_entries`,
+`audit.write_cross_clinic_log`) still run, so the member's last requests are audited.
+
+**Known limit** (traced, not tested): a realtime socket opened before deactivation stays in the
+`doc:` rooms it had joined until it disconnects: Frappe's realtime server checks the session when a
+socket connects and when it joins a room, not afterwards. It keeps receiving Frappe's update
+notices for those documents (document name and time of change); it can't join new rooms or fetch
+anything, since its session is gone.
 
 ## Daily job: `staff.expire_invites`
 

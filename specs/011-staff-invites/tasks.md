@@ -31,6 +31,14 @@ membership. Tests first, failing before the implementation.
 - [X] T013 Audit action `staff` (`audit.ACTIONS`, Clinic Audit Log options)
 - [X] T014 Hooks: `auth_hooks`, daily job, `clinic_scope`
 
+## Phase 2b: Review of PR #17 (`reviews/pr17-staff-invites-review.md`)
+
+- [X] T017 [R1] Tests first, then: acceptance needs an active Clinic Admin sender; deactivation and removing Clinic Admin revoke the sender's pending invites (audited)
+- [X] T018 [S1] Tests first, then: one whole address (no lists, `fullmatch`)
+- [X] T019 [S2] Tests first, then: reset key cleared on deactivation; `before_job` refuses jobs of disabled members; open sockets recorded as a known limit
+- [X] T020 [S3] Tests first, then: last-admin check under the Clinic Account lock, locking read of admins
+- [X] T021 Nits: role-profile members refused in `set_roles`; OAuth wording in the contract
+
 ## Phase 3: Checks
 
 - [X] T015 ruff, ruff format, import-linter, Semgrep (architecture and Frappe rules)

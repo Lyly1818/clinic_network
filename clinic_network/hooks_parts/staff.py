@@ -4,6 +4,8 @@ clinic_scope = {"direct": ["Clinic Staff Invite"]}
 
 # A disabled clinic member is refused on every request, whatever the credential.
 auth_hooks = ["clinic_network.staff.check_request"]
+# ... and every background job they queued before they were disabled.
+before_job = ["clinic_network.staff.check_job"]
 
 scheduler_events = {"daily": ["clinic_network.staff.expire_invites"]}
 

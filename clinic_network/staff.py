@@ -18,6 +18,7 @@ import frappe.sessions
 from frappe import _
 from frappe.permissions import AUTOMATIC_ROLES
 from frappe.utils import (
+	EMAIL_MATCH_PATTERN,
 	add_days,
 	add_to_date,
 	cint,
@@ -65,6 +66,10 @@ PROTECTED_DOCTYPES = (
 INVITES_PER_HOUR = 20  # per clinic
 MAILS_PER_ADDRESS = 3  # invite emails (links or notices) per address per day, whatever the clinic
 RETENTION_DAYS = 30  # expired and revoked invites are deleted after this (data minimisation)
+# Jobs a member queued that still run once they are disabled: the audit rows of their last requests.
+JOBS_AFTER_DEACTIVATION = frozenset(
+	{"clinic_network.audit.write_entries", "clinic_network.audit.write_cross_clinic_log"}
+)
 
 
 # --- roles -----------------------------------------------------------------------------------------
@@ -178,7 +183,31 @@ def _active_admins(company: str) -> set[str]:
 		filters={"role": CLINIC_ADMIN, "parenttype": "User", "parent": ["in", members or [""]]},
 		pluck="parent",
 	)
-	return set(frappe.get_all("User", filters={"name": ["in", admins or [""]], "enabled": 1}, pluck="name"))
+	if not admins:
+		return set()
+	# a locking read: the latest committed state, never an older snapshot of this transaction
+	user = frappe.qb.DocType("User")
+	query = frappe.qb.from_(user).select(user.name).where(user.name.isin(admins) & (user.enabled == 1))
+	return set(query.for_update().run(pluck=True))
+
+
+def _lock_clinic(company: str) -> None:
+	"""Lock the clinic's account row: two admins changing each other at the same time (deactivating,
+	removing Clinic Admin) are serialised, so the last-admin check can't pass for both."""
+	frappe.db.get_value("Clinic Account", {"company": company}, "name", for_update=True)
+
+
+def _revoke_sent_by(company: str, user: str, why: str) -> None:
+	"""Revoke the pending invites `user` sent: they must not outlive the sender's admin rights.
+	`set_value`, not `save`, for the same reason as revoke_invite."""
+	for name, email in frappe.get_all(
+		INVITE,
+		filters={"company": company, "invited_by": user, "status": PENDING},
+		fields=["name", "email"],
+		as_list=True,
+	):
+		frappe.db.set_value(INVITE, name, {"status": REVOKED, "token_hash": None, "expires_on": None})
+		_audit(company, INVITE, name, f"Invite to {email} revoked: {why}")
 
 
 def _keep_an_admin(company: str, user: str) -> None:
@@ -187,8 +216,15 @@ def _keep_an_admin(company: str, user: str) -> None:
 
 
 def _email(email) -> str:
+	"""One whole address. Frappe's validate_email_address alone accepts a comma-separated list and
+	checks only the start of each address."""
 	email = email.strip().lower() if isinstance(email, str) else ""
-	if not email or validate_email_address(email) != email:
+	if (
+		not email
+		or any(c in email for c in ",; ")
+		or not EMAIL_MATCH_PATTERN.fullmatch(email)
+		or validate_email_address(email) != email
+	):
 		frappe.throw(_("Enter a valid email address."))
 	return email
 
@@ -341,9 +377,14 @@ def set_roles(user: str, roles: list[str] | str) -> list[str]:
 	_require_write(company)
 	roles = _clean_roles(roles)
 	doc = _member(user, company)
+	if doc.get("role_profiles") or doc.get("role_profile_name"):
+		# Frappe resets a role-profile user's roles from the profile on save: the change would be undone
+		frappe.throw(_("This member's roles come from a role profile and can't be changed here."))
+	_lock_clinic(company)
 	managed = set(_managed())
 	old = [r.role for r in doc.roles if r.role in managed]
-	if CLINIC_ADMIN in old and CLINIC_ADMIN not in roles:
+	demoted = CLINIC_ADMIN in old and CLINIC_ADMIN not in roles
+	if demoted:
 		_keep_an_admin(company, doc.name)
 	if set(old) == set(roles):
 		return roles
@@ -353,6 +394,8 @@ def set_roles(user: str, roles: list[str] | str) -> list[str]:
 	# (staff of the admin's clinic only) and every role (allowlist and permission check).
 	doc.save(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
 	_audit(company, "User", doc.name, f"Roles of {doc.name}: {', '.join(old)} -> {', '.join(roles)}")
+	if demoted:
+		_revoke_sent_by(company, doc.name, f"its sender {doc.name} is no longer a Clinic Admin")
 	return roles
 
 
@@ -366,13 +409,16 @@ def deactivate(user: str) -> None:
 		frappe.throw(_("You can't deactivate your own account."))
 	if not doc.enabled:
 		return
+	_lock_clinic(company)
 	if CLINIC_ADMIN in {r.role for r in doc.roles}:
 		_keep_an_admin(company, doc.name)
 	doc.enabled = 0
+	doc.reset_password_key = ""  # a reset link sent earlier can't set a password any more
 	# Reviewed: as in set_roles.
 	doc.save(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
 	_end_sessions(doc.name)
 	_audit(company, "User", doc.name, f"Deactivated {doc.name}")
+	_revoke_sent_by(company, doc.name, f"its sender {doc.name} was deactivated")
 
 
 def _end_sessions(user: str) -> None:
@@ -409,6 +455,9 @@ def accept(token: str) -> str:
 		or _has_account(doc.email)  # one account per clinic: never adopt an existing user
 		or not roles
 		or not set(roles) <= set(_assignable())
+		# the sender is still an active Clinic Admin of the clinic: a deactivated or demoted admin
+		# can't come back through an invite they sent (also when changed outside this module)
+		or doc.invited_by not in _active_admins(doc.company)
 	):
 		provisioning._invalid_link()
 	user = _create_member(doc, roles)
@@ -462,6 +511,16 @@ def check_request():
 	if user in (None, "", "Guest", "Administrator") or not tenancy.user_clinics(user):
 		return
 	if not frappe.db.get_value("User", user, "enabled"):
+		frappe.throw(_("This account is disabled."), frappe.AuthenticationError)
+
+
+def check_job(method: str | None = None, **kwargs):
+	"""before_job: refuse a job queued by a clinic member who has been disabled since (bulk update,
+	data import, prepared report): Frappe runs it as them without checking `enabled`."""
+	user = frappe.session.user
+	if method in JOBS_AFTER_DEACTIVATION or user in (None, "", "Guest", "Administrator"):
+		return
+	if tenancy.user_clinics(user) and not frappe.db.get_value("User", user, "enabled"):
 		frappe.throw(_("This account is disabled."), frappe.AuthenticationError)
 
 
