@@ -4,8 +4,9 @@ Three ways reach an upstream query: as the DocType's `standard_queries` entry, n
 search request (`search_link(..., query=<path>)`), or called directly as an API method. The
 first is covered by registering the wrapper as the last `standard_queries` entry (clinic_network
 installs after the upstream apps), the second by rewriting the `query` argument in the
-per-request auth hook, the third by `override_whitelisted_methods`. All three map through
-REPLACEMENTS.
+per-request auth hook and again in wrappers of search_link / search_widget (an interface that
+dispatches after the auth hook, such as MCP, still goes through override_whitelisted_methods),
+the third by `override_whitelisted_methods`. All three map through REPLACEMENTS.
 """
 
 import frappe
@@ -37,6 +38,24 @@ def replace_unsafe_query(form_dict) -> None:
 	for key in SEARCH_ARGUMENTS:
 		if (query := form_dict.get(key)) in REPLACEMENTS:
 			form_dict[key] = REPLACEMENTS[query]
+
+
+@frappe.whitelist()
+def search_link(**kwargs):
+	"""frappe.desk.search.search_link with an unsafe `query` replaced (override_whitelisted_methods)."""
+	from frappe.desk.search import search_link as upstream
+
+	replace_unsafe_query(kwargs)
+	return upstream(**frappe.get_newargs(upstream, kwargs))
+
+
+@frappe.whitelist()
+def search_widget(**kwargs):
+	"""frappe.desk.search.search_widget with an unsafe `query` replaced (override_whitelisted_methods)."""
+	from frappe.desk.search import search_widget as upstream
+
+	replace_unsafe_query(kwargs)
+	return upstream(**frappe.get_newargs(upstream, kwargs))
 
 
 def _row_name(row):

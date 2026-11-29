@@ -189,7 +189,7 @@ def check_request():
 	if reason := _refusal(user, request_clinic()):
 		frappe.throw(reason, frappe.PermissionError)
 	kind, clinic = access(user)
-	if kind in (CLINIC, NOBODY) and is_agent_interface_request():
+	if kind != ALL and is_agent_interface_request():
 		frappe.throw(_("This address doesn't offer this interface."), frappe.PermissionError)
 	if kind == CLINIC:
 		check_arguments(clinic)
@@ -200,10 +200,11 @@ def check_request():
 
 
 # Interfaces that call whitelisted methods chosen inside the request, after auth_hooks have run,
-# with their own arguments: neither check_arguments below nor the lifecycle gate sees what they
-# call. Frappe's MCP endpoint (on by default) and Frappe Flow (its agent tools call any whitelisted
-# method or document action the model picks). Clinic members and closed-out users never get them;
-# platform staff and Administrator keep them.
+# with their own arguments: neither check_arguments, replace_unsafe_query nor the lifecycle gate
+# sees what they call. Frappe's MCP endpoint (on by default) and Frappe Flow (its agent tools call
+# any whitelisted method or document action the model picks). Closed to everyone but unrestricted
+# users (access class `all`: Administrator, System Manager outside clinics), platform staff
+# included; reopening them for anyone is a person's decision.
 AGENT_PATHS = ("/api/v2/mcp", "/flow")  # and everything below them
 AGENT_MODULES = ("frappe.flow.",)
 

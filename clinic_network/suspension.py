@@ -106,7 +106,7 @@ WRITES_WITHOUT_HOOKS = frozenset(
 		"frappe.custom.doctype.custom_field.custom_field.rename_fieldname",
 		"frappe.desk.doctype.event.event.update_attending_status",
 		"frappe.desk.form.assign_to.close",
-		"frappe.email.__init__.relink",
+		"frappe.email.relink",  # frappe/email/__init__.py
 		"frappe.email.inbox.create_email_flag_queue",
 		"frappe.flow.api.api.set_general_access",
 		"frappe.flow.api.api.submit_feedback",

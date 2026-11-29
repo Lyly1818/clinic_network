@@ -49,15 +49,20 @@ can still fetch its export.
 Frappe 16 serves an MCP endpoint, on by default (`System Settings.enable_mcp`). Its tools
 (`call_method`, `call_document_method`) swap in their own method and arguments only after
 `auth_hooks` have run, so neither this request gate nor Wave 1's argument guard
-(`tenancy.check_arguments`) sees what they call. `tenancy.check_request` therefore refuses
-`/api/v2/mcp` (every HTTP method, batches included) to clinic members and closed-out users
-(access classes `clinic` and `nobody`), in every status. Platform staff and Administrator keep
-it. This also closes the same gap in Wave 1 isolation on `main`. `TestDispatchRoutes` pins
+(`tenancy.check_arguments`) nor its unsafe-query replacement (`search.replace_unsafe_query`)
+sees what they call. `tenancy.check_request` therefore refuses `/api/v2/mcp` (every HTTP method,
+batches included) to every access class except `all` (Administrator, System Manager outside
+clinics), in every status: clinic members, closed-out users and platform staff. Reopening it for
+anyone is a person's decision. This closes the Wave 1 gap on `main` for both guards. As defence in
+depth, `frappe.desk.search.search_link` / `search_widget` are wrapped
+(`override_whitelisted_methods`, `clinic_network.search`) so an unsafe `query` is replaced on any
+route, MCP's `call_method` included. `TestDispatchRoutes` pins
 Frappe's API routes and `frappe.app` dispatch, so a new route fails CI until it is reviewed.
 
 Frappe Flow is the same kind of interface: its agent tools (`frappe.flow.tools.builtins._call_api`
 / `_run_action`) call any whitelisted method or document action the model picks, with arguments
-it chooses, after `auth_hooks`. It is closed the same way, in every status (the user's decision):
+it chooses, after `auth_hooks`. It is closed the same way, to everyone but access class `all`, in
+every status (the user's decision; platform staff included, after review):
 the `/flow` pages, every `frappe.flow.*` method (v1, v2, `cmd`), and the module functions and
 document methods of Flow's DocTypes (`tenancy.AGENT_PATHS`, `AGENT_MODULES`,
 `is_agent_interface_request()`). Guests on a clinic's address aren't covered (`check_request`

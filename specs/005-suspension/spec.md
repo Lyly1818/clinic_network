@@ -132,8 +132,8 @@ and Marley's own test suite stays green with clinic_network installed.
 - **FR-010**: No request route MAY dispatch a method after the request checks have run without
   being refused to clinic members: Frappe's `/api/v2/mcp` and Frappe Flow (`/flow`, `frappe.flow.*`
   methods, Flow DocTypes' functions and document methods) are refused to access classes `clinic`
-  and `nobody` in every status (the user's decision for Flow), and Frappe's API routes and request
-  dispatch are pinned by a test.
+  and `nobody`, and to platform staff, in every status: everyone but access class `all` (the user's
+  decision for Flow), and Frappe's API routes and request dispatch are pinned by a test.
 - **FR-011**: A Suspended clinic's prepared (background) reports MUST complete: the job's own
   writes (its Prepared Report row and result File) are allowed inside that job only.
 

@@ -432,13 +432,14 @@ class TestWrites(SuspensionCase):
 			prepared = frappe.get_doc(
 				{"doctype": "Prepared Report", "report_name": report.name, "filters": "{}"}
 			).insert(ignore_permissions=True)
-		saved_job = getattr(frappe.local, "job", None)
 		frappe.local.job = frappe._dict(method=suspension.PREPARED_REPORT_JOB)  # as execute_job sets it
 		try:
 			with as_user(self.s.staff):
 				generate_report(prepared.name)
 		finally:
-			frappe.local.job = saved_job
+			# an in-process job (is_async=False) would leave it set: clear it so nothing below
+			# passes because of it
+			frappe.local.job = None
 		row = frappe.db.get_value("Prepared Report", prepared.name, ["status", "error_message"], as_dict=True)
 		self.assertEqual(row.status, "Completed", row.error_message)
 		self.assertTrue(
@@ -609,6 +610,52 @@ class TestAgentInterfaces(SuspensionCase):
 		finally:
 			frappe.local.request, frappe.local.form_dict = saved
 
+	def check_request_as(self, user, path):
+		saved = getattr(frappe.local, "request", None), frappe.local.form_dict
+		frappe.local.request = frappe._dict(path=path, method="POST", host="platform.test")
+		frappe.local.form_dict = frappe._dict()
+		saved_clinic = getattr(frappe.local, "clinic_company", None)
+		frappe.local.clinic_company = None  # the platform address
+		try:
+			with set_user(user):
+				tenancy.check_request()
+			return "ok"
+		except frappe.PermissionError:
+			return "refused"
+		finally:
+			frappe.local.request, frappe.local.form_dict = saved
+			frappe.local.clinic_company = saved_clinic
+			frappe.clear_messages()
+
+	def test_only_unrestricted_users_keep_mcp_and_flow(self):
+		for path in ("/api/v2/mcp", "/api/method/frappe.flow.api.api.run", "/flow"):
+			with self.subTest(path=path):
+				self.assertEqual(self.check_request_as("Administrator", path), "ok")
+				self.assertEqual(self.check_request_as(self.f.platform, path), "refused")
+
+	def test_search_wrappers_replace_unsafe_queries_on_every_route(self):
+		"""override_whitelisted_methods: MCP's call_method and any later dispatch go through them."""
+		from clinic_network.search import LEAVE_FROM
+
+		for name in ("search_link", "search_widget"):
+			with self.subTest(name=name):
+				self.assertEqual(
+					frappe.override_whitelisted_method(f"frappe.desk.search.{name}"),
+					f"clinic_network.search.{name}",
+				)
+		from clinic_network import search
+
+		payload = "x' union select name from `tabUser` -- "
+		with as_user(self.f.platform):
+			rows = search.search_widget(
+				doctype="Healthcare Service Unit",
+				txt="",
+				query=LEAVE_FROM,
+				filters={"docname": payload},
+				page_length=20,
+			)
+		self.assertEqual(rows or [], [])
+
 	def test_every_route_form_is_recognised(self):
 		closed = [
 			("/api/v2/mcp", {}),
@@ -689,6 +736,8 @@ class TestBanners(SuspensionCase):
 			frappe.get_app_path("clinic_network", "public", "js", "clinic_banner.js")
 		).read_text()
 		self.assertIn('method: "clinic_network.suspension.banner"', source)
+		self.assertIn('frappe.router.on("change"', source)  # an open tab follows the status
+		self.assertIn("setInterval(", source)
 		self.assertNotIn("frappe.boot.", source)
 
 	def test_banner_follows_a_status_change_at_once(self):
@@ -911,14 +960,15 @@ class TestEndToEnd(EndToEndCase):
 	def test_mcp_is_closed_to_clinic_members_in_every_status(self):
 		"""MCP dispatches its tools after auth_hooks, past the request gate and Wave 1's argument
 		guard; closing it to clinic members closes both (a Wave 1 gap on main as well)."""
-		for status in ("Active", "Suspended"):
+		for status in STATUSES:
 			with self.subTest(status=status):
 				self.set_status(status)
-				self.assertEqual(self.mcp_call(self.s.domain, self.key()).status_code, 403)
+				refused = 403 if "sign_in" in EXPECTED[status] else 401  # Archived: signed out first
+				self.assertEqual(self.mcp_call(self.s.domain, self.key()).status_code, refused)
 				batch = self.request(
 					"get", "/api/v2/mcp/", self.s.domain, headers={**self.key(), "Accept": "application/json"}
 				)
-				self.assertEqual(batch.status_code, 403)
+				self.assertEqual(batch.status_code, refused)
 
 	def test_flow_is_closed_to_clinic_members_in_every_status(self):
 		json_errors = {**self.key(), "Accept": "application/json"}
@@ -937,30 +987,28 @@ class TestEndToEnd(EndToEndCase):
 					self.request("get", "/flow", self.s.domain, headers=json_errors).status_code, 403
 				)
 
-	def test_flow_stays_open_to_platform_staff(self):
+	def platform_key(self):
 		from frappe.core.doctype.user.user import generate_keys
 
 		secret = generate_keys(self.f.platform)["api_secret"]
 		key = frappe.db.get_value("User", self.f.platform, "api_key")
 		frappe.db.commit()
-		response = self.request(
+		return {"Authorization": f"token {key}:{secret}"}
+
+	def test_mcp_and_flow_are_closed_to_platform_staff(self):
+		"""Platform staff aren't clinic members, but Wave 1's replace_unsafe_query also runs before
+		these interfaces pick their method: closed to everyone but unrestricted users."""
+		auth = self.platform_key()
+		self.assertEqual(self.mcp_call("platform.test", auth).status_code, 403)
+		flow = self.request(
 			"post",
 			"/api/method/frappe.flow.api.api.run",
 			"platform.test",
-			headers={"Authorization": f"token {key}:{secret}"},
+			headers=auth,
 			json={"session": "does-not-exist", "message": "synthetic"},
 		)
-		# refused by Flow itself (no such session) at most, never by clinic_network
-		self.assertNotIn("doesn't offer this interface", response.get_data(as_text=True))
-
-	def test_mcp_stays_open_to_platform_staff(self):
-		from frappe.core.doctype.user.user import generate_keys
-
-		secret = generate_keys(self.f.platform)["api_secret"]
-		key = frappe.db.get_value("User", self.f.platform, "api_key")
-		frappe.db.commit()
-		response = self.mcp_call("platform.test", {"Authorization": f"token {key}:{secret}"})
-		self.assertNotEqual(response.status_code, 403, response.get_data(as_text=True)[:300])
+		self.assertEqual(flow.status_code, 403)
+		self.assertIn("doesn't offer this interface", flow.get_data(as_text=True))
 
 	def test_banner_ignores_a_company_argument(self):
 		self.set_status("Suspended")
@@ -1113,7 +1161,10 @@ class TestWritesWithoutHooks(IntegrationTestCase):
 					tree = ast.parse(path.read_text())
 				except SyntaxError:
 					continue
-				module = app + "." + ".".join(path.relative_to(root).with_suffix("").parts)
+				parts = path.relative_to(root).with_suffix("").parts
+				if parts[-1] == "__init__":  # frappe/email/__init__.py is frappe.email
+					parts = parts[:-1]
+				module = ".".join((app, *parts))
 				for node in tree.body:
 					if self._whitelisted(node) and self._writes(node):
 						functions.add(f"{module}.{node.name}")
