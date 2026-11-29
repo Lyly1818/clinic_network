@@ -21,11 +21,23 @@ PAYMENT_FAILED = "payment.failed"
 PAYMENT_METHOD_ATTACHED = "payment_method.attached"
 
 SECRET_KEY = "clinic_billing_webhook_secret"  # site config
+ALLOW_TEST_KEY = "clinic_billing_allow_test_gateway"  # site config, staging only
 DEFAULT_TOLERANCE = 300  # seconds
+MAX_ID_LENGTH = 100  # the event id is part of Clinic Billing Event's name (140 characters)
 
 
 class WebhookRejected(frappe.AuthenticationError):
-	"""The webhook isn't provably from the gateway (signature, timestamp, secret or body)."""
+	"""The webhook isn't provably from the gateway (signature, timestamp, secret or body). One
+	generic message whatever the reason, so a caller learns nothing about which check failed."""
+
+	def __init__(self, *args):
+		super().__init__("Webhook rejected")
+
+
+def test_gateway_allowed() -> bool:
+	"""The Test gateway runs only on developer sites, in tests, or where a site's config says it's
+	staging (`clinic_billing_allow_test_gateway`)."""
+	return bool(frappe.conf.get("developer_mode") or frappe.conf.get(ALLOW_TEST_KEY) or frappe.in_test)
 
 
 @dataclass(frozen=True)
@@ -46,7 +58,7 @@ class Gateway:
 
 	name = ""
 
-	def create_customer(self, *, reference: str, name: str, email: str | None) -> str:
+	def create_customer(self, *, reference: str, name: str, email: str | None, idempotency_key: str) -> str:
 		raise NotImplementedError
 
 	def payment_method_url(self, *, customer: str, return_url: str) -> str:
@@ -87,7 +99,7 @@ class TestGateway(Gateway):
 		cls.customers.clear()
 		cls.charges.clear()
 
-	def create_customer(self, *, reference: str, name: str, email: str | None) -> str:
+	def create_customer(self, *, reference: str, name: str, email: str | None, idempotency_key: str) -> str:
 		customer = "cus_" + hashlib.sha256(reference.encode()).hexdigest()[:16]
 		self.customers.setdefault(customer, {"reference": reference, "name": name, "email": email})
 		return customer
@@ -130,27 +142,31 @@ class TestGateway(Gateway):
 
 	def parse_webhook(self, body: bytes, headers) -> GatewayEvent:
 		secret = webhook_secret()
-		if not secret:
-			raise WebhookRejected("No webhook secret is configured")
+		if not secret or not test_gateway_allowed():
+			raise WebhookRejected  # no secret configured, or the Test gateway on a production site
 		timestamp, signatures = _parse_signature_header(headers.get(self.HEADER))
-		expected = self.sign(body, secret, timestamp).split("v1=", 1)[1]
+		expected = self.sign(body, secret, timestamp).split("v1=", 1)[1].encode()
 		if not any(hmac.compare_digest(expected, s) for s in signatures):
-			raise WebhookRejected("Bad webhook signature")
+			raise WebhookRejected  # bad signature
 		if abs(time.time() - timestamp) > self.tolerance:
-			raise WebhookRejected("Webhook timestamp outside the tolerance")
+			raise WebhookRejected  # outside the tolerance (replay window)
 		return _event_from(body)
 
 
-def _parse_signature_header(value) -> tuple[int, list[str]]:
+def _parse_signature_header(value) -> tuple[int, list[bytes]]:
+	"""Signatures as bytes: compare_digest on a non-ASCII str raises TypeError."""
 	timestamp, signatures = None, []
 	for part in (value or "").split(","):
 		key, _sep, item = part.strip().partition("=")
-		if key == "t" and item.isdigit():
+		if key == "t" and item.isascii() and item.isdigit():
 			timestamp = int(item)
 		elif key == "v1" and item:
-			signatures.append(item)
+			try:
+				signatures.append(item.encode("utf-8"))
+			except UnicodeError:
+				raise WebhookRejected from None
 	if timestamp is None or not signatures:
-		raise WebhookRejected("Missing or malformed webhook signature")
+		raise WebhookRejected  # missing or malformed signature header
 	return timestamp, signatures
 
 
@@ -161,19 +177,28 @@ def _event_from(body: bytes) -> GatewayEvent:
 		event = GatewayEvent(
 			id=str(payload["id"]),
 			type=str(payload["type"]),
-			created=int(payload["created"]),
+			created=_integer(payload["created"]),
 			customer=str(data["customer"]),
 			invoice=_text(data.get("invoice")),
 			payment=_text(data.get("payment")),
-			amount=None if data.get("amount") is None else int(data["amount"]),
+			amount=None if data.get("amount") is None else _integer(data["amount"]),
 			currency=_text(data.get("currency")),
 			reason=_text(data.get("reason")),
 		)
 	except (ValueError, TypeError, KeyError, AttributeError) as e:
-		raise WebhookRejected("Malformed webhook body") from e
-	if not event.id or not event.customer:
-		raise WebhookRejected("Malformed webhook body")
+		raise WebhookRejected from e
+	if not event.id or not event.customer or len(event.id) > MAX_ID_LENGTH:
+		raise WebhookRejected
+	if any(len(v or "") > 140 for v in (event.customer, event.invoice, event.payment, event.type)):
+		raise WebhookRejected
 	return event
+
+
+def _integer(value) -> int:
+	"""A JSON integer, exactly: a float or a string would be truncated or coerced."""
+	if not isinstance(value, int) or isinstance(value, bool):
+		raise ValueError("not an integer")
+	return value
 
 
 def _text(value) -> str | None:
