@@ -16,7 +16,7 @@ from frappe.utils import getdate, today
 from frappe.utils.password import update_password
 
 from clinic_network import lifecycle, suspension, tenancy
-from clinic_network.tests.fixtures import make_two_clinics, make_user
+from clinic_network.tests.fixtures import make_two_clinics, make_user, whitelisted_for_test
 from clinic_network.tests.harness import reachable_paths, via_print
 from clinic_network.tests.suspension_harness import (
 	EXPECTED,
@@ -44,9 +44,9 @@ def bad_capability(doc, ptype):
 	return "read"
 
 
-@frappe.whitelist(methods=["GET"])
 def synthetic_export_download():
-	"""Stands in for the export task's download (B1)."""
+	"""Stands in for the export task's download (B1). Whitelisted only while TestEndToEnd runs: a test
+	module is importable in production, so a whitelisted function here would be a live endpoint."""
 	return "synthetic export"
 
 
@@ -971,6 +971,7 @@ class TestEndToEnd(EndToEndCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
+		cls.enterClassContext(whitelisted_for_test(synthetic_export_download, methods=("GET",)))
 		cls.s = make_clinic_s()
 		for user in (cls.s.staff, cls.s.client):
 			update_password(user, PASSWORD)

@@ -135,6 +135,8 @@ def access(user: str | None = None) -> tuple[str, str | None]:
 		return CLINIC, next(iter(clinics))
 	if clinics:
 		return NOBODY, None
+	if granted := _support_grant_clinic(user):
+		return CLINIC, granted
 	roles = set(frappe.get_roles(user))
 	if roles & SUPERUSER_ROLES:
 		return ALL, None
@@ -143,6 +145,17 @@ def access(user: str | None = None) -> tuple[str, str | None]:
 	# On a site that hosts clinics, everyone else is closed out (fail closed). A site without
 	# clinics keeps upstream behaviour.
 	return (NOBODY, None) if clinic_companies() else (ALL, None)
+
+
+def _support_grant_clinic(user: str) -> str | None:
+	"""Support access (spec 3.5; specs/008-support-access): a platform user's approved, unexpired
+	grant opens the clinic of the request's address to that user's own requests only, never to jobs
+	or to other users' permission checks. SECURITY REVIEW: card B3."""
+	if not in_request() or user != frappe.session.user or not request_clinic():
+		return None
+	from clinic_network import support_access
+
+	return support_access.granted_clinic(user, request_clinic())
 
 
 def current_clinic() -> str | None:
@@ -167,6 +180,11 @@ def _refusal(user: str, clinic: str | None) -> str | None:
 			return None
 		return _("This account can't sign in here.")
 	if clinics != {clinic}:
+		from clinic_network import support_access
+
+		# support access (card B3; SECURITY REVIEW): a non-member's live grant for this clinic
+		if not clinics and support_access.granted_clinic(user, clinic) == clinic:
+			return None
 		return _("This account does not belong to this clinic.")
 	return None
 
