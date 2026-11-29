@@ -71,6 +71,34 @@ def lifecycle_fields(doc, account):
 	doc.flags.from_lifecycle = True
 	# ruleid: clinic-lifecycle-fields-outside-lifecycle
 	doc.flags.update({"from_lifecycle": True})
+	# ruleid: clinic-lifecycle-fields-outside-lifecycle
+	setattr(doc.flags, "lifecycle_change", True)
+	# ruleid: clinic-lifecycle-fields-outside-lifecycle
+	doc.flags.setdefault("from_lifecycle", True)
+	# ruleid: clinic-lifecycle-fields-outside-lifecycle
+	doc.flags = frappe._dict({"lifecycle_change": True})
+	# ruleid: clinic-lifecycle-fields-outside-lifecycle
+	doc.flags = frappe._dict(from_lifecycle=True)
+	# ruleid: clinic-lifecycle-fields-outside-lifecycle
+	doc.flags = {"from_lifecycle": True}
+	# ruleid: clinic-lifecycle-fields-outside-lifecycle
+	doc.flags.update(lifecycle_change=True)
+	# ruleid: clinic-lifecycle-fields-outside-lifecycle
+	frappe.get_doc({"doctype": "Clinic Lifecycle Event", "company": "Clinic A"}).insert()
+	# ruleid: clinic-lifecycle-fields-outside-lifecycle
+	frappe.get_doc(doctype="Clinic Lifecycle Event", company="Clinic A")
+	# ruleid: clinic-lifecycle-fields-outside-lifecycle
+	frappe.new_doc("Clinic Lifecycle Event")
+	# ruleid: clinic-lifecycle-fields-outside-lifecycle
+	frappe.db.bulk_insert("Clinic Lifecycle Event", ["name"], [["x"]])
+	# ruleid: clinic-lifecycle-fields-outside-lifecycle
+	doc.db_insert()
+	# ruleid: clinic-lifecycle-fields-outside-lifecycle
+	account.db_update()
+	# ok: clinic-lifecycle-fields-outside-lifecycle
+	frappe.get_doc("Clinic Lifecycle Event", "abc123")
+	# ok: clinic-lifecycle-fields-outside-lifecycle
+	setattr(doc.flags, "ignore_links", True)
 	# ok: clinic-lifecycle-fields-outside-lifecycle
 	doc.flags.ignore_links = True
 	# a generic field name: not matched here; ClinicAccount.db_set refuses it at runtime

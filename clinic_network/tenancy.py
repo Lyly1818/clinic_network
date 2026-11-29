@@ -184,17 +184,129 @@ def check_login(login_manager):
 def check_request():
 	"""auth_hooks: every authenticated request, whatever the method (cookie, API key, OAuth)."""
 	user = frappe.session.user
-	if not in_request() or user in (None, "", "Guest"):
+	if not in_request():
+		return
+	check_agent_callback()  # a Guest request: before the early return below
+	if user in (None, "", "Guest"):
 		return
 	if reason := _refusal(user, request_clinic()):
 		frappe.throw(reason, frappe.PermissionError)
 	kind, clinic = access(user)
+	if kind != ALL and is_agent_interface_request():
+		frappe.throw(_("This address doesn't offer this interface."), frappe.PermissionError)
 	if kind == CLINIC:
 		check_arguments(clinic)
 	if kind != ALL:
 		from clinic_network.search import replace_unsafe_query
 
 		replace_unsafe_query(frappe.local.form_dict)
+
+
+# Interfaces that call whitelisted methods chosen inside the request, after auth_hooks have run,
+# with their own arguments: neither check_arguments, replace_unsafe_query nor the lifecycle gate
+# sees what they call. Frappe's MCP endpoint (on by default) and Frappe Flow (its agent tools call
+# any whitelisted method or document action the model picks). Closed to everyone but unrestricted
+# users (access class `all`: Administrator, System Manager outside clinics), platform staff
+# included; reopening them for anyone is a person's decision.
+AGENT_PATHS = ("/api/v2/mcp", "/flow")  # and everything below them
+AGENT_MODULES = ("frappe.flow.",)
+
+
+FLOW_MODULE = "Flow"  # Frappe Flow's DocTypes
+FLOW_ROLES = frozenset({"Flow User"})  # frappe.flow.permissions.FLOW_USER_ROLE
+FLOW_CALLBACK = "frappe.flow.daemon.callback.callback"
+
+
+def unrestricted(user: str | None) -> bool:
+	return access(user)[0] == ALL
+
+
+def _requested_function(path: str, args) -> str | None:
+	parts = [p for p in path.split("/") if p]
+	if parts[1:2] in (["v1"], ["v2"]):
+		parts = parts[:1] + parts[2:]
+	method = args.get("cmd") or (parts[2] if parts[:2] == ["api", "method"] and len(parts) >= 3 else None)
+	return method if isinstance(method, str) else None
+
+
+def check_agent_callback():
+	"""Frappe Flow's daemon calls back (as Guest, authenticated by a shared secret) to run each tool
+	of a run as the session's owner, so no request check sees those calls. Refuse the callback for
+	a session whose owner isn't unrestricted: that stops runs already in flight, whatever started
+	them (a chat, a trigger)."""
+	if not clinic_companies():
+		return
+	args = frappe.local.form_dict
+	if _requested_function(frappe.local.request.path, args) != FLOW_CALLBACK:
+		return
+	session = args.get("session_id")
+	owner = frappe.db.get_value("Flow Session", session, "owner") if isinstance(session, str) else None
+	if owner and not unrestricted(owner):
+		frappe.throw(_("Flow isn't available for this account."), frappe.PermissionError)
+
+
+def refuse_agent_records(doc, method=None):
+	"""doc_events["*"] before_insert / validate: Frappe Flow records (sessions, runs, triggers,
+	agents, ...) are created and changed only by unrestricted users, on every route (savedocs,
+	REST, a trigger firing as its run_as). An enabled trigger may not run as anyone else, and a
+	session may not be owned by anyone else. Switching a trigger off stays possible."""
+	if doc.meta.module != FLOW_MODULE or not clinic_companies():
+		return
+	if not unrestricted(frappe.session.user):
+		frappe.throw(_("Flow isn't available for this account."), frappe.PermissionError)
+	if doc.doctype == "Flow Trigger" and doc.get("enabled"):
+		account = doc.get("run_as") or doc.get("owner")
+		if account and not unrestricted(account):
+			frappe.throw(_("A Flow Trigger can run only as an unrestricted user."), frappe.PermissionError)
+	if doc.doctype == "Flow Session" and doc.is_new() and doc.get("owner") and not unrestricted(doc.owner):
+		frappe.throw(_("Flow isn't available for this account."), frappe.PermissionError)
+
+
+def may_hold_flow_role(user: str, roles) -> bool:
+	"""Only users of access class `all` may hold Flow's role on a site that hosts clinics."""
+	if user == "Administrator" or not clinic_companies():
+		return True
+	return bool(set(roles) & SUPERUSER_ROLES) and not user_clinics(user)
+
+
+def _flow_doctype(doctype) -> bool:
+	if not isinstance(doctype, str) or not doctype:
+		return False
+	from frappe.modules.utils import load_doctype_module
+
+	try:
+		return load_doctype_module(doctype).__name__.startswith(AGENT_MODULES)
+	except Exception:
+		return False
+
+
+def is_agent_interface_request() -> bool:
+	path = "/" + frappe.local.request.path.strip("/")
+	if any(path == p or path.startswith(p + "/") for p in AGENT_PATHS):
+		return True
+	args = frappe.local.form_dict
+	parts = [p for p in path.split("/") if p]
+	if parts[1:2] in (["v1"], ["v2"]):
+		parts = parts[:1] + parts[2:]
+	method = _requested_function(path, args)
+	if method and method.startswith(AGENT_MODULES):
+		return True
+	# a Flow DocType's module functions (/api/v2/method/<doctype>/<m>) and document methods
+	doctypes = [args.get("dt"), args.get("doctype")]
+	if parts[:2] in (["api", "resource"], ["api", "document"]) and len(parts) >= 3:
+		doctypes.append(parts[2])
+	if parts[:2] == ["api", "method"] and len(parts) >= 4:  # v2 /method/<doctype>/<method>
+		doctypes.append(parts[2])
+	for key in ("docs", "document"):
+		value = args.get(key)
+		if isinstance(value, str):
+			try:
+				value = json.loads(value)
+			except ValueError:
+				value = None
+		if isinstance(value, dict):
+			doctypes.append(value.get("doctype"))
+	return any(_flow_doctype(dt) for dt in doctypes)
 
 
 # Request arguments that name a clinic record. Upstream API methods sometimes read the named
@@ -284,6 +396,8 @@ def validate_user_permission(doc, method=None):
 		)
 	if set(frappe.get_roles(doc.user)) & SUPERUSER_ROLES:
 		frappe.throw(_("A clinic member can't hold the System Manager role."))
+	if set(frappe.get_roles(doc.user)) & FLOW_ROLES:
+		frappe.throw(_("A clinic member can't hold the Flow User role."))
 
 
 def validate_patient_portal_user(doc, method=None):
@@ -310,8 +424,16 @@ def refuse_clinic_company_rename(doc, method=None, *args, **kwargs):
 
 
 def validate_user_roles(doc, method=None):
-	if doc.name in ("Administrator", "Guest") or doc.is_new():
+	if doc.name in ("Administrator", "Guest"):
 		return
 	roles = {r.role for r in doc.get("roles", [])}
+	# new users too: a role given at creation would otherwise skip this
+	if roles & FLOW_ROLES and not may_hold_flow_role(doc.name, roles):
+		frappe.throw(
+			_("Only unrestricted users can hold the Flow User role on a site that hosts clinics."),
+			frappe.PermissionError,
+		)
+	if doc.is_new():
+		return
 	if roles & SUPERUSER_ROLES and user_clinics(doc.name):
 		frappe.throw(_("A clinic member can't hold the System Manager role."))
