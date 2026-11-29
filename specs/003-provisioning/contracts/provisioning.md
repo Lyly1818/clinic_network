@@ -10,7 +10,10 @@ Internal to `clinic_network` (not part of `clinic_network.api`). Source spec: 3.
 | `clinic_network.provisioning.verify_signup` | POST | Guest | 10 / hour / IP (IPv6: /64) | `{"message": <text>}` |
 | `clinic_network.provisioning.retry` | POST | Platform Admin, System Manager | — | `None` (Held or Failed → Verified, queued) |
 | `clinic_network.provisioning.release` | POST | Platform Admin, System Manager | — | `None` (Held or Failed → Released, claims freed) |
-| `clinic_network.provisioning.release_held` | POST | Platform Admin, System Manager | — | number of Held signups released |
+| `clinic_network.provisioning.release_held(since, until, ip, email_domain)` | POST | Platform Admin, System Manager | — | number of Held signups released: all, or those confirmed in a time window, from one network (an IP; IPv6 by /64) or with one email domain |
+
+A released signer is emailed that the sign-up wasn't completed and to sign up again (best effort:
+the release doesn't depend on outgoing mail).
 | `clinic_network.provisioning.resend_activation` | POST | Platform Admin, System Manager | — | `None` (new activation link emailed; the old one stops working) |
 
 - **Off by default**: `signup_enabled` is 0 until a person switches it on.
@@ -91,7 +94,10 @@ Platform Admin.
 - The token is 256 random bits (`secrets.token_urlsafe(32)`); only its SHA-256 is stored
   (`Clinic Signup.activation_hash`). It expires after `activation_days` (default 7) and works once.
 - `/clinic-activate?token=...` is a page with a button that POSTs the token, so a link scanner's
-  GET burns nothing. The page exists only on clinic hosts.
+  GET burns nothing. The page and the endpoint accept the token **only on the signup's own platform
+  subdomain**, not on the clinic's other hosts (its own domain's DNS is in other hands).
+- The token is compared again (`hmac.compare_digest`) once the signup's row is locked, so a
+  request that found the signup just before a resend can't use the replaced token.
 - `activate` checks the token, burns it, creates a fresh Frappe reset key for the admin and returns
   Frappe's set-password page to go to. Frappe's own expiry (`reset_password_link_expiry_duration`,
   20 minutes by default, unchanged) therefore starts at the click, not when the email was sent.
@@ -100,7 +106,7 @@ Platform Admin.
 - If the link expired or was lost, a Platform Admin sends a new one (`resend_activation`), as long
   as the admin still has no password.
 - Refused, all with "This link is invalid or has expired." and without burning the token: unknown,
-  used or expired token; a request host that isn't that clinic's address; a disabled user; a user
+  used or expired token; a request host that isn't that clinic's platform subdomain; a disabled user; a user
   who is no longer staff of that clinic (and only it); a user who already has a password.
 
 ### For listeners on the `Signup` lifecycle event (billing)
@@ -137,7 +143,9 @@ clinic; pending claims expire after `domain_claim_days` (7).
   subdomain becomes primary again, and the clinic's admins and the Platform Admins (nginx entry,
   certificate) are notified. The clinic must **keep the TXT record published** (the instructions
   say so). A lookup that fails either way (timeout, no name server: `domains.DnsLookupFailed`)
-  doesn't count. Domains a Platform Admin created by hand have no claim and aren't re-checked.
+  doesn't count, unless the domain's DNS gives no answer at all for 14 days (lame delegation,
+  SERVFAIL): then it is withdrawn too. Domains a Platform Admin created by hand have no claim and
+  aren't re-checked.
 - On verification, `domains.request_certificate(domain)` is queued after commit.
 
 ### TLS adapter (hook point)

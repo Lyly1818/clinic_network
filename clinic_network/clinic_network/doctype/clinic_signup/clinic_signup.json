@@ -163,7 +163,8 @@
    "print_hide": 1,
    "report_hide": 1,
    "read_only": 1,
-   "no_copy": 1
+   "no_copy": 1,
+   "search_index": 1
   },
   {
    "fieldname": "token_expires_on",
@@ -194,7 +195,8 @@
    "print_hide": 1,
    "report_hide": 1,
    "read_only": 1,
-   "no_copy": 1
+   "no_copy": 1,
+   "search_index": 1
   },
   {
    "fieldname": "activation_expires_on",
@@ -219,7 +221,7 @@
   }
  ],
  "links": [],
- "modified": "2026-11-29 12:00:00.000000",
+ "modified": "2026-11-29 14:00:00.000000",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Signup",

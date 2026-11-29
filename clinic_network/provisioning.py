@@ -7,6 +7,7 @@ nothing about billing: billing reacts to the Clinic Account's `Signup` lifecycle
 """
 
 import hashlib
+import hmac
 import importlib
 import ipaddress
 import re
@@ -338,13 +339,27 @@ def retry(signup: str) -> None:
 
 
 @frappe.whitelist(methods=["POST"])
-def release_held() -> int:
-	"""Platform Admin: release every Held signup (after a flood, say). Returns how many."""
+def release_held(
+	since: str | None = None, until: str | None = None, ip: str | None = None, email_domain: str | None = None
+) -> int:
+	"""Platform Admin: release Held signups together (after a flood, say): all of them, or those
+	confirmed in a time window, from one network (an IP; IPv6 by /64) or with one email domain.
+	Each signer is told to sign up again. Returns how many."""
 	frappe.only_for(domains.PLATFORM_ADMIN_ROLES)
-	names = frappe.get_all(SIGNUP, filters={"status": HELD}, pluck="name")
-	for name in names:
-		release(name)
-	return len(names)
+	filters = [["status", "=", HELD]]
+	if since:
+		filters.append(["verified_on", ">=", get_datetime(since)])
+	if until:
+		filters.append(["verified_on", "<=", get_datetime(until)])
+	rows = frappe.get_all(SIGNUP, filters=filters, fields=["name", "request_ip", "email"])
+	if ip:
+		rows = [r for r in rows if ip_bucket(r.request_ip) == ip_bucket(ip)]
+	if email_domain:
+		suffix = "@" + email_domain.strip().lower().lstrip("@")
+		rows = [r for r in rows if (r.email or "").lower().endswith(suffix)]
+	for row in rows:
+		release(row.name)
+	return len(rows)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -374,6 +389,19 @@ def release(signup: str) -> None:
 		frappe.throw(_("This signup's clinic exists or existed; its address can't be released."))
 	doc.update({"status": RELEASED, "claimed_slug": None, "company": None})
 	_save(doc)
+	try:
+		_send_mail(
+			doc.email,
+			_("Your clinic sign-up was not completed"),
+			_(
+				"We could not set up {0} from your sign-up, and the address you chose is free again. If you"
+				" still want a clinic on the platform, please sign up again at {1}."
+			).format(escape_html(doc.clinic_name), f"{_platform_url()}/clinic-signup"),
+		)
+	except frappe.OutgoingEmailError:
+		# cleaning up (after a flood, say) must not depend on outgoing mail
+		frappe.clear_messages()
+		frappe.log_error(title=f"Clinic signup {signup}: release notice not sent")
 
 
 # --- the job ---------------------------------------------------------------------------------------
@@ -622,19 +650,15 @@ def activate(token: str) -> str:
 	"""The new clinic admin's "clinic is ready" link: burn the token, make a fresh Frappe reset key
 	and return the set-password page to go to. Frappe's short expiry starts now, not at the email."""
 	_limit_per_ip("activate", ACTIVATIONS_PER_HOUR)
-	name = (
-		frappe.db.get_value(SIGNUP, {"activation_hash": _hash(token), "status": PROVISIONED}, "name")
-		if token
-		else None
-	)
+	name = _signup_by_activation(token)
 	if not name:
 		_invalid_link()
 	doc = frappe.get_doc(SIGNUP, name, for_update=True)
-	clinic = tenancy.request_clinic() if tenancy.in_request() else None
 	if (
-		not doc.activation_hash
+		# compared again under the row lock: a resend may have replaced the token since the lookup
+		not hmac.compare_digest(doc.activation_hash or "", _hash(token))
 		or get_datetime(doc.activation_expires_on) < now_datetime()
-		or clinic != doc.company  # only on that clinic's address
+		or not _on_platform_subdomain(doc)
 		or not _awaits_activation(doc)
 	):
 		_invalid_link()
@@ -642,6 +666,28 @@ def activate(token: str) -> str:
 	_save(doc)
 	key = parse_qs(urlparse(frappe.get_doc("User", doc.email)._reset_password()).query)["key"][0]
 	return f"/update-password?key={key}"
+
+
+def _signup_by_activation(token: str | None) -> str | None:
+	if not token:
+		return None
+	return frappe.db.get_value(SIGNUP, {"activation_hash": _hash(token), "status": PROVISIONED}, "name")
+
+
+def _on_platform_subdomain(doc) -> bool:
+	"""The request is on the signup's own `<slug>.<platform domain>`: the only address activation
+	links are sent to. Not another host of the clinic (its own domain's DNS is in other hands)."""
+	if not tenancy.in_request():
+		return False
+	host = tenancy.normalise_host(frappe.local.request.host)
+	return (
+		host == f"{doc.claimed_slug}.{domains.platform_domain()}" and tenancy.request_clinic() == doc.company
+	)
+
+
+def awaits_activation(doc) -> bool:
+	"""Clinic Signup onload: offer Resend Activation Link while the admin has no password."""
+	return doc.status == PROVISIONED and _awaits_activation(doc)
 
 
 def _awaits_activation(doc) -> bool:

@@ -42,3 +42,4 @@ Companies and domains. Tests first, failing before the implementation.
 - [X] T018 Healthcare Practitioner `user_id`: own clinic's staff only, one answer
 - [X] T019 Activation link: single-use hashed token on the clinic's host that hands over to Frappe's set-password page (tests first)
 - [X] T020 Re-review: practitioner guard without a company, permanent deletion of signups, resend activation, sticky commit guard, country re-checks and pinned conflict pairs, DNS outages not counted, domain immutable, attempt limit, bulk release
+- [X] T021 Post-merge suggestions: activation token only on the platform subdomain and compared under the lock; `release_held` filters and a notice to released signers; unreachable DNS withdrawn after 14 days; Resend offered until a password exists; indexes on the token hashes

@@ -10,7 +10,8 @@
   "column_break_1",
   "last_checked_on",
   "failures",
-  "failing_since"
+  "failing_since",
+  "unreachable_since"
  ],
  "fields": [
   {
@@ -68,10 +69,17 @@
    "label": "Failing Since",
    "read_only": 1,
    "no_copy": 1
+  },
+  {
+   "fieldname": "unreachable_since",
+   "fieldtype": "Datetime",
+   "label": "DNS Unreachable Since",
+   "read_only": 1,
+   "no_copy": 1
   }
  ],
  "links": [],
- "modified": "2026-11-29 10:00:00.000000",
+ "modified": "2026-11-29 14:00:00.000000",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Domain Claim",

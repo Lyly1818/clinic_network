@@ -35,6 +35,7 @@ CHECKS_PER_HOUR = 30  # check_domain, per user
 JOB_BUDGET_SECONDS = 240  # hourly job; the rest waits for the next run (oldest checked first)
 RECHECK_FAILURES = 3  # a verified domain is withdrawn after this many failed daily re-checks...
 RECHECK_GRACE_HOURS = 72  # ...spanning at least this long
+UNREACHABLE_DAYS = 14  # ...or when its DNS has given no answer at all for this long (lame delegation)
 
 # Labels a clinic can't take as <label>.<platform domain>: operations, mail and autoconfiguration
 # names (mta-sts, autodiscover, wpad, ...), auth and payment look-alikes.
@@ -448,8 +449,15 @@ def _recheck(name: str) -> None:
 	try:
 		published = _record_published(claim.company, claim.domain)
 	except DnsLookupFailed:
-		_save(claim)  # a DNS outage is not a missing record: it doesn't count against the domain
+		# A DNS outage is not a missing record: it doesn't count against the domain, unless its DNS
+		# stays unanswerable for UNREACHABLE_DAYS (lame delegation, SERVFAIL: the domain is gone).
+		claim.unreachable_since = claim.unreachable_since or now
+		if get_datetime(claim.unreachable_since) <= add_days(now, -UNREACHABLE_DAYS):
+			_withdraw(claim)
+		else:
+			_save(claim)
 		return
+	claim.unreachable_since = None
 	if published:
 		claim.update({"failures": 0, "failing_since": None})
 		_save(claim)
@@ -467,7 +475,7 @@ def _withdraw(claim) -> None:
 	if frappe.db.exists("Clinic Domain", {"name": claim.domain, "company": claim.company}):
 		was_primary = frappe.db.get_value("Clinic Domain", claim.domain, "is_primary")
 		_delete("Clinic Domain", claim.domain)
-		if was_primary and (subdomain := _platform_subdomain(claim.company)):
+		if was_primary and (subdomain := _primary_after_withdrawal(claim.company)):
 			_make_primary(frappe.get_doc("Clinic Domain", subdomain))
 	_delete(CLAIM, claim.name)
 	notify_platform_admins(
@@ -485,8 +493,12 @@ def _withdraw(claim) -> None:
 	)
 
 
-def _platform_subdomain(company: str) -> str | None:
-	"""The clinic's platform subdomain, or (a clinic set up by hand) its oldest other verified domain."""
+def _primary_after_withdrawal(company: str) -> str | None:
+	"""Which domain becomes primary again when the clinic's own primary domain is withdrawn: its
+	platform subdomain, or (a clinic set up by hand) its oldest other verified domain.
+
+	Only for that. Never use it to build a link that carries a secret: it can return a clinic's
+	own domain, whose DNS is in other hands."""
 	names = frappe.get_all(
 		"Clinic Domain",
 		filters={"company": company, "dns_verified": 1},

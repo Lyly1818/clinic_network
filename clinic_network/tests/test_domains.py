@@ -270,6 +270,29 @@ class TestRecheck(DomainCase):
 		self.assertTrue(frappe.db.exists("Clinic Domain", domain))  # one more real failure would withdraw it
 		self.assertEqual(frappe.db.get_value(CLAIM, claim, "failures"), domains.RECHECK_FAILURES)
 
+	def test_a_domain_whose_dns_stays_unreachable_is_withdrawn_after_two_weeks(self):
+		domain = self.verified("lame")
+		claim = frappe.db.get_value(CLAIM, {"domain": domain}, "name")
+		with patch.object(domains, "txt_records", side_effect=domains.DnsLookupFailed("synthetic")):
+			domains.recheck_verified()
+			self.assertTrue(frappe.db.get_value(CLAIM, claim, "unreachable_since"))
+			almost = add_to_date(now_datetime(), days=-(domains.UNREACHABLE_DAYS - 1))
+			frappe.db.set_value(CLAIM, claim, "unreachable_since", almost)
+			domains.recheck_verified()
+			self.assertTrue(frappe.db.exists("Clinic Domain", domain))
+			long_ago = add_to_date(now_datetime(), days=-(domains.UNREACHABLE_DAYS + 1))
+			frappe.db.set_value(CLAIM, claim, "unreachable_since", long_ago)
+			domains.recheck_verified()
+		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
+		self.assertFalse(frappe.db.exists(CLAIM, claim))
+
+	def test_an_answer_ends_an_unreachable_spell(self):
+		domain = self.verified("back")
+		claim = frappe.db.get_value(CLAIM, {"domain": domain}, "name")
+		frappe.db.set_value(CLAIM, claim, "unreachable_since", add_to_date(now_datetime(), days=-10))
+		domains.recheck_verified()  # the record is published and DNS answers
+		self.assertIsNone(frappe.db.get_value(CLAIM, claim, "unreachable_since"))
+
 	def test_a_republished_record_resets_the_count(self):
 		domain = self.verified("flaky")
 		claim = frappe.db.get_value(CLAIM, {"domain": domain}, "name")
