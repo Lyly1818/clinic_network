@@ -126,8 +126,18 @@ and Marley's own test suite stays green with clinic_network installed.
   state and deadline from `lifecycle.deadlines()`, and show patients only a neutral message.
 - **FR-008**: Actors of access class `all` and Companies that aren't clinics MUST NOT be
   restricted; no Wave 1 refusal may be loosened.
-- **FR-009**: `lifecycle.py`, `scope.py`, `tenancy.py` and `clinic_network.api` MUST NOT change
-  (enforcement is added through this feature's own hooks part).
+- **FR-009**: `lifecycle.py`, `scope.py` and `clinic_network.api` MUST NOT change (enforcement is
+  added through this feature's own hooks part). `tenancy.py` changes in one place only: its request
+  check refuses Frappe's MCP endpoint and Frappe Flow to clinic members (FR-010).
+- **FR-010**: No request route MAY dispatch a method after the request checks have run without
+  being refused to clinic members: Frappe's `/api/v2/mcp` and Frappe Flow (`/flow`, `frappe.flow.*`
+  methods, Flow DocTypes' functions and document methods) are refused to access classes `clinic`
+  and `nobody`, and to platform staff, in every status: everyone but access class `all` (the user's
+  decision for Flow), and Frappe's API routes and request dispatch are pinned by a test. Flow is
+  also closed where no request check runs: its records (every route, triggers firing as their
+  `run_as`), its daemon callback, and its role, with a patch for existing data.
+- **FR-011**: A Suspended clinic's prepared (background) reports MUST complete: the job's own
+  writes (its Prepared Report row and result File) are allowed inside that job only.
 
 ### Key Entities
 

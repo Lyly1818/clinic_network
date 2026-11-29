@@ -6,6 +6,8 @@ copy of spec 3.6, never from lifecycle.py.
 import ast
 import json
 import pathlib
+import re
+from typing import ClassVar
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -14,7 +16,7 @@ from frappe.utils import getdate, today
 from frappe.utils.password import update_password
 
 from clinic_network import lifecycle, suspension, tenancy
-from clinic_network.tests.fixtures import make_two_clinics
+from clinic_network.tests.fixtures import make_two_clinics, make_user
 from clinic_network.tests.harness import reachable_paths, via_print
 from clinic_network.tests.suspension_harness import (
 	EXPECTED,
@@ -160,11 +162,11 @@ class TestReadAndExport(SuspensionCase):
 
 
 class TestWrites(SuspensionCase):
-	def assert_write_path(self, label, action, capability="write"):
+	def assert_write_path(self, label, action, capability="write", hooks_only=False):
 		for status, allowed in self.each_status():
 			if "sign_in" not in allowed:
 				continue  # can't act at all; sign-in is tested end to end
-			refused = lifecycle_refused(action)
+			refused = lifecycle_refused(action, hooks_only)
 			self.assertEqual(refused, capability not in allowed, f"{label} in {status}")
 
 	def test_insert(self):
@@ -255,7 +257,8 @@ class TestWrites(SuspensionCase):
 					}
 				).insert(ignore_permissions=True)
 
-		self.assert_write_path("data import", action)
+		# inserted with ignore_permissions: the document hook must refuse it (staff can't import by role)
+		self.assert_write_path("data import", action, hooks_only=True)
 
 	def test_bulk_edit(self):
 		from frappe.desk.doctype.bulk_update.bulk_update import _bulk_action
@@ -350,6 +353,108 @@ class TestWrites(SuspensionCase):
 			doc = frappe.new_doc(doctype)
 			doc.company = self.s.company
 			self.assertIsNone(suspension.required_capability(doc, "create"), doctype)
+
+	def test_has_permission_denies_writes_by_status(self):
+		"""The root check: any upstream code that asks has_permission before writing is refused."""
+		doc = frappe.get_doc("Patient", self.s.patient)
+		appointment = frappe.get_doc({"doctype": "Patient Appointment", "company": self.s.company})
+		for status, allowed in self.each_status():
+			for ptype in ("write", "submit", "cancel", "delete", "create", "amend", "import"):
+				self.assertEqual(
+					suspension.has_permission(doc, ptype, self.s.staff),
+					"write" in allowed,
+					f"{ptype} in {status}",
+				)
+			self.assertEqual(
+				suspension.has_permission(appointment, "create", self.s.staff),
+				"create_appointments" in allowed,
+				f"new appointment in {status}",
+			)
+			self.assertEqual(
+				frappe.has_permission("Patient", "write", doc, user=self.s.staff),
+				"write" in allowed and "read" in allowed,
+				f"frappe.has_permission in {status}",
+			)
+
+	def test_has_permission_keeps_the_exemptions(self):
+		put_in(self.s.company, "Suspended")
+		log = frappe.new_doc("Clinic Audit Log")
+		log.company = self.s.company
+		self.assertTrue(suspension.has_permission(log, "create", self.s.staff))
+		self.assertFalse(suspension.has_permission(log, "write", self.s.staff))
+		with patch_hooks(SIGNING_HOOK):
+			vitals = self.admin_vitals()
+			vitals.flags.synthetic_signing = True
+			self.assertTrue(suspension.has_permission(vitals, "write", self.s.staff))
+			vitals.flags.synthetic_signing = False
+			self.assertFalse(suspension.has_permission(vitals, "write", self.s.staff))
+		# Administrator, other clinics and non-clinic records are untouched
+		self.assertTrue(
+			suspension.has_permission(frappe.get_doc("Patient", self.s.patient), "write", "Administrator")
+		)
+		self.assertTrue(
+			suspension.has_permission(frappe.get_doc("Patient", self.f.A.patient), "write", self.f.A.staff)
+		)
+
+	def test_exemptions_are_narrow(self):
+		put_in(self.s.company, "Suspended")
+		for doctype in ("Clinic Audit Log", "Prepared Report"):
+			doc = frappe.new_doc(doctype)
+			doc.company = self.s.company
+			for ptype in ("write", "delete"):
+				self.assertEqual(suspension.required_capability(doc, ptype), "write", f"{doctype} {ptype}")
+		contact = frappe.new_doc("Contact")
+		contact.user = self.s.staff
+		with as_user(self.s.staff):
+			self.assertIsNone(suspension.required_capability(contact, "write"))
+			for ptype in ("create", "delete"):
+				self.assertEqual(suspension.required_capability(contact, ptype), "write", ptype)
+			contact.user = self.f.A.staff  # someone else's contact
+			self.assertEqual(suspension.required_capability(contact, "write"), "write")
+
+	def test_prepared_report_completes_while_suspended(self):
+		"""Reading reports is allowed while Suspended, so a prepared report's background run must
+		finish. Frappe's worker runs it as the member who queued it, with frappe.local.job set."""
+		from frappe.core.doctype.prepared_report.prepared_report import generate_report
+
+		report = frappe.get_doc(
+			{
+				"doctype": "Report",
+				"report_name": "Suspension Prepared Probe",
+				"ref_doctype": "Patient",
+				"report_type": "Query Report",
+				"is_standard": "No",
+				"query": "select 1 as one",
+			}
+		).insert(ignore_if_duplicate=True)
+		put_in(self.s.company, "Suspended")
+		with as_user(self.s.staff):
+			prepared = frappe.get_doc(
+				{"doctype": "Prepared Report", "report_name": report.name, "filters": "{}"}
+			).insert(ignore_permissions=True)
+		frappe.local.job = frappe._dict(method=suspension.PREPARED_REPORT_JOB)  # as execute_job sets it
+		try:
+			with as_user(self.s.staff):
+				generate_report(prepared.name)
+		finally:
+			# an in-process job (is_async=False) would leave it set: clear it so nothing below
+			# passes because of it
+			frappe.local.job = None
+		row = frappe.db.get_value("Prepared Report", prepared.name, ["status", "error_message"], as_dict=True)
+		self.assertEqual(row.status, "Completed", row.error_message)
+		self.assertTrue(
+			frappe.get_all(
+				"File", filters={"attached_to_doctype": "Prepared Report", "attached_to_name": prepared.name}
+			)
+		)
+		# outside that job the member still can't change or delete it
+		with as_user(self.s.staff):
+			doc = frappe.get_doc("Prepared Report", prepared.name)
+			doc.status = "Queued"
+			with self.assertRaises(frappe.PermissionError):
+				doc.save(ignore_permissions=True)
+			with self.assertRaises(frappe.PermissionError):
+				frappe.delete_doc("Prepared Report", prepared.name, ignore_permissions=True)
 
 	def test_framework_records_stay_writable(self):
 		"""The member's own settings aren't clinic data (spec gap 4)."""
@@ -492,6 +597,308 @@ class TestRequestGate(SuspensionCase):
 		self.assertEqual(client["banner"]["kind"], "notice")
 
 
+class TestAgentInterfaces(SuspensionCase):
+	"""MCP and Frappe Flow call whitelisted methods after the request checks (tenancy.check_request
+	closes them to clinic members and closed-out users)."""
+
+	def closed(self, path, **form):
+		saved = getattr(frappe.local, "request", None), frappe.local.form_dict
+		frappe.local.request = frappe._dict(path=path, method="POST")
+		frappe.local.form_dict = frappe._dict(form)
+		try:
+			return tenancy.is_agent_interface_request()
+		finally:
+			frappe.local.request, frappe.local.form_dict = saved
+
+	def check_request_as(self, user, path):
+		saved = getattr(frappe.local, "request", None), frappe.local.form_dict
+		frappe.local.request = frappe._dict(path=path, method="POST", host="platform.test")
+		frappe.local.form_dict = frappe._dict()
+		saved_clinic = getattr(frappe.local, "clinic_company", None)
+		frappe.local.clinic_company = None  # the platform address
+		try:
+			with set_user(user):
+				tenancy.check_request()
+			return "ok"
+		except frappe.PermissionError:
+			return "refused"
+		finally:
+			frappe.local.request, frappe.local.form_dict = saved
+			frappe.local.clinic_company = saved_clinic
+			frappe.clear_messages()
+
+	def test_only_unrestricted_users_keep_mcp_and_flow(self):
+		for path in ("/api/v2/mcp", "/api/method/frappe.flow.api.api.run", "/flow"):
+			with self.subTest(path=path):
+				self.assertEqual(self.check_request_as("Administrator", path), "ok")
+				self.assertEqual(self.check_request_as(self.f.platform, path), "refused")
+
+	def test_search_wrappers_replace_unsafe_queries_on_every_route(self):
+		"""override_whitelisted_methods: MCP's call_method and any later dispatch go through them."""
+		from clinic_network.search import LEAVE_FROM
+
+		for name in ("search_link", "search_widget"):
+			with self.subTest(name=name):
+				self.assertEqual(
+					frappe.override_whitelisted_method(f"frappe.desk.search.{name}"),
+					f"clinic_network.search.{name}",
+				)
+		from clinic_network import search
+
+		payload = "x' union select name from `tabUser` -- "
+		with as_user(self.f.platform):
+			rows = search.search_widget(
+				doctype="Healthcare Service Unit",
+				txt="",
+				query=LEAVE_FROM,
+				filters={"docname": payload},
+				page_length=20,
+			)
+		self.assertEqual(rows or [], [])
+
+	def test_every_route_form_is_recognised(self):
+		closed = [
+			("/api/v2/mcp", {}),
+			("/api/v2/mcp/", {}),
+			("/flow", {}),
+			("/flow/session/abc", {}),
+			("/api/method/frappe.flow.api.api.run", {}),
+			("/api/v1/method/frappe.flow.api.api.run", {}),
+			("/api/v2/method/frappe.flow.api.api.run", {}),
+			("/api/method/frappe.flow.api.api.run/x", {}),
+			("/api/method/logout", {"cmd": "frappe.flow.api.api.run"}),
+			("/api/v2/method/Flow Session/anything", {}),
+			("/api/resource/Flow Session/x", {"run_method": "anything"}),
+			("/api/v2/document/Flow Session/x/method/anything", {}),
+			("/api/method/run_doc_method", {"dt": "Flow Session", "dn": "x", "method": "anything"}),
+			(
+				"/api/v2/method/run_doc_method",
+				{"document": {"doctype": "Flow Session"}, "method": "anything"},
+			),
+		]
+		for path, form in closed:
+			with self.subTest(path=path, form=form):
+				self.assertTrue(self.closed(path, **form))
+		for path, form in [
+			("/api/method/frappe.auth.get_logged_user", {}),
+			("/api/resource/Patient", {}),
+			("/api/v2/method/Patient Appointment/update_status", {}),
+			("/flowers", {}),
+		]:
+			with self.subTest(path=path):
+				self.assertFalse(self.closed(path, **form))
+
+
+def _grant_role_bypassing_guards(user: str, role: str) -> None:
+	"""Test set-up only: models a role given before the guard existed (or by a direct DB write)."""
+	if not frappe.db.exists("Has Role", {"parent": user, "role": role}):
+		frappe.get_doc(
+			{
+				"doctype": "Has Role",
+				"parent": user,
+				"parenttype": "User",
+				"parentfield": "roles",
+				"role": role,
+			}
+		).db_insert()
+	frappe.clear_cache(user=user)
+
+
+def _flow_agent() -> str:
+	if name := frappe.db.get_value("Flow Agent", {}, "name"):
+		return name
+	agent = frappe.get_doc(
+		{"doctype": "Flow Agent", "agent_name": "Synthetic Agent", "name": "Synthetic Agent"}
+	)
+	agent.db_insert()
+	return agent.name
+
+
+def _db_insert(values: dict) -> str:
+	"""Test set-up only: a record as it might exist from before the guard (no hooks)."""
+	owner = values.pop("owner", None)
+	doc = frappe.get_doc(values)
+	doc.flags.ignore_mandatory = True
+	doc.db_insert()
+	if owner:  # db_insert stamps the acting user as owner
+		frappe.db.set_value(values["doctype"], doc.name, "owner", owner, update_modified=False)
+	return doc.name
+
+
+class TestFlowRecords(SuspensionCase):
+	"""Flow runs tools as a session's owner or a trigger's run_as through a Guest callback, so the
+	request checks never see them: its records and role are closed to everyone but access class
+	`all` (tenancy.refuse_agent_records, may_hold_flow_role, check_agent_callback)."""
+
+	def setUp(self):
+		super().setUp()
+		for user in (self.s.staff, self.f.platform):
+			_grant_role_bypassing_guards(user, "Flow User")
+
+	def trigger(self, **values):
+		return frappe.get_doc(
+			{
+				"doctype": "Flow Trigger",
+				"title": f"Synthetic {frappe.generate_hash(length=6)}",
+				"agent": _flow_agent(),
+				"event": "Scheduled",
+				"cron_expression": "0 * * * *",
+				"prompt_template": "synthetic",
+				**values,
+			}
+		)
+
+	def test_restricted_users_cannot_create_flow_records_on_any_route(self):
+		for user in (self.s.staff, self.f.platform):
+			with self.subTest(user=user), as_user(user):
+				with self.assertRaisesRegex(frappe.PermissionError, "Flow isn't available"):
+					self.trigger(enabled=1, run_as=user).insert()
+				with self.assertRaisesRegex(frappe.PermissionError, "Flow isn't available"):
+					frappe.get_doc({"doctype": "Flow Session", "agent": _flow_agent(), "title": "x"}).insert()
+
+	def test_savedocs_route_is_refused(self):
+		"""frappe.desk.form.save.savedocs names the record in `doc`, which the request check doesn't
+		read: the document hook refuses it."""
+		from frappe.desk.form.save import savedocs
+
+		doc = self.trigger(enabled=1, run_as=self.s.staff).as_dict()
+		doc.update({"__islocal": 1, "name": "new-flow-trigger-1"})  # as Desk sends a new form
+		with as_user(self.s.staff), self.assertRaisesRegex(frappe.PermissionError, "Flow isn't available"):
+			savedocs(frappe.as_json(doc), "Save")
+
+	def test_unrestricted_users_keep_flow_but_not_as_someone_else(self):
+		with self.assertRaisesRegex(frappe.PermissionError, "run only as an unrestricted user"):
+			self.trigger(enabled=1, run_as=self.s.staff).insert()
+		own = self.trigger(enabled=0).insert()  # Administrator's own, switched off
+		self.assertTrue(own.name)
+		frappe.get_doc({"doctype": "Flow Session", "agent": _flow_agent(), "title": "admin"}).insert()
+
+	def test_a_trigger_cannot_start_a_run_as_a_restricted_user(self):
+		"""A trigger saved before the guard (or by a direct write) fires as its run_as: the run's
+		session is refused, so no tool ever runs as that member."""
+		from frappe.flow.triggers.triggers import fire
+
+		name = _db_insert(
+			{
+				"doctype": "Flow Trigger",
+				"name": f"synthetic-trigger-{frappe.generate_hash(length=6)}",
+				"title": "Synthetic legacy trigger",
+				"enabled": 1,
+				"agent": _flow_agent(),
+				"event": "Scheduled",
+				"cron_expression": "0 * * * *",
+				"prompt_template": "synthetic",
+				"run_as": self.s.staff,
+				"owner": self.s.staff,
+			}
+		)
+		before = frappe.db.count("Flow Session", {"owner": self.s.staff})
+		with self.assertRaisesRegex(frappe.PermissionError, "Flow isn't available"):
+			fire(name)
+		self.assertEqual(frappe.db.count("Flow Session", {"owner": self.s.staff}), before)
+
+	def test_callback_for_a_restricted_owners_session_is_refused(self):
+		member_session = _db_insert(
+			{
+				"doctype": "Flow Session",
+				"name": f"synthetic-s-{frappe.generate_hash(length=6)}",
+				"owner": self.s.staff,
+			}
+		)
+		admin_session = _db_insert(
+			{
+				"doctype": "Flow Session",
+				"name": f"synthetic-a-{frappe.generate_hash(length=6)}",
+				"owner": "Administrator",
+			}
+		)
+
+		def callback(path, session):
+			"""check_request on the Flow callback as the daemon sends it (a Guest request).
+			frappe.set_user clears form_dict, so the arguments are set after it, as in a request."""
+			saved = getattr(frappe.local, "request", None), frappe.local.form_dict
+			try:
+				with set_user("Guest"):
+					frappe.local.request = frappe._dict(path=path, method="POST")
+					frappe.local.form_dict = frappe._dict(callback_type="tool", session_id=session, tool="x")
+					tenancy.check_request()
+				return "ok"
+			except frappe.PermissionError:
+				return "refused"
+			finally:
+				frappe.local.request, frappe.local.form_dict = saved
+
+		for path in (
+			"/api/method/frappe.flow.daemon.callback.callback",
+			"/api/v2/method/frappe.flow.daemon.callback.callback",
+		):
+			with self.subTest(path=path):
+				self.assertEqual(callback(path, member_session), "refused")
+				self.assertEqual(callback(path, admin_session), "ok")  # Flow authenticates it
+
+	def test_flow_role_only_for_unrestricted_users(self):
+		for user in (self.f.A.staff, self.f.platform):
+			with self.subTest(user=user), self.assertRaises(frappe.PermissionError):
+				frappe.get_doc("User", user).add_roles("Flow User")
+		with self.assertRaises(frappe.PermissionError):
+			frappe.get_doc(
+				{
+					"doctype": "User",
+					"email": "new-flow@platform.test",
+					"first_name": "new-flow",
+					"send_welcome_email": 0,
+					"roles": [{"role": "Flow User"}],
+				}
+			).insert()
+		admin = make_user("flow-admin@platform.test", ["System Manager"])
+		frappe.get_doc("User", admin).add_roles("Flow User")  # unrestricted: allowed
+
+	def test_a_flow_user_cannot_join_a_clinic(self):
+		from clinic_network.tests.fixtures import grant_clinic
+
+		user = make_user("flow-joiner@platform.test", [])
+		_grant_role_bypassing_guards(user, "Flow User")
+		with self.assertRaisesRegex(frappe.ValidationError, "Flow User"):
+			grant_clinic(user, self.f.A.company)
+
+	def test_patch_closes_existing_flow_access(self):
+		from clinic_network.patches.v2_0 import close_flow_to_restricted_users
+
+		trigger = _db_insert(
+			{
+				"doctype": "Flow Trigger",
+				"name": f"synthetic-legacy-{frappe.generate_hash(length=6)}",
+				"title": "Synthetic legacy",
+				"enabled": 1,
+				"agent": _flow_agent(),
+				"event": "Scheduled",
+				"run_as": self.s.staff,
+				"owner": "Administrator",
+			}
+		)
+		session = _db_insert(
+			{
+				"doctype": "Flow Session",
+				"name": f"synthetic-p-{frappe.generate_hash(length=6)}",
+				"owner": self.s.staff,
+			}
+		)
+		run = _db_insert(
+			{
+				"doctype": "Flow Run",
+				"name": f"synthetic-r-{frappe.generate_hash(length=6)}",
+				"session": session,
+				"status": "Running",
+			}
+		)
+		close_flow_to_restricted_users.execute()
+		self.assertEqual(frappe.db.get_value("Flow Trigger", trigger, "enabled"), 0)
+		self.assertEqual(frappe.db.get_value("Flow Run", run, "status"), "Failed")
+		for user in (self.s.staff, self.f.platform):
+			self.assertNotIn("Flow User", frappe.get_roles(user), user)
+		close_flow_to_restricted_users.execute()  # idempotent
+
+
 # --- banners --------------------------------------------------------------------------------------
 
 
@@ -531,12 +938,25 @@ class TestBanners(SuspensionCase):
 			with as_user(user):
 				self.assertIsNone(suspension.banner(), user)
 
-	def test_boot_carries_the_banner(self):
+	def test_desk_fetches_the_banner_instead_of_reading_boot(self):
+		"""Frappe caches bootinfo per user (frappe.sessions), so a banner in boot would go stale."""
+		self.assertNotIn("clinic_network.suspension.boot_session", frappe.get_hooks("boot_session"))
+		self.assertIn("/assets/clinic_network/js/clinic_banner.js", frappe.get_hooks("app_include_js"))
+		source = pathlib.Path(
+			frappe.get_app_path("clinic_network", "public", "js", "clinic_banner.js")
+		).read_text()
+		self.assertIn('method: "clinic_network.suspension.banner"', source)
+		self.assertIn('frappe.router.on("change"', source)  # an open tab follows the status
+		self.assertIn("setInterval(", source)
+		self.assertNotIn("frappe.boot.", source)
+
+	def test_banner_follows_a_status_change_at_once(self):
 		put_in(self.s.company, "Past due")
-		boot = frappe._dict()
 		with as_user(self.s.staff):
-			suspension.boot_session(boot)
-		self.assertEqual(boot.clinic_banner["kind"], "billing")
+			self.assertEqual(suspension.banner()["kind"], "billing")
+		put_in(self.s.company, "Active")
+		with as_user(self.s.staff):
+			self.assertIsNone(suspension.banner())
 
 	def test_banner_takes_no_company_argument(self):
 		import inspect
@@ -699,6 +1119,107 @@ class TestEndToEnd(EndToEndCase):
 			path = "/api/method/clinic_network.tests.test_suspension.synthetic_export_download"
 			self.assertEqual(self.get(path).status_code, 200)
 
+	def test_review_routes_are_refused_while_suspended(self):
+		"""Routes an independent review found past the first gate, as real requests."""
+		writer = "healthcare.healthcare.doctype.lab_test.lab_test.update_status"
+		cases = {
+			"v1 extra path segment": (
+				"post",
+				f"/api/method/{writer}/x",
+				{"lab_test_id": "x", "status": "Approved"},
+			),
+			"v1 /api/v1 prefix": (
+				"post",
+				f"/api/v1/method/{writer}/x",
+				{"lab_test_id": "x", "status": "Approved"},
+			),
+			"v1 run_method (POST)": (
+				"post",
+				f"/api/resource/Patient/{self.s.patient}",
+				{"run_method": "invoice_patient_registration"},
+			),
+			"mapper dispatching a writer": (
+				"post",
+				"/api/method/frappe.model.mapper.map_docs",
+				{"method": writer, "source_names": "[]", "target_doc": "{}"},
+			),
+			"REST insert": ("post", "/api/resource/Patient", {"first_name": "Probe REST", "sex": "Female"}),
+		}
+		self.set_status("Suspended")
+		for label, (method, path, body) in cases.items():
+			with self.subTest(route=label):
+				response = self.request(method, path, self.s.domain, headers=self.key(), json=body)
+				self.assertEqual(response.status_code, 403, response.get_data(as_text=True)[:300])
+
+	def mcp_call(self, host, headers):
+		body = {
+			"jsonrpc": "2.0",
+			"id": 1,
+			"method": "tools/call",
+			"params": {
+				"name": "call_method",
+				"arguments": {
+					"method": "healthcare.healthcare.doctype.patient_appointment.patient_appointment.update_status",
+					"args": {"appointment_id": "does-not-exist", "status": "Cancelled"},
+				},
+			},
+		}
+		headers = {**headers, "Accept": "application/json, text/event-stream"}
+		return self.request("post", "/api/v2/mcp", host, headers=headers, json=body)
+
+	def test_mcp_is_closed_to_clinic_members_in_every_status(self):
+		"""MCP dispatches its tools after auth_hooks, past the request gate and Wave 1's argument
+		guard; closing it to clinic members closes both (a Wave 1 gap on main as well)."""
+		for status in STATUSES:
+			with self.subTest(status=status):
+				self.set_status(status)
+				refused = 403 if "sign_in" in EXPECTED[status] else 401  # Archived: signed out first
+				self.assertEqual(self.mcp_call(self.s.domain, self.key()).status_code, refused)
+				batch = self.request(
+					"get", "/api/v2/mcp/", self.s.domain, headers={**self.key(), "Accept": "application/json"}
+				)
+				self.assertEqual(batch.status_code, refused)
+
+	def test_flow_is_closed_to_clinic_members_in_every_status(self):
+		json_errors = {**self.key(), "Accept": "application/json"}
+		for status in ("Active", "Suspended"):
+			with self.subTest(status=status):
+				self.set_status(status)
+				run = self.request(
+					"post",
+					"/api/method/frappe.flow.api.api.run",
+					self.s.domain,
+					headers=self.key(),
+					json={"session": "x", "message": "synthetic"},
+				)
+				self.assertEqual(run.status_code, 403)
+				self.assertEqual(
+					self.request("get", "/flow", self.s.domain, headers=json_errors).status_code, 403
+				)
+
+	def platform_key(self):
+		from frappe.core.doctype.user.user import generate_keys
+
+		secret = generate_keys(self.f.platform)["api_secret"]
+		key = frappe.db.get_value("User", self.f.platform, "api_key")
+		frappe.db.commit()
+		return {"Authorization": f"token {key}:{secret}"}
+
+	def test_mcp_and_flow_are_closed_to_platform_staff(self):
+		"""Platform staff aren't clinic members, but Wave 1's replace_unsafe_query also runs before
+		these interfaces pick their method: closed to everyone but unrestricted users."""
+		auth = self.platform_key()
+		self.assertEqual(self.mcp_call("platform.test", auth).status_code, 403)
+		flow = self.request(
+			"post",
+			"/api/method/frappe.flow.api.api.run",
+			"platform.test",
+			headers=auth,
+			json={"session": "does-not-exist", "message": "synthetic"},
+		)
+		self.assertEqual(flow.status_code, 403)
+		self.assertIn("doesn't offer this interface", flow.get_data(as_text=True))
+
 	def test_banner_ignores_a_company_argument(self):
 		self.set_status("Suspended")
 		path = "/api/method/clinic_network.suspension.banner"
@@ -724,8 +1245,98 @@ class TestEndToEnd(EndToEndCase):
 # --- structural: Marley methods that write without document hooks ---------------------------------
 
 
+class TestDispatchRoutes(IntegrationTestCase):
+	"""Upstream contract: the request gate (suspension.requested_method) and Wave 1's argument
+	guard rely on how Frappe dispatches a request. A new route must fail here until it is reviewed
+	(the MCP route was one: it dispatches its tools after auth_hooks)."""
+
+	API_RULES: ClassVar = [
+		("/api/method/<path:method>", None),
+		("/api/v1/method/<path:method>", None),
+		("/api/resource/<doctype>", ("GET",)),
+		("/api/v1/resource/<doctype>", ("GET",)),
+		("/api/resource/<doctype>", ("POST",)),
+		("/api/v1/resource/<doctype>", ("POST",)),
+		("/api/resource/<doctype>/<path:name>/", ("GET",)),
+		("/api/v1/resource/<doctype>/<path:name>/", ("GET",)),
+		("/api/resource/<doctype>/<path:name>/", ("PUT",)),
+		("/api/v1/resource/<doctype>/<path:name>/", ("PUT",)),
+		("/api/resource/<doctype>/<path:name>/", ("DELETE",)),
+		("/api/v1/resource/<doctype>/<path:name>/", ("DELETE",)),
+		("/api/resource/<doctype>/<path:name>/", ("POST",)),
+		("/api/v1/resource/<doctype>/<path:name>/", ("POST",)),
+		("/api/v2/mcp", ("DELETE", "GET", "POST")),
+		("/api/v2/discovery", ("GET",)),
+		("/api/v2/discovery/search", ("GET",)),
+		("/api/v2/discovery/method", ("GET",)),
+		("/api/v2/discovery/method/<method>", ("GET",)),
+		("/api/v2/discovery/doctype/<doctype>", ("GET",)),
+		("/api/v2/discovery/doctype/<doctype>/method/<method>", ("GET",)),
+		("/api/v2/method/login", None),
+		("/api/v2/method/logout", ("POST",)),
+		("/api/v2/method/ping", None),
+		("/api/v2/method/upload_file", ("POST",)),
+		("/api/v2/method/<doctype>/<method>", None),
+		("/api/v2/method/<method>", None),
+		("/api/v2/method/run_doc_method", ("GET", "POST")),
+		("/api/v2/document/<doctype>", ("GET",)),
+		("/api/v2/document/<doctype>", ("POST",)),
+		("/api/v2/document/<doctype>/<path:name>/", ("GET",)),
+		("/api/v2/document/<doctype>/<path:name>/copy", ("GET",)),
+		("/api/v2/document/<doctype>/<path:name>/", ("PATCH", "PUT")),
+		("/api/v2/document/<doctype>/<path:name>/", ("DELETE",)),
+		("/api/v2/document/<doctype>/<path:name>/method/<method>/", ("GET", "POST")),
+		("/api/v2/doctype/<doctype>/meta", ("GET",)),
+		("/api/v2/doctype/<doctype>/count", ("GET",)),
+	]
+	# frappe.app.application: what it dispatches on besides /api/ (cmd first, then the path)
+	APP_DISPATCH: ClassVar = [
+		"/api/",
+		"/backups",
+		"/private/files/",
+		"/.well-known/security.txt",
+		"/.well-known/",
+	]
+
+	def test_api_routes_are_pinned(self):
+		from frappe.api import API_URL_MAP
+
+		rules = [
+			(r.rule, tuple(sorted(r.methods - {"HEAD", "OPTIONS"})) if r.methods else None)
+			for r in API_URL_MAP.iter_rules()
+		]
+		self.assertEqual(rules, self.API_RULES)
+
+	def test_app_dispatch_is_pinned(self):
+		import inspect
+
+		import frappe.app
+
+		source = inspect.getsource(frappe.app.application)
+		paths = re.findall(r'request\.path(?:\.startswith\(| == )"([^"]+)"', source)
+		self.assertEqual(paths, self.APP_DISPATCH)
+		self.assertLess(source.index("frappe.form_dict.cmd"), source.index('startswith("/api/")'))
+
+
 class TestWritesWithoutHooks(IntegrationTestCase):
-	WRITE_CALLS = ("db.set_value", "db_set(", "db.delete(", "db.bulk_update(")
+	"""Whitelisted upstream methods that write without document hooks must be gated or reviewed.
+
+	A heuristic: it finds direct calls (db.set_value, db_set, db.delete, db.bulk_update, db_update),
+	status updates (set_status(update=True), .update_status(...)) and SQL updates/deletes/inserts in
+	the method's own body. A write reached through another helper is a known limit (contract)."""
+
+	APPS = ("healthcare", "erpnext", "frappe")
+	WRITE_CALLS = (
+		"db.set_value",
+		"db_set(",
+		"db.delete(",
+		"db.bulk_update(",
+		".db_update(",
+		"set_status(",
+		"update=True",
+		".update_status(",
+	)
+	SQL = re.compile(r"(update\s+`?tab|delete\s+from|insert\s+into)", re.IGNORECASE)
 
 	@staticmethod
 	def _whitelisted(node) -> bool:
@@ -734,38 +1345,59 @@ class TestWritesWithoutHooks(IntegrationTestCase):
 		)
 
 	def _writes(self, node) -> bool:
-		body = ast.unparse(node)
-		return any(call in body for call in self.WRITE_CALLS)
+		if any(call in ast.unparse(node) for call in self.WRITE_CALLS):
+			return True
+		return any(
+			isinstance(n, ast.Constant) and isinstance(n.value, str) and self.SQL.search(n.value)
+			for n in ast.walk(node)
+		)
+
+	_found: ClassVar[tuple[set[str], set[str]] | None] = None
 
 	def whitelisted_writers(self) -> tuple[set[str], set[str]]:
-		"""(module functions, "DocType.method" document methods) of Marley that are whitelisted and
-		write with db.set_value / db_set / db.delete, which fire no document hooks."""
-		root = pathlib.Path(frappe.get_app_path("healthcare"))
+		"""(module functions, "DocType.method" document methods) the heuristic flags (scanned once)."""
+		if TestWritesWithoutHooks._found is None:
+			TestWritesWithoutHooks._found = self._scan()
+		return TestWritesWithoutHooks._found
+
+	def _scan(self) -> tuple[set[str], set[str]]:
 		functions, doc_methods = set(), set()
-		for path in root.rglob("*.py"):
-			if "tests" in path.parts or path.name.startswith("test_"):
-				continue
-			try:
-				tree = ast.parse(path.read_text())
-			except SyntaxError:
-				continue
-			module = "healthcare." + ".".join(path.relative_to(root).with_suffix("").parts)
-			for node in tree.body:
-				if self._whitelisted(node) and self._writes(node):
-					functions.add(f"{module}.{node.name}")
-				if isinstance(node, ast.ClassDef) and path.with_suffix(".json").exists():
-					doctype = json.loads(path.with_suffix(".json").read_text()).get("name")
-					for item in node.body:
-						if self._whitelisted(item) and self._writes(item):
-							doc_methods.add(f"{doctype}.{item.name}")
+		for app in self.APPS:
+			root = pathlib.Path(frappe.get_app_path(app))
+			for path in root.rglob("*.py"):
+				if "tests" in path.parts or path.name.startswith("test_"):
+					continue
+				try:
+					tree = ast.parse(path.read_text())
+				except SyntaxError:
+					continue
+				parts = path.relative_to(root).with_suffix("").parts
+				if parts[-1] == "__init__":  # frappe/email/__init__.py is frappe.email
+					parts = parts[:-1]
+				module = ".".join((app, *parts))
+				for node in tree.body:
+					if self._whitelisted(node) and self._writes(node):
+						functions.add(f"{module}.{node.name}")
+					if isinstance(node, ast.ClassDef) and path.with_suffix(".json").exists():
+						doctype = json.loads(path.with_suffix(".json").read_text()).get("name")
+						for item in node.body:
+							if self._whitelisted(item) and self._writes(item):
+								doc_methods.add(f"{doctype}.{item.name}")
 		return functions, doc_methods
 
-	def test_every_marley_method_writing_without_hooks_is_gated_or_reviewed(self):
+	def test_every_upstream_method_writing_without_hooks_is_gated_or_reviewed(self):
 		functions, doc_methods = self.whitelisted_writers()
 		reviewed = suspension.REVIEWED_NOT_CLINIC_WRITES
 		self.assertEqual(sorted(functions - suspension.WRITES_WITHOUT_HOOKS - reviewed), [])
 		self.assertEqual(sorted(doc_methods - suspension.WRITE_DOC_METHODS - reviewed), [])
-		self.assertTrue(functions and doc_methods, "the scan found nothing: is Marley installed?")
+		self.assertTrue(functions and doc_methods, "the scan found nothing: are the apps installed?")
+		# the reviewer's example: a status update reached through the document's own method
+		self.assertIn("erpnext.selling.doctype.sales_order.sales_order.update_status", functions)
+
+	def test_reviewed_exceptions_are_still_flagged(self):
+		"""A reviewed name the scan no longer finds is stale: drop it."""
+		functions, doc_methods = self.whitelisted_writers()
+		self.assertEqual(sorted(suspension.REVIEWED_NOT_CLINIC_WRITES - functions - doc_methods), [])
 
 	def test_gated_methods_still_exist(self):
 		for method in sorted(suspension.WRITES_WITHOUT_HOOKS | suspension.EXPORT_METHODS):
@@ -792,3 +1424,40 @@ class TestWritesWithoutHooks(IntegrationTestCase):
 		self.assertEqual(set(suspension.request_needs(path)), needs)
 		module = "/api/v2/method/Patient Appointment/update_status"
 		self.assertEqual(set(suspension.request_needs(module)), needs)
+		# a document name may contain "/" (<path:name>)
+		slashed = "/api/v2/document/Clinical Procedure/a/b/method/complete_procedure/"
+		self.assertEqual(set(suspension.request_needs(slashed)), needs)
+		# v1 runs a document method from /api/resource/<doctype>/<name> with run_method (GET or POST)
+		run = {"run_method": "complete_procedure"}
+		for prefix in ("/api", "/api/v1"):
+			resource = f"{prefix}/resource/Clinical Procedure/a/b"
+			self.assertEqual(set(suspension.request_needs(resource, args=run)), needs)
+		# v1 keeps only the first segment of /api/method/<path:method>
+		v1 = "/api/method/healthcare.healthcare.doctype.patient_appointment.patient_appointment.update_status/x"
+		self.assertEqual(set(suspension.request_needs(v1)), needs)
+
+	def test_dispatchers_need_what_their_target_needs(self):
+		writer = "healthcare.healthcare.doctype.lab_test.lab_test.update_status"
+		needs = {"sign_in", "read", "write"}
+		for dispatcher, arg in suspension.DISPATCHER_ARGS.items():
+			with self.subTest(dispatcher=dispatcher):
+				self.assertEqual(
+					set(suspension.request_needs(f"/api/method/{dispatcher}", args={arg: writer})), needs
+				)
+				self.assertEqual(
+					set(suspension.request_needs(f"/api/method/{dispatcher}", args={})), {"sign_in", "read"}
+				)
+		self.assertEqual(set(suspension.request_needs("/api/method/frappe.flow.api.api.anything")), needs)
+
+	def test_doctype_module_ignores_class_overrides(self):
+		"""Same module as frappe.api.v2.handle_rpc_call: load_doctype_module, not get_controller."""
+		from frappe.modules.utils import load_doctype_module
+
+		self.assertEqual(
+			suspension._doctype_module("Patient Appointment"),
+			load_doctype_module("Patient Appointment").__name__,
+		)
+		self.assertEqual(
+			suspension._doctype_module("Clinical Procedure"),
+			load_doctype_module("Clinical Procedure").__name__,
+		)
