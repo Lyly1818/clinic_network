@@ -1,0 +1,18 @@
+"""Support access grants (spec 3.5, 5.1, 7; specs/008-support-access/contracts/support-access.md)."""
+
+clinic_scope = {"platform": ["Support Access Grant"]}
+
+# Every request under a grant is logged (the sign-in too: auth_hooks run on a login request once it
+# has succeeded), before the other parts' checks run (parts merge alphabetically), so requests they
+# refuse are in the clinic's audit trail too.
+auth_hooks = ["clinic_network.support_access.log_request"]
+
+_CHANGED = "clinic_network.support_access.clear_cache"
+doc_events = {
+	"Support Access Grant": {"after_insert": _CHANGED, "on_update": _CHANGED},
+	# approver or support user's roles, membership or account changed: re-check this request
+	"User": {"on_update": _CHANGED},
+	"User Permission": {"after_insert": _CHANGED, "on_update": _CHANGED, "on_trash": _CHANGED},
+}
+
+scheduler_events = {"hourly": ["clinic_network.support_access.expire_grants"]}
