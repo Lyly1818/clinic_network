@@ -13,7 +13,7 @@ from frappe.tests import IntegrationTestCase, timeout
 from frappe.tests.classes.context_managers import change_settings, freeze_time, set_user
 from frappe.utils import add_days, getdate, today
 
-from clinic_network import lifecycle, tenancy
+from clinic_network import lifecycle, tenancy, transaction
 from clinic_network.tests.fixtures import ensure_master_key, make_company, make_two_clinics, make_user
 
 STATUSES = ["Trial", "Active", "Past due", "Suspended", "Cancelled", "Archived"]
@@ -854,6 +854,47 @@ class TestDailyJob(LifecycleTestCase):
 			lifecycle.daily()
 		self.assertEqual((queued_for(self.one), realtime_for(self.one)), (0, 0))
 		self.assertEqual((queued_for(self.two), realtime_for(self.two)), (1, 1))
+
+	def lost_for(self, company, rolled_back):
+		"""The daily step for `company` loses the database transaction (a deadlock)."""
+		real = lifecycle._when_due
+
+		def when_due(target, *args):
+			if target == company:
+				raise transaction.TransactionLost(rolled_back=rolled_back)
+			return real(target, *args)
+
+		return patch.object(lifecycle, "_when_due", side_effect=when_due)
+
+	def test_lost_transaction_that_was_rolled_back_costs_one_account(self):
+		"""Outside a doc event atomic() rolls the whole transaction back: it held only this account's
+		step (the previous account was committed), so the job logs it and goes on."""
+		new_account(self.two)
+		for company in (self.one, self.two):
+			lifecycle.payment_failed(company, "synthetic")
+		logged_before = set(error_logs(self.one))
+		with (
+			freeze_time(add_days(today(), 14)),
+			self.past_due_listing(self.one, self.two),
+			self.lost_for(self.one, rolled_back=True),
+		):
+			lifecycle.daily()
+		self.assertEqual(lifecycle.status_of(self.two), "Suspended")
+		self.assertEqual(len(set(error_logs(self.one)) - logged_before), 1)
+
+	def test_lost_transaction_that_could_not_be_rolled_back_stops_the_job(self):
+		"""Nothing can be committed on a transaction the server discarded and nobody rolled back."""
+		new_account(self.two)
+		for company in (self.one, self.two):
+			lifecycle.payment_failed(company, "synthetic")
+		with (
+			freeze_time(add_days(today(), 14)),
+			self.past_due_listing(self.one, self.two),
+			self.lost_for(self.one, rolled_back=False),
+			self.assertRaises(transaction.TransactionLost),
+		):
+			lifecycle.daily()
+		self.assertEqual(COMMITS, [], "nothing committed after the lost transaction")
 
 
 def error_logs(company) -> list[str]:
