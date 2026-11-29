@@ -79,7 +79,9 @@ refusal for every other case. A new consent supersedes the practitioner's earlie
 Suspended clinic can't write otherwise). It is refused (the same generic refusal, before the
 `cross_clinic` block) while the caller's request runs under a support grant
 (`support_access.active_grant`, specs/008-support-access): support access only reads, and a consent
-is the practitioner's own to end.
+is the practitioner's own to end. A caller with no Given consent gets `{"withdrawn": 0}` without
+opening the block, so the call leaves no Cross Clinic Access Log row (a former member who still has
+one can always withdraw it).
 
 **Consent notice.** When the consenting account holds Clinic Admin, or was linked to the
 practitioner less than `LINK_NOTICE_DAYS` (30) days ago, `give_consent` emails (Email Queue, sent on

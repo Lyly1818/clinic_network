@@ -710,6 +710,22 @@ class TestConsent(DirectoryCase):
 			put_in(s.company, "Active")
 			drop_listing(s.company)
 
+	def test_a_withdrawal_with_nothing_to_end_writes_no_log_row(self):
+		self.propose()
+		give_consent(self.a2, self.f.A.company)  # someone else's consent exists
+
+		def rows():
+			return frappe.db.count(
+				"Cross Clinic Access Log", {"reason": ["like", "Directory: a practitioner withdraws%"]}
+			)
+
+		before = rows()
+		for user in (self.f.platform, self.platform_sm, self.admin_a):
+			with self.subTest(user=user):
+				self.assertEqual(withdraw_consent(user), {"withdrawn": 0})
+		self.assertEqual(rows(), before)
+		self.assertIn("Directory Second A", self.listed())  # the practitioner's consent stands
+
 	def test_the_clinic_admin_cant_consent(self):
 		self.propose()
 		practitioner_user(self.a2, self.f.A.company)  # linked to someone else

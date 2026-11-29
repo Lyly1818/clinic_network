@@ -661,6 +661,10 @@ def withdraw_consent() -> dict:
 	user = frappe.session.user
 	if user in (None, "", "Guest") or support_access.active_grant(user, tenancy.request_clinic()):
 		_refuse()
+	# Only a caller with a consent to end opens the logged block (a former member still can); anyone
+	# else learns nothing but that they have none, and leaves no log row.
+	if not frappe.db.exists(CONSENT, {"user": user, "status": GIVEN}):
+		return {"withdrawn": 0}
 	with api.cross_clinic("Directory: a practitioner withdraws their own consent"):
 		names = frappe.get_all(CONSENT, filters={"user": user, "status": GIVEN}, pluck="name")
 		for name in names:

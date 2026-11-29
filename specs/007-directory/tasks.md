@@ -59,3 +59,4 @@ lifecycle tests were written first and failed before `directory.py` existed.
   no rollback while commit callbacks are queued (tests)
 - [X] T021 Merge of main with support access (#13): a support account under a grant can't give or
   withdraw a consent, even when a practitioner record is linked to it (real requests; tests)
+- [X] T022 `withdraw_consent` opens its logged cross_clinic block only for a caller with a Given consent (test)
