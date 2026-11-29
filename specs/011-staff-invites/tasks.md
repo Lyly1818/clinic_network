@@ -46,6 +46,12 @@ membership. Tests first, failing before the implementation.
 - [X] T024 [Medium] Tests first, then: mail cap per clinic and address plus a site ceiling, checked before the token changes
 - [X] T025 Nits: masked invitee addresses in audit rows; inviter name validated; card deviation recorded; lock tested from a second connection; platform-role holders not staff
 
+## Phase 2d: Re-check of PR #17 at `c1800f6` (`reviews/pr17-staff-invites-review.md`)
+
+- [X] T026 [S4] Tests first, then: a refused job queues a Clinic Audit Log row for the member's clinic (method name, no arguments)
+- [X] T027 [S5] Tests first, then: `accept` locks the Clinic Account row before the invite row (one lock order with `deactivate` and `set_roles`)
+- [X] T028 Nit, tests first, then: mail counters are incremented first and the cap decided on their new values; a refused send is undone
+
 ## Phase 3: Checks
 
 - [X] T015 ruff, ruff format, import-linter, Semgrep (architecture and Frappe rules)
