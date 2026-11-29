@@ -298,3 +298,78 @@ class TestUpstreamEndpointsEndToEnd(EndToEndCase):
 		frappe.db.commit()
 		response = self.request("get", file.file_url, self.f.A.domain, headers=self.auth())
 		self.assertEqual(response.status_code, 403)
+
+
+class TestDeskAndSignOutEndToEnd(EndToEndCase):
+	"""Two everyday desk requests on a clinic's address: opening a form (Frappe asks about each kind
+	of comment on the record with a plain-dict probe, which isn't a saved record) and signing out
+	(Frappe signs the session in as Guest, which isn't a sign-in to refuse)."""
+
+	def session(self, user, host) -> dict:
+		response = self.login(user, host)
+		self.assertEqual(response.status_code, 200, response.data)
+		sid = next(
+			c.split("=", 1)[1].split(";", 1)[0]
+			for c in response.headers.getlist("Set-Cookie")
+			if c.startswith("sid=")
+		)
+		return {"Cookie": f"sid={sid}"}
+
+	def comment(self, key, text) -> str:
+		clinic = getattr(self.f, key)
+		doc = frappe.get_doc(
+			{
+				"doctype": "Comment",
+				"comment_type": "Comment",
+				"reference_doctype": "Patient",
+				"reference_name": clinic.patient,
+				"content": text,
+				"company": clinic.company,
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.commit()
+		self.addCleanup(lambda: (frappe.delete_doc("Comment", doc.name, force=True), frappe.db.commit()))
+		return doc.name
+
+	def getdoc(self, patient, cookie):
+		path = "/api/method/frappe.desk.form.load.getdoc"
+		args = {"doctype": "Patient", "name": patient}
+		return self.request("get", path, self.f.A.domain, headers=cookie, query_string=args)
+
+	def test_staff_open_their_records_form_with_its_comments(self):
+		self.comment("A", "Synthetic note for A")
+		self.comment("B", "Synthetic note for B")
+		cookie = self.session(self.f.A.staff, self.f.A.domain)
+		own = self.getdoc(self.f.A.patient, cookie)
+		self.assertEqual(own.status_code, 200, own.data[:2000])
+		comments = " ".join(c["content"] for c in own.json["docinfo"]["comments"])  # stored as HTML
+		self.assertIn("Synthetic note for A", comments)
+		self.assertNotIn("Synthetic note for B", comments)
+		self.assertEqual(self.getdoc(self.f.B.patient, cookie).status_code, 403)
+
+	def test_comment_probe_follows_the_record_it_asks_about(self):
+		from clinic_network import scope
+
+		def probe(patient):
+			return frappe._dict(
+				doctype="Comment",
+				name=None,
+				reference_doctype="Patient",
+				reference_name=patient,
+				comment_type="Comment",
+			)
+
+		self.assertTrue(scope.has_permission(probe(self.f.A.patient), "read", self.f.A.staff))
+		self.assertFalse(scope.has_permission(probe(self.f.B.patient), "read", self.f.A.staff))
+		self.assertFalse(scope.has_permission(probe(self.f.A.patient), "write", self.f.A.staff))
+
+	def test_staff_sign_out_on_their_clinic(self):
+		for path in ("/api/method/logout", "/api/v2/method/logout"):
+			with self.subTest(path=path):
+				cookie = self.session(self.f.A.staff, self.f.A.domain)
+				out = self.request("post", path, self.f.A.domain, headers=cookie)
+				self.assertEqual(out.status_code, 200, out.data[:2000])
+				who = self.request(
+					"get", "/api/method/frappe.auth.get_logged_user", self.f.A.domain, headers=cookie
+				)
+				self.assertFalse(who.status_code == 200 and who.json.get("message") == self.f.A.staff)
