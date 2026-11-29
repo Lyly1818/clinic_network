@@ -43,8 +43,10 @@ unchanged; `tenancy.py` changed narrowly (MCP and Flow refusal); no clinical app
   ANDs every permission hook, so enforcement adds a check without touching Wave 1's code.
 - **One narrow `tenancy.py` change: agent interfaces.** Frappe's `/api/v2/mcp` (on by default)
   and Frappe Flow run their tools after `auth_hooks`, past both this gate and Wave 1's argument
-  guard. `tenancy.check_request` refuses them to clinic members and closed-out users, which closes
-  both (independent reviews of PR #3; Flow by the user's decision). Frappe's route table and `frappe.app` dispatch are pinned by `TestDispatchRoutes`.
+  guard. `tenancy.check_request` refuses them to everyone but access class `all`, which closes
+  both (independent reviews of PR #3; Flow by the user's decision). Flow also runs tools through a
+  Guest callback and from triggers, which no request check sees, so `tenancy` also refuses Flow
+  records, the callback and the Flow User role to anyone else, and a patch closes existing data. Frappe's route table and `frappe.app` dispatch are pinned by `TestDispatchRoutes`.
 - **Writes are refused in `has_permission` and in document hooks.** `has_permission` denying
   write ptypes is the root check: Marley's and ERPNext's whitelisted writers (including those that
   then write with `db.set_value`) check permission first, so they are refused whatever route or

@@ -65,9 +65,23 @@ it chooses, after `auth_hooks`. It is closed the same way, to everyone but acces
 every status (the user's decision; platform staff included, after review):
 the `/flow` pages, every `frappe.flow.*` method (v1, v2, `cmd`), and the module functions and
 document methods of Flow's DocTypes (`tenancy.AGENT_PATHS`, `AGENT_MODULES`,
-`is_agent_interface_request()`). Guests on a clinic's address aren't covered (`check_request`
-skips Guest; Flow's guest endpoints are a follow-up), and whether Flow Session transcripts are
-clinic data is a classification question for Wave 1.
+`is_agent_interface_request()`).
+
+Closing Flow's requests isn't enough on its own: Flow runs an agent's tools through its daemon's
+callback (`frappe.flow.daemon.callback.callback`), a Guest-allowed request that switches to the
+session's owner before each tool, and a Flow Trigger can start a run with no request at all (a
+schedule or document event, as its `run_as`). No request check sees either. So Flow is closed at
+four more points, all in `tenancy`:
+
+| Where | What |
+| --- | --- |
+| `refuse_agent_records` (`doc_events["*"]` `before_insert` / `validate`, any DocType of module "Flow") | only access class `all` may create or change Flow records, on every route (`savedocs`, `frappe.client.insert` / `save`, REST, a trigger firing as its `run_as`); an enabled Flow Trigger may not run as anyone else, and a Flow Session may not be owned by anyone else; switching a trigger off stays possible |
+| `check_agent_callback` (start of `check_request`, before its Guest return) | the callback is refused for a session whose owner isn't `all`, which stops runs already in flight |
+| `validate_user_roles` / `validate_user_permission` | the Flow User role only for `all` (Administrator, or System Manager outside clinics), new users included; a Flow User can't be given a clinic |
+| patch `v2_0.close_flow_to_restricted_users` | existing data: switches off enabled triggers that would run as such a user, fails their sessions' open runs, takes the role away |
+
+On a site that hosts clinics this also closes Flow's guest chats (Guest is access class `nobody`
+there). Whether Flow Session transcripts are clinic data is a classification question for Wave 1.
 
 ## Cancelled and Archived
 

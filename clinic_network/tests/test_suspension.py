@@ -16,7 +16,7 @@ from frappe.utils import getdate, today
 from frappe.utils.password import update_password
 
 from clinic_network import lifecycle, suspension, tenancy
-from clinic_network.tests.fixtures import make_two_clinics
+from clinic_network.tests.fixtures import make_two_clinics, make_user
 from clinic_network.tests.harness import reachable_paths, via_print
 from clinic_network.tests.suspension_harness import (
 	EXPECTED,
@@ -687,6 +687,216 @@ class TestAgentInterfaces(SuspensionCase):
 		]:
 			with self.subTest(path=path):
 				self.assertFalse(self.closed(path, **form))
+
+
+def _grant_role_bypassing_guards(user: str, role: str) -> None:
+	"""Test set-up only: models a role given before the guard existed (or by a direct DB write)."""
+	if not frappe.db.exists("Has Role", {"parent": user, "role": role}):
+		frappe.get_doc(
+			{
+				"doctype": "Has Role",
+				"parent": user,
+				"parenttype": "User",
+				"parentfield": "roles",
+				"role": role,
+			}
+		).db_insert()
+	frappe.clear_cache(user=user)
+
+
+def _flow_agent() -> str:
+	if name := frappe.db.get_value("Flow Agent", {}, "name"):
+		return name
+	agent = frappe.get_doc(
+		{"doctype": "Flow Agent", "agent_name": "Synthetic Agent", "name": "Synthetic Agent"}
+	)
+	agent.db_insert()
+	return agent.name
+
+
+def _db_insert(values: dict) -> str:
+	"""Test set-up only: a record as it might exist from before the guard (no hooks)."""
+	owner = values.pop("owner", None)
+	doc = frappe.get_doc(values)
+	doc.flags.ignore_mandatory = True
+	doc.db_insert()
+	if owner:  # db_insert stamps the acting user as owner
+		frappe.db.set_value(values["doctype"], doc.name, "owner", owner, update_modified=False)
+	return doc.name
+
+
+class TestFlowRecords(SuspensionCase):
+	"""Flow runs tools as a session's owner or a trigger's run_as through a Guest callback, so the
+	request checks never see them: its records and role are closed to everyone but access class
+	`all` (tenancy.refuse_agent_records, may_hold_flow_role, check_agent_callback)."""
+
+	def setUp(self):
+		super().setUp()
+		for user in (self.s.staff, self.f.platform):
+			_grant_role_bypassing_guards(user, "Flow User")
+
+	def trigger(self, **values):
+		return frappe.get_doc(
+			{
+				"doctype": "Flow Trigger",
+				"title": f"Synthetic {frappe.generate_hash(length=6)}",
+				"agent": _flow_agent(),
+				"event": "Scheduled",
+				"cron_expression": "0 * * * *",
+				"prompt_template": "synthetic",
+				**values,
+			}
+		)
+
+	def test_restricted_users_cannot_create_flow_records_on_any_route(self):
+		for user in (self.s.staff, self.f.platform):
+			with self.subTest(user=user), as_user(user):
+				with self.assertRaisesRegex(frappe.PermissionError, "Flow isn't available"):
+					self.trigger(enabled=1, run_as=user).insert()
+				with self.assertRaisesRegex(frappe.PermissionError, "Flow isn't available"):
+					frappe.get_doc({"doctype": "Flow Session", "agent": _flow_agent(), "title": "x"}).insert()
+
+	def test_savedocs_route_is_refused(self):
+		"""frappe.desk.form.save.savedocs names the record in `doc`, which the request check doesn't
+		read: the document hook refuses it."""
+		from frappe.desk.form.save import savedocs
+
+		doc = self.trigger(enabled=1, run_as=self.s.staff).as_dict()
+		doc.update({"__islocal": 1, "name": "new-flow-trigger-1"})  # as Desk sends a new form
+		with as_user(self.s.staff), self.assertRaisesRegex(frappe.PermissionError, "Flow isn't available"):
+			savedocs(frappe.as_json(doc), "Save")
+
+	def test_unrestricted_users_keep_flow_but_not_as_someone_else(self):
+		with self.assertRaisesRegex(frappe.PermissionError, "run only as an unrestricted user"):
+			self.trigger(enabled=1, run_as=self.s.staff).insert()
+		own = self.trigger(enabled=0).insert()  # Administrator's own, switched off
+		self.assertTrue(own.name)
+		frappe.get_doc({"doctype": "Flow Session", "agent": _flow_agent(), "title": "admin"}).insert()
+
+	def test_a_trigger_cannot_start_a_run_as_a_restricted_user(self):
+		"""A trigger saved before the guard (or by a direct write) fires as its run_as: the run's
+		session is refused, so no tool ever runs as that member."""
+		from frappe.flow.triggers.triggers import fire
+
+		name = _db_insert(
+			{
+				"doctype": "Flow Trigger",
+				"name": f"synthetic-trigger-{frappe.generate_hash(length=6)}",
+				"title": "Synthetic legacy trigger",
+				"enabled": 1,
+				"agent": _flow_agent(),
+				"event": "Scheduled",
+				"cron_expression": "0 * * * *",
+				"prompt_template": "synthetic",
+				"run_as": self.s.staff,
+				"owner": self.s.staff,
+			}
+		)
+		before = frappe.db.count("Flow Session", {"owner": self.s.staff})
+		with self.assertRaisesRegex(frappe.PermissionError, "Flow isn't available"):
+			fire(name)
+		self.assertEqual(frappe.db.count("Flow Session", {"owner": self.s.staff}), before)
+
+	def test_callback_for_a_restricted_owners_session_is_refused(self):
+		member_session = _db_insert(
+			{
+				"doctype": "Flow Session",
+				"name": f"synthetic-s-{frappe.generate_hash(length=6)}",
+				"owner": self.s.staff,
+			}
+		)
+		admin_session = _db_insert(
+			{
+				"doctype": "Flow Session",
+				"name": f"synthetic-a-{frappe.generate_hash(length=6)}",
+				"owner": "Administrator",
+			}
+		)
+
+		def callback(path, session):
+			"""check_request on the Flow callback as the daemon sends it (a Guest request).
+			frappe.set_user clears form_dict, so the arguments are set after it, as in a request."""
+			saved = getattr(frappe.local, "request", None), frappe.local.form_dict
+			try:
+				with set_user("Guest"):
+					frappe.local.request = frappe._dict(path=path, method="POST")
+					frappe.local.form_dict = frappe._dict(callback_type="tool", session_id=session, tool="x")
+					tenancy.check_request()
+				return "ok"
+			except frappe.PermissionError:
+				return "refused"
+			finally:
+				frappe.local.request, frappe.local.form_dict = saved
+
+		for path in (
+			"/api/method/frappe.flow.daemon.callback.callback",
+			"/api/v2/method/frappe.flow.daemon.callback.callback",
+		):
+			with self.subTest(path=path):
+				self.assertEqual(callback(path, member_session), "refused")
+				self.assertEqual(callback(path, admin_session), "ok")  # Flow authenticates it
+
+	def test_flow_role_only_for_unrestricted_users(self):
+		for user in (self.f.A.staff, self.f.platform):
+			with self.subTest(user=user), self.assertRaises(frappe.PermissionError):
+				frappe.get_doc("User", user).add_roles("Flow User")
+		with self.assertRaises(frappe.PermissionError):
+			frappe.get_doc(
+				{
+					"doctype": "User",
+					"email": "new-flow@platform.test",
+					"first_name": "new-flow",
+					"send_welcome_email": 0,
+					"roles": [{"role": "Flow User"}],
+				}
+			).insert()
+		admin = make_user("flow-admin@platform.test", ["System Manager"])
+		frappe.get_doc("User", admin).add_roles("Flow User")  # unrestricted: allowed
+
+	def test_a_flow_user_cannot_join_a_clinic(self):
+		from clinic_network.tests.fixtures import grant_clinic
+
+		user = make_user("flow-joiner@platform.test", [])
+		_grant_role_bypassing_guards(user, "Flow User")
+		with self.assertRaisesRegex(frappe.ValidationError, "Flow User"):
+			grant_clinic(user, self.f.A.company)
+
+	def test_patch_closes_existing_flow_access(self):
+		from clinic_network.patches.v2_0 import close_flow_to_restricted_users
+
+		trigger = _db_insert(
+			{
+				"doctype": "Flow Trigger",
+				"name": f"synthetic-legacy-{frappe.generate_hash(length=6)}",
+				"title": "Synthetic legacy",
+				"enabled": 1,
+				"agent": _flow_agent(),
+				"event": "Scheduled",
+				"run_as": self.s.staff,
+				"owner": "Administrator",
+			}
+		)
+		session = _db_insert(
+			{
+				"doctype": "Flow Session",
+				"name": f"synthetic-p-{frappe.generate_hash(length=6)}",
+				"owner": self.s.staff,
+			}
+		)
+		run = _db_insert(
+			{
+				"doctype": "Flow Run",
+				"name": f"synthetic-r-{frappe.generate_hash(length=6)}",
+				"session": session,
+				"status": "Running",
+			}
+		)
+		close_flow_to_restricted_users.execute()
+		self.assertEqual(frappe.db.get_value("Flow Trigger", trigger, "enabled"), 0)
+		self.assertEqual(frappe.db.get_value("Flow Run", run, "status"), "Failed")
+		for user in (self.s.staff, self.f.platform):
+			self.assertNotIn("Flow User", frappe.get_roles(user), user)
+		close_flow_to_restricted_users.execute()  # idempotent
 
 
 # --- banners --------------------------------------------------------------------------------------
