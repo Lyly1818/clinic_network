@@ -170,8 +170,11 @@ class TestFileGuard(IntegrationTestCase):
 	def test_thumbnails_and_the_private_public_move_still_work(self):
 		from PIL import Image
 
-		# upstream's rollback callbacks would undo the moves on files this test deleted
-		self.addCleanup(frappe.db.after_rollback.reset)
+		# upstream's rollback callbacks from this test would undo the moves on files it deleted: drop
+		# just those (the others delete the class's uploads when it rolls back)
+		queue = frappe.db.after_rollback._functions
+		before = list(queue)
+		self.addCleanup(lambda: [queue.remove(fn) for fn in list(queue) if fn not in before])
 
 		buffer = io.BytesIO()
 		Image.new("RGB", (400, 400), (10, 120, 200)).save(buffer, format="PNG")
