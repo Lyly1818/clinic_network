@@ -79,6 +79,7 @@ the header is missing or malformed, `v1` doesn't match (constant-time compare), 
 | Bad or missing signature, expired timestamp, no secret configured, malformed body | 401 | nothing |
 | Event id seen before | 200 `{"outcome": "Duplicate"}` | nothing new |
 | Processed | 200 `{"outcome": <outcome>}` | one Clinic Billing Event |
+| The database asks to restart the transaction (1020 record changed since the snapshot, 1205 lock wait timeout, 1213 deadlock) | retried in a fresh transaction, up to 3 attempts | as above |
 | Unexpected error | 500 | nothing (rolled back; the gateway retries) |
 
 The clinic comes from the payload (`customer` → Clinic Billing Profile), never from the host.
@@ -100,17 +101,21 @@ signature check (`_system` refuses to run in a signed-in user's request). In ord
    and currency, else `Rejected`. A Payment Entry is submitted against the invoice once: a
    platform Payment Entry for this Customer with that gateway payment id and a reference to this
    invoice means it's booked; one referencing another invoice → `Rejected`.
-6. **Failed** for an invoice already paid → `Stale`.
-7. **Ordering**: key = (`created`, 1 for success / 0 for failure). A **failure** whose key isn't
-   greater than the profile's last applied key → `Stale` (a stale "failed" can't move a clinic to
-   Past due after a newer "succeeded"). A **success** isn't ordered: it's booked, and the clinic
-   is Active exactly when no platform invoice of it is unpaid, whatever order events came in
-   (two invoices paid in the same second both count). A newer key is recorded on the profile.
-   A success while other platform invoices are unpaid → `Applied`, status unchanged. Otherwise the
-   lifecycle is called: `payment_succeeded(company, reason)` or `payment_failed(company, reason)`.
-   A success for a Cancelled/Archived clinic raises `IllegalTransition` in the lifecycle →
-   `Ignored` (payment kept, no reactivation).
-8. One **Clinic Billing Event** row with the outcome.
+6. **Failed**: stale only if **its own invoice** is paid by now (read under the lock); a
+   failure of an unpaid invoice always counts, whatever its time, so two invoices charged
+   together where one succeeds and one fails leave the clinic Past due. A failure for an invoice
+   of a cancelled Subscription (old debt) → `Ignored`.
+7. **Result**: event times (`created`, success > failure at the same second) only decide which
+   result the profile shows as `last_payment_status`. A success makes the clinic Active only
+   when none of its open platform invoices is unpaid (read with a locking read); otherwise
+   `Applied`, status unchanged. Then `payment_succeeded(company, reason)` or
+   `payment_failed(company, reason)`. A success for a Cancelled/Archived clinic raises
+   `IllegalTransition` in the lifecycle → `Ignored` (payment kept, no reactivation).
+   All reads after the locks are locking reads (profile, invoice, open invoices): under
+   repeatable read, a plain read would see the snapshot taken before a concurrent webhook paid.
+8. One **Clinic Billing Event** row with the outcome. A success recorded `Rejected` or `Ignored`
+   (money moved but not booked: wrong amount, a cancelled clinic, another clinic's invoice) also
+   raises an Error Log "Clinic billing: a gateway payment needs a person".
 
 Outcomes: `Applied`, `Stale`, `Ignored`, `Rejected` (and `Duplicate`, not stored).
 
@@ -147,6 +152,12 @@ Desk page `clinic-billing` shows these.
   Trial), a Cancelled/Archived clinic's running Subscription is cancelled. Each clinic's repair
   runs in its own savepoint and is **committed on its own** (scheduler only; tests replace
   `billing._commit`), so no row lock or gateway call is held across clinics.
+- Then every Past due or Suspended clinic with no open unpaid platform invoice, whose latest
+  invoice was settled (Payment Ledger: payment or credit note) on or after `past_due_since`, is made
+  Active through `lifecycle.payment_succeeded` (a payment booked by hand, no webhook). Right after a
+  trial ends, before the first invoice exists, nothing happens.
+- Open invoices leave out those of a cancelled Subscription: a cancelled clinic's old debt
+  neither blocks its reactivation nor is charged automatically (a person decides).
 - Invoices themselves come from ERPNext's own Subscription processing. ERPNext's own
   `cancel_after_grace` must stay off (enabling billing refuses it).
 - `queue_charge`, `charge_invoice` and the re-charge on `payment_method.attached` act only for
@@ -162,6 +173,7 @@ Desk page `clinic-billing` shows these.
 ## Guards
 
 - Clinic Account `validate`: no account for the platform Company.
+- Subscription Settings `validate`: `cancel_after_grace` can't be turned on while billing is enabled.
 - Clinic Billing Settings: platform Company not a clinic; currency = the platform Company's, with
   two decimals; deposit account and tax template of the platform Company; enabling refused while
   `Subscription Settings.cancel_after_grace` is on, or with the Test gateway unless the site is a

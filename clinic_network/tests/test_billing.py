@@ -272,13 +272,31 @@ class TestWebhookDedupAndOrdering(BillingTestCase):
 		self.assertEqual(deliver(stale), "Stale")
 		self.assertEqual(status(self.one), lifecycle.ACTIVE)
 
-	def test_stale_failure_for_an_unpaid_invoice_is_ordered_out(self):
+	def test_a_failure_of_an_unpaid_invoice_counts_whatever_its_time(self):
+		# Re-review R1: event times don't decide; only whether that invoice is paid.
 		now = int(time.time())
 		billing._remember(profile(self.one), now, 1, "evt_newer_success", "Succeeded")
-		stale = event(PAYMENT_FAILED, self.one, invoice=self.invoice, created=now - 60)
-		self.assertGreater(invoices(self.one)[0].outstanding_amount, 0)  # not the "already paid" rule
-		self.assertEqual(deliver(stale), "Stale")
-		self.assertEqual(status(self.one), lifecycle.ACTIVE)
+		older = event(PAYMENT_FAILED, self.one, invoice=self.invoice, created=now - 60)
+		self.assertEqual(deliver(older), "Applied")
+		self.assertEqual(status(self.one), lifecycle.PAST_DUE)
+		self.assertEqual(profile(self.one).last_payment_status, "Succeeded")  # the newest event shown
+
+	def test_two_invoices_charged_together_one_succeeds_one_fails(self):
+		now = int(time.time())
+		debt, new = self.invoice, second_invoice(self.invoice)
+		lifecycle.payment_failed(self.one, "synthetic: behind")
+		for order in ("success first", "failure first"):
+			with self.subTest(order=order):
+				frappe.db.savepoint("billing_order")
+				ok = event(PAYMENT_SUCCEEDED, self.one, invoice=debt, created=now)
+				ok["data"]["amount"] = billing.minor_units(25)
+				bad = event(PAYMENT_FAILED, self.one, invoice=new, created=now)
+				for payload in (ok, bad) if order == "success first" else (bad, ok):
+					self.assertEqual(deliver(payload), "Applied")
+				self.assertEqual(status(self.one), lifecycle.PAST_DUE)  # the new invoice is unpaid
+				self.assertGreater(frappe.db.get_value("Sales Invoice", new, "outstanding_amount"), 0)
+				frappe.db.rollback(save_point="billing_order")
+				frappe.clear_document_cache("Clinic Account", self.one)
 
 	def test_failure_for_an_already_paid_invoice_is_stale(self):
 		now = int(time.time())
@@ -735,10 +753,89 @@ class TestSettingsAndHardening(BillingTestCase):
 		self.assertEqual(billing.charge_invoice(self.invoice), retry)  # still attempt 1
 		self.assertEqual(len(TestGateway.charges), 2)
 
+	def test_only_restartable_database_errors_are_retried(self):
+		import MySQLdb
+
+		for code, expected in ((1020, True), (1213, True), (1205, True), (1062, False)):
+			try:
+				try:
+					raise MySQLdb.OperationalError(code, "synthetic")
+				except MySQLdb.OperationalError as cause:
+					raise frappe.ValidationError("wrapped") from cause
+			except frappe.ValidationError as e:
+				with self.subTest(code=code):
+					self.assertEqual(webhook.retryable(e), expected)
+		self.assertFalse(webhook.retryable(WebhookRejected()))
+
 	def test_system_work_refused_in_a_signed_in_users_request(self):
 		with set_user(self.f.A.staff), patch.object(tenancy, "in_request", return_value=True):
 			with self.assertRaises(frappe.PermissionError):
 				billing.charge_invoice(self.invoice)
+
+
+class TestPaidUpAndOldDebt(BillingTestCase):
+	"""Re-review R2(b), S1, S2, S4."""
+
+	def settle_by_hand(self, invoice):
+		from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
+
+		entry = get_payment_entry("Sales Invoice", invoice)
+		entry.reference_no, entry.reference_date = "bank-transfer-1", today()
+		entry.insert()
+		entry.submit()
+
+	def test_daily_makes_a_clinic_paid_by_hand_active(self):
+		deliver(event(PAYMENT_FAILED, self.one, invoice=self.invoice))
+		grace_ends_on = frappe.get_doc("Clinic Account", self.one).grace_ends_on
+		with freeze_time(grace_ends_on), patch.object(lifecycle, "_commit"):
+			lifecycle.daily()
+		self.assertEqual(status(self.one), lifecycle.SUSPENDED)
+		self.settle_by_hand(self.invoice)  # no webhook arrives
+		billing.daily()
+		self.assertEqual(status(self.one), lifecycle.ACTIVE)
+
+	def test_daily_leaves_a_clinic_past_due_before_its_first_invoice(self):
+		fresh_account(self.one)  # Trial, no invoice yet
+		lifecycle.transition(self.one, lifecycle.PAST_DUE, "synthetic: trial ended", "Scheduler")
+		billing.daily()
+		self.assertEqual(status(self.one), lifecycle.PAST_DUE)
+
+	def test_daily_leaves_a_clinic_with_an_unpaid_invoice_past_due(self):
+		deliver(event(PAYMENT_FAILED, self.one, invoice=self.invoice))
+		billing.daily()
+		self.assertEqual(status(self.one), lifecycle.PAST_DUE)
+
+	def test_old_debt_of_a_cancelled_subscription_is_left_to_a_person(self):
+		debt = self.invoice  # unpaid when the clinic cancels
+		lifecycle.cancel(self.one, "synthetic: clinic cancelled", "Clinic")
+		with patch("frappe.enqueue"):
+			lifecycle.transition(self.one, lifecycle.ACTIVE, "synthetic: reactivated", "Platform Admin")
+		billing.setup_clinic(self.one)  # new Subscription: invoices this month at once
+		new = [r.name for r in invoices(self.one) if r.name != debt]
+		self.assertEqual(len(new), 1)
+		with patch("frappe.enqueue") as enqueue:
+			deliver(event(PAYMENT_METHOD_ATTACHED, self.one))
+		queued = [c.kwargs["invoice"] for c in enqueue.call_args_list if c.args[0].endswith("charge_invoice")]
+		self.assertEqual(queued, new)  # the old debt isn't charged automatically
+		self.assertIsNone(billing.charge_invoice(debt))
+		self.assertEqual(pay(self.one, new[0]), "Applied")
+		self.assertEqual(status(self.one), lifecycle.ACTIVE)  # the old debt doesn't block it
+
+	def test_cancel_after_grace_cant_be_turned_on_while_billing_is_enabled(self):
+		ss = frappe.get_doc("Subscription Settings")
+		ss.cancel_after_grace = 1
+		with self.assertRaises(frappe.ValidationError):
+			ss.save()
+
+	def test_money_received_but_not_booked_is_flagged_for_a_person(self):
+		title = "Clinic billing: a gateway payment needs a person"
+		before = frappe.db.count("Error Log", {"method": title})
+		self.assertEqual(
+			deliver(event(PAYMENT_SUCCEEDED, self.one, invoice=self.invoice, amount=1)), "Rejected"
+		)
+		self.assertEqual(frappe.db.count("Error Log", {"method": title}), before + 1)
+		self.assertEqual(deliver(event(PAYMENT_FAILED, self.one, invoice="ACC-SINV-NOPE")), "Rejected")
+		self.assertEqual(frappe.db.count("Error Log", {"method": title}), before + 1)  # failures: no money
 
 
 # --- US3: the Phase 2 path end to end -------------------------------------------------------------------
@@ -1065,6 +1162,58 @@ class TestWebhookChangesStatusEndToEnd(FrappeAPITestCase):
 		)
 		frappe.db.rollback()  # see what the request's connection committed
 		return response.status_code, (response.json or {}).get("message", {}).get("outcome")
+
+	def test_two_concurrent_successes_leave_the_clinic_active(self):
+		"""Re-review R2(a): two webhooks at once for two invoices, each on its own database
+		connection. Each locks the clinic and then reads the latest rows, so the second sees the
+		first's payment. (Connections are opened one at a time: Frappe's site set-up isn't
+		thread-safe; the webhooks themselves run together.)"""
+		import threading
+
+		fresh_account(self.company, "Active")
+		first = invoices(self.company)[0].name
+		second = second_invoice(first)
+		lifecycle.payment_failed(self.company, "synthetic: behind")
+		frappe.db.commit()
+		now = int(time.time())
+		site, opening, start = frappe.local.site, threading.Lock(), threading.Barrier(2)
+		results = {}
+		signed = {
+			invoice: TestGateway.signed(
+				event(PAYMENT_SUCCEEDED, self.company, invoice=invoice, created=now), SECRET
+			)
+			for invoice in (first, second)
+		}
+
+		def deliver_on_own_connection(invoice):
+			body, headers = signed[invoice]
+			try:
+				with opening:
+					frappe.init(site)
+					frappe.connect()
+				frappe.set_user("Guest")
+				start.wait(timeout=30)
+				results[invoice] = webhook.process_with_retry(body, headers)  # what receive() runs
+				frappe.db.commit()
+			except Exception:
+				import traceback
+
+				results[invoice] = traceback.format_exc()
+				if getattr(frappe.local, "db", None):
+					frappe.db.rollback()
+			finally:
+				frappe.destroy()
+
+		threads = [threading.Thread(target=deliver_on_own_connection, args=(i,)) for i in (first, second)]
+		for t in threads:
+			t.start()
+		for t in threads:
+			t.join(timeout=120)
+		self.assertEqual(results, {first: "Applied", second: "Applied"})
+		frappe.db.rollback()
+		self.assertEqual(status(self.company), lifecycle.ACTIVE)
+		for invoice in (first, second):
+			self.assertEqual(frappe.db.get_value("Sales Invoice", invoice, "outstanding_amount"), 0)
 
 	def test_failed_then_succeeded_through_real_requests(self):
 		self.assertEqual(

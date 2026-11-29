@@ -58,3 +58,9 @@ implementation.
 - [X] T023 Savepoint rollback drops after-commit jobs queued inside it; daily commits per clinic
 - [X] T024 Charge attempts count distinct failed payments; integer-only amounts; `queue_charge` skips non-billed clinics; gateway customer idempotency key
 - [X] T025 Tests: ordering on an unpaid invoice; a real Guest webhook request changes the clinic's status
+
+## Phase 7: Re-review of PR #6
+
+- [X] T026 R1: a failure is stale only if its own invoice is paid; times only pick the shown status; test of two invoices charged together
+- [X] T027 R2: locking reads after the locks; daily makes paid-up Past due/Suspended clinics Active (settled since `past_due_since`); test of two concurrent webhook requests
+- [X] T028 S1 unbooked money flagged in Error Log; S2 cancelled-Subscription debt left out of open invoices and charging; S3 TODO for #7; S4 Subscription Settings refuses `cancel_after_grace`

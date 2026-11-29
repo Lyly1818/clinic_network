@@ -34,6 +34,7 @@ INVOICE_FIELDS = (
 	"grand_total",
 	"outstanding_amount",
 	"currency",
+	"subscription",
 )
 
 
@@ -111,6 +112,13 @@ def refuse_platform_clinic(doc, method=None):
 		frappe.throw(_("The platform Company can't be a clinic."))
 
 
+def refuse_cancel_after_grace(doc, method=None):
+	"""Subscription Settings validate: while billing is on, ERPNext mustn't cancel an unpaid
+	Subscription by itself; the clinic's lifecycle decides."""
+	if cint(doc.get("cancel_after_grace")) and enabled():
+		frappe.throw(_("Cancel After Grace Period stays off while clinic billing is enabled."))
+
+
 # --- running ERPNext's accounting as the system ----------------------------------------------------
 
 
@@ -162,6 +170,9 @@ def on_lifecycle_event(event, method=None):
 		)
 
 
+# TODO(#7): switch to clinic_network.transaction.atomic once #7 is fixed and merged; it also
+# cleans up before_commit and the realtime log. _safely/_daily_step must then re-raise its
+# TransactionLost. Until then this touches Frappe's private CallbackManager._functions.
 @contextmanager
 def _savepoint(name: str):
 	"""A savepoint whose rollback also drops the after-commit jobs queued inside it. Frappe's
@@ -339,6 +350,58 @@ def daily() -> None:
 	):
 		if lifecycle.status_of(row.company) not in BILLED and _running(row.subscription):
 			_daily_step(row.company, _cancel_subscription, row.company)
+	unpaid_states = [lifecycle.PAST_DUE, lifecycle.SUSPENDED]
+	for company in frappe.get_all(
+		"Clinic Account", filters={"status": ["in", unpaid_states]}, pluck="company"
+	):
+		_daily_step(company, _reactivate_if_paid, company)
+
+
+def _reactivate_if_paid(company: str) -> None:
+	"""A Past due or Suspended clinic whose invoices were settled without a webhook (a payment
+	entered by hand, a credit note) is Active again. Only once its latest invoice was settled since
+	it fell behind: right after a trial ends, before its first invoice exists, it stays Past due."""
+	account = frappe.db.get_value(
+		"Clinic Account", company, ["status", "past_due_since"], as_dict=True, for_update=True
+	)
+	customer = frappe.db.get_value(PROFILE, company, "customer")
+	if not account or account.status not in (lifecycle.PAST_DUE, lifecycle.SUSPENDED) or not customer:
+		return
+	if _open_invoices(customer):
+		return
+	latest = frappe.get_all(
+		"Sales Invoice",
+		filters={
+			"customer": customer,
+			"company": settings().platform_company,
+			"docstatus": 1,
+			"is_return": 0,
+		},
+		pluck="name",
+		order_by="posting_date desc, creation desc",
+		limit=1,
+	)
+	settled_on = latest and _settled_on(latest[0])
+	if not settled_on or not account.past_due_since or getdate(settled_on) < getdate(account.past_due_since):
+		return
+	lifecycle.payment_succeeded(company, _("All platform invoices are paid (daily check)"))
+
+
+def _settled_on(invoice: str):
+	"""The day the invoice's last payment or credit was posted (ERPNext's Payment Ledger)."""
+	settled = frappe.get_all(
+		"Payment Ledger Entry",
+		filters={
+			"against_voucher_type": "Sales Invoice",
+			"against_voucher_no": invoice,
+			"voucher_no": ["!=", invoice],
+			"delinked": 0,
+		},
+		pluck="posting_date",
+		order_by="posting_date desc",
+		limit=1,
+	)
+	return settled[0] if settled else None
 
 
 def _repair_setup(company: str) -> None:
@@ -377,21 +440,43 @@ def queue_charge(doc, method=None):
 
 def _queue_unpaid(profile) -> None:
 	"""Charge the clinic's unpaid invoices again (a payment method was added). Only for a clinic
-	that is still billed: a cancelled clinic's old debt is a person's decision."""
+	that is still billed, and never a cancelled Subscription's old debt: a person decides that."""
 	if not profile.customer or lifecycle.status_of(profile.company) not in BILLED:
 		return
-	for invoice in frappe.get_all(
-		"Sales Invoice",
-		filters={
-			"customer": profile.customer,
-			"company": settings().platform_company,
-			"docstatus": 1,
-			"outstanding_amount": [">", 0],
-		},
-		pluck="name",
-		order_by="posting_date asc",
-	):
+	for invoice in _open_invoices(profile.customer):
 		frappe.enqueue("clinic_network.billing.charge_invoice", invoice=invoice, enqueue_after_commit=True)
+
+
+def _open_invoices(customer: str) -> list[str]:
+	"""The clinic's unpaid platform invoices it is billed for, oldest first, read with a locking
+	read (the latest committed rows, not the transaction's snapshot: a concurrent webhook may have
+	just paid one). Invoices of a cancelled Subscription are left out: that old debt is a person's
+	decision (decision (c)), so it neither blocks reactivation nor is charged automatically."""
+	si, sub = frappe.qb.DocType("Sales Invoice"), frappe.qb.DocType("Subscription")
+	rows = (
+		frappe.qb.from_(si)
+		.left_join(sub)
+		.on(sub.name == si.subscription)
+		.select(si.name)
+		.where(
+			(si.customer == customer)
+			& (si.company == settings().platform_company)
+			& (si.docstatus == 1)
+			& (si.outstanding_amount > 0)
+			& (sub.name.isnull() | (sub.status != "Cancelled"))
+		)
+		.orderby(si.posting_date)
+		.for_update()
+		.run(as_dict=True)
+	)
+	return [r.name for r in rows]
+
+
+def _of_cancelled_subscription(inv) -> bool:
+	return (
+		bool(inv.subscription)
+		and frappe.db.get_value("Subscription", inv.subscription, "status") == "Cancelled"
+	)
 
 
 def minor_units(amount) -> int:
@@ -415,6 +500,8 @@ def charge_invoice(invoice: str) -> str | None:
 			return None  # ensure_gateway_customer queues the unpaid invoices once the customer exists
 		if lifecycle.status_of(profile.company) not in BILLED:
 			return None  # cancelled or archived: never charged automatically
+		if _of_cancelled_subscription(inv):
+			return None  # a cancelled Subscription's old debt: a person decides
 		# One attempt per distinct failed gateway payment: a second failure event for the same
 		# charge doesn't open a new attempt (that would charge twice).
 		failed = frappe.get_all(
@@ -465,13 +552,27 @@ def apply_event(event: gateways.GatewayEvent, gateway: str) -> str:
 				if not profile_name:
 					outcome, detail, company = IGNORED, "Unknown gateway customer", None
 				else:
-					profile = frappe.get_doc(PROFILE, profile_name)
+					# Locking read: the latest committed profile, not this transaction's snapshot.
+					profile = frappe.get_doc(PROFILE, profile_name, for_update=True)
 					company = profile.company
 					outcome, detail = _apply(profile, event)
 				_record(gateway, event, company, outcome, detail)
+				if event.type == PAYMENT_SUCCEEDED and outcome in (REJECTED, IGNORED):
+					_flag_unbooked(gateway, event, company, outcome, detail)
 		except frappe.DuplicateEntryError:
 			return DUPLICATE
 	return outcome
+
+
+def _flag_unbooked(gateway: str, event, company: str | None, outcome: str, detail: str) -> None:
+	"""Money moved at the gateway but wasn't booked: a person must refund it or book it by hand."""
+	frappe.log_error(
+		title=_("Clinic billing: a gateway payment needs a person"),
+		message=(
+			f"{outcome}: {detail}\nclinic: {company}\ngateway: {gateway}\nevent: {event.id}\n"
+			f"payment: {event.payment}\ninvoice: {event.invoice}\namount: {event.amount} {event.currency}"
+		),
+	)
 
 
 def _apply(profile, event) -> tuple[str, str]:
@@ -490,20 +591,19 @@ def _apply(profile, event) -> tuple[str, str]:
 		refusal = _book_payment(inv, event)
 		if refusal:
 			return refusal
-	elif flt(inv.outstanding_amount) <= 0:
-		return STALE, "The invoice is already paid"
-	# Ordering (card A2): a failure older than the last payment event applied to this clinic, or
-	# at the same second as a success, is stale and can't move it to Past due. A success needs no
-	# ordering: it's booked, and the clinic is Active exactly when nothing is left unpaid, whatever
-	# order the events came in (two invoices paid in the same second must both count).
+	else:
+		# A failure counts unless its own invoice is paid by now (read under the lock): a stale
+		# "failed" after that invoice's "succeeded" can't move the clinic to Past due, while a
+		# real failure of another unpaid invoice always does, whatever the event times.
+		if flt(inv.outstanding_amount) <= 0:
+			return STALE, "The invoice is already paid"
+		if _of_cancelled_subscription(inv):
+			return IGNORED, "Old debt of a cancelled subscription; for a person"
+	# Event times only decide which result the profile shows as the last payment status.
 	key = (event.created, 1 if succeeded else 0)
-	last = (cint(profile.last_event_created), cint(profile.last_event_rank))
-	newer = not profile.last_event_id or key > last
-	if not succeeded and not newer:
-		return STALE, "Older than the last payment event applied to this clinic"
-	if newer:
+	if not profile.last_event_id or key > (cint(profile.last_event_created), cint(profile.last_event_rank)):
 		_remember(profile, *key, event.id, "Succeeded" if succeeded else "Failed")
-	if succeeded and _unpaid(profile.customer):
+	if succeeded and _open_invoices(profile.customer):
 		# Paying an old invoice while newer ones are open doesn't make the clinic Active (that
 		# would restart the grace period every month).
 		return APPLIED, "Other platform invoices are still unpaid; status unchanged"
@@ -520,22 +620,11 @@ def _apply(profile, event) -> tuple[str, str]:
 	return APPLIED, ""
 
 
-def _unpaid(customer: str) -> int:
-	return frappe.db.count(
-		"Sales Invoice",
-		{
-			"customer": customer,
-			"company": settings().platform_company,
-			"docstatus": 1,
-			"outstanding_amount": [">", 0],
-		},
-	)
-
-
 def _clinic_invoice(profile, name: str | None):
 	if not name:
 		return None
-	inv = frappe.db.get_value("Sales Invoice", name, INVOICE_FIELDS, as_dict=True)
+	# Locking read: a concurrent webhook may have just paid it.
+	inv = frappe.db.get_value("Sales Invoice", name, INVOICE_FIELDS, as_dict=True, for_update=True)
 	if (
 		not inv
 		or inv.docstatus != 1
