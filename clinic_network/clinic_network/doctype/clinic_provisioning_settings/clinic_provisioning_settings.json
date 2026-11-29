@@ -1,0 +1,98 @@
+{
+ "actions": [],
+ "creation": "2026-11-28 20:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "issingle": 1,
+ "field_order": [
+  "platform_domain",
+  "url_scheme",
+  "signup_enabled",
+  "default_country",
+  "column_break_1",
+  "verification_hours",
+  "domain_claim_days",
+  "reserved_slugs"
+ ],
+ "fields": [
+  {
+   "fieldname": "platform_domain",
+   "fieldtype": "Data",
+   "label": "Platform Domain",
+   "description": "Clinics get <slug>.<platform domain>; one wildcard DNS record and certificate cover them (spec 3.1)."
+  },
+  {
+   "fieldname": "url_scheme",
+   "fieldtype": "Select",
+   "label": "URL Scheme",
+   "options": "https\nhttp",
+   "default": "https",
+   "description": "http only for local benches."
+  },
+  {
+   "fieldname": "signup_enabled",
+   "fieldtype": "Check",
+   "label": "Self-Service Signup Enabled",
+   "default": "1"
+  },
+  {
+   "fieldname": "default_country",
+   "fieldtype": "Link",
+   "options": "Country",
+   "label": "Default Country",
+   "default": "United States"
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "verification_hours",
+   "fieldtype": "Int",
+   "label": "Confirmation Link Valid (Hours)",
+   "default": "24",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "domain_claim_days",
+   "fieldtype": "Int",
+   "label": "Unverified Custom Domains Removed After (Days)",
+   "default": "7",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "reserved_slugs",
+   "fieldtype": "Small Text",
+   "label": "More Reserved Addresses",
+   "description": "One per line, in addition to the built-in list (www, admin, api, ...)."
+  }
+ ],
+ "links": [],
+ "modified": "2026-11-28 20:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Clinic Provisioning Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "print": 1,
+   "email": 1
+  },
+  {
+   "role": "Platform Admin",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "print": 1,
+   "email": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

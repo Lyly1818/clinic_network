@@ -5,6 +5,7 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 
+from clinic_network import domains
 from clinic_network.tenancy import normalise_host
 
 
@@ -15,8 +16,8 @@ class ClinicDomain(Document):
 
 	def validate(self):
 		self.domain = normalise_host(self.domain)
-		if not self.domain or "." not in self.domain:
-			frappe.throw(_("Enter a host name such as clinic-a.example.com."))
+		# host name syntax, platform domain and reserved labels, company immutable (specs/003)
+		domains.validate_clinic_domain(self)
 		if self.is_primary and frappe.db.exists(
 			"Clinic Domain",
 			{"company": self.company, "is_primary": 1, "name": ["!=", self.name]},
