@@ -1,0 +1,21 @@
+{% extends "templates/web.html" %}
+
+{% block title %}{{ _("Your clinic's data") }}{% endblock %}
+
+{% block page_content %}
+<div class="clinic-export">
+	<h1>{{ _("Your clinic's data") }}</h1>
+	{% if banner %}
+	<div class="clinic-banner clinic-banner-{{ banner.kind }}">{{ banner.message }}</div>
+	{% if banner.days_left is not none %}
+	<p>{{ _("Days left: {0}").format(banner.days_left) }}</p>
+	{% endif %}
+	{% endif %}
+	{% if download_url %}
+	<p><a class="btn btn-primary" href="{{ download_url }}">{{ _("Download your clinic's export") }}</a></p>
+	{% elif is_staff %}
+	<p>{{ _("Your export is being prepared. Please contact support if it doesn't appear here.") }}</p>
+	{% endif %}
+	<p><a href="/logout">{{ _("Sign out") }}</a></p>
+</div>
+{% endblock %}

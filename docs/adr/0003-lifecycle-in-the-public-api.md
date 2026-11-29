@@ -46,3 +46,31 @@ clinic's subscription.
   Clinic Account (platform scope, which clinic members can't read anyway).
 - Until accepted, the generic enforcement treats `sign_started_notes` on its own; a clinical app
   that needs it waits for this ADR.
+
+## Amendment 1 (proposed, 005-suspension): enforcement needs no `api` change
+
+- **Status**: Proposed with `005-suspension`; `clinic_network.api` is still unchanged.
+
+Generic enforcement (`clinic_network/suspension.py`) now covers every capability, including
+`sign_started_notes`, without any public function. A clinical app takes part through hooks that
+name only its own functions, as `clinic_scope` and `clinic_modules` already do:
+
+```python
+clinic_modules = [{..., "appointment_doctypes": ["<its booking DocTypes>"]}]  # need create_appointments
+clinic_write_capability = {"<Note DocType>": "<app>.notes.write_capability"}
+# write_capability(doc, ptype) -> "sign_started_notes" | "write" | "create_appointments" | None
+```
+
+When a Suspended clinic saves a record of a classified DocType, enforcement asks the function
+which capability the write needs; `sign_started_notes` is accepted only for a record that already
+exists. The app decides what a "started note" is (an existing draft whose only change is the
+signature); enforcement decides whether the clinic may.
+
+What the hook can't do is let the app's UI *ask* before acting (hide "New session" or "Sign"
+buttons, explain why). `api.clinic_can()` / `api.clinic_status()` as proposed above remain the
+way to do that; this amendment doesn't change the proposal, and accepting it is still a person's
+decision. Until then a clinical app's UI learns of a refusal from the `ClinicLifecycleError`
+message (HTTP 403) and the Desk banner.
+
+The hook names and the capability names become part of the platform contract (the same
+versioning rule: renaming one is a major version).
