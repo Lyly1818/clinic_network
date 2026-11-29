@@ -8,7 +8,7 @@ into `lifecycle.payment_succeeded` / `payment_failed`. Contract: specs/004-billi
 Billing never edits a Clinic Account's lifecycle fields; it calls the lifecycle.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import frappe
 from frappe import _
@@ -184,16 +184,21 @@ def _savepoint(name: str):
 	try:
 		yield
 	except BaseException:
-		while len(queued) > mark:  # first: the rollback below fails if the transaction is gone
+		while len(queued) > mark:
 			queued.pop()
-		frappe.db.rollback(save_point=name)
+		# After a deadlock the server has rolled the whole transaction back and the savepoint is
+		# gone (1305): ignore that, so the original error (the deadlock) is what callers see and
+		# the webhook can retry it (as lifecycle._atomic does).
+		with suppress(Exception):
+			frappe.db.rollback(save_point=name)
 		raise
 
 
-# MariaDB errors after which the transaction (or the statement's work in it) can't be trusted:
-# record changed since the snapshot, lock wait timeout, deadlock (the server rolled the whole
-# transaction back), savepoint does not exist (it went with it).
-TRANSACTION_ENDED = frozenset({1020, 1205, 1213, 1305})
+# MariaDB errors after which the transaction is gone: a deadlock (the server rolled the whole
+# transaction back) and a savepoint that went with it. After a lock wait timeout (1205) or a
+# record changed since the snapshot (1020) only the statement failed; the savepoint rollback
+# copes, so those are logged like any other billing failure.
+TRANSACTION_ENDED = frozenset({1213, 1305})
 
 
 def db_error_code(error: BaseException | None) -> int | None:
@@ -598,18 +603,25 @@ def apply_event(event: gateways.GatewayEvent, gateway: str) -> str:
 def _flag_unbooked(gateway: str, event, company: str | None, outcome: str, detail: str) -> None:
 	"""Money moved at the gateway and a person must act: it wasn't booked (refund it or book it by
 	hand), or it was booked for a clinic it can't reactivate (refund it, or reactivate the clinic)."""
-	booked = bool(
-		event.payment
-		and frappe.db.exists(
-			"Payment Entry",
-			{"reference_no": event.payment, "docstatus": 1, "company": settings().platform_company},
-		)
+	entries = event.payment and frappe.get_all(
+		"Payment Entry",
+		filters={"reference_no": event.payment, "docstatus": 1, "company": settings().platform_company},
+		pluck="name",
 	)
+	if not entries:
+		booking = "not booked"
+	elif frappe.db.exists(
+		"Payment Entry Reference",
+		{"parent": ["in", entries], "reference_doctype": "Sales Invoice", "reference_name": event.invoice},
+	):
+		booking = "booked, clinic not reactivated"
+	else:
+		booking = "already booked against another invoice: possible double charge"
 	frappe.log_error(
 		title=_("Clinic billing: a gateway payment needs a person"),
 		message=(
 			f"{outcome}: {detail}\n"
-			f"{'booked, clinic not reactivated' if booked else 'not booked'}\n"
+			f"{booking}\n"
 			f"clinic: {company}\ngateway: {gateway}\nevent: {event.id}\n"
 			f"payment: {event.payment}\ninvoice: {event.invoice}\namount: {event.amount} {event.currency}"
 		),

@@ -678,6 +678,14 @@ class TestPaymentRules(BillingTestCase):
 		again = event(PAYMENT_SUCCEEDED, self.one, invoice=second_invoice(self.invoice))
 		again["data"]["payment"] = "pay_reused"  # same gateway payment, another invoice
 		self.assertEqual(deliver(again), "Rejected")
+		[message] = frappe.get_all(
+			"Error Log",
+			filters={"method": "Clinic billing: a gateway payment needs a person"},
+			pluck="error",
+			order_by="creation desc",
+			limit=1,
+		)
+		self.assertIn("already booked against another invoice", message)
 
 	def test_the_platform_company_cant_become_a_clinic(self):
 		with self.assertRaises(frappe.ValidationError):
@@ -816,6 +824,15 @@ class TestPaidUpAndOldDebt(BillingTestCase):
 
 		with self.assertRaises(MySQLdb.OperationalError):
 			billing._safely(deadlocked)
+
+	def test_a_lock_wait_timeout_in_a_listener_step_is_only_logged(self):
+		# Only the statement failed; the transaction (a clinic admin's cancel) goes on.
+		import MySQLdb
+
+		def timed_out():
+			raise MySQLdb.OperationalError(1205, "Lock wait timeout exceeded")
+
+		billing._safely(timed_out)
 
 	def test_lost_transaction_in_a_daily_step_doesnt_stop_the_other_clinics(self):
 		import MySQLdb
@@ -1247,6 +1264,7 @@ class TestWebhookChangesStatusEndToEnd(FrappeAPITestCase):
 			if len(calls) == 1:
 				frappe.db.after_commit.add(failed_attempts_job)  # work the failed attempt had queued
 				frappe.msgprint("synthetic message from the failed attempt")
+				frappe.db.sql("rollback")  # as the server does on a deadlock: the savepoint goes too
 				raise MySQLdb.OperationalError(1213, "Deadlock found when trying to get lock")
 			return real(*args, **kwargs)
 

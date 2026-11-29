@@ -158,7 +158,9 @@ Desk page `clinic-billing` shows these.
   Active through `lifecycle.payment_succeeded` (a payment booked by hand, no webhook). Right after a
   trial ends, before the first invoice exists, nothing happens.
 - Listener and daily steps never raise a billing failure, except when the database ended the
-  transaction (1020, 1205, 1213, 1305): a listener re-raises it (its caller's work is gone too);
+  transaction (1213 deadlock, 1305 its savepoint gone): a listener re-raises it (its caller's work
+  is gone too); after a lock wait timeout or a changed record only the statement failed, so it's
+  logged like any other billing failure;
   the daily job rolls back fully and goes on with the next clinic (each clinic commits on its own).
 - Open invoices leave out those of a cancelled Subscription: a cancelled clinic's old debt
   neither blocks its reactivation nor is charged automatically (a person decides).
@@ -170,7 +172,8 @@ Desk page `clinic-billing` shows these.
   **distinct** failed gateway payments recorded for the invoice, so a repeated failure event for one
   charge never opens a second charge.
 - Savepoints: billing's `_savepoint` also drops the `after_commit` jobs queued inside a rolled-back
-  step (Frappe's `rollback(save_point=...)` keeps them). The lifecycle's own savepoints have the
+  step, and if the savepoint itself is gone (after a deadlock) re-raises the original error, so the
+  webhook retries the deadlock (Frappe's `rollback(save_point=...)` keeps them). The lifecycle's own savepoints have the
   same gap (for the lifecycle's owner).
 - `create_customer` takes `idempotency_key="customer:<company>"`.
 
