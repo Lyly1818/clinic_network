@@ -20,6 +20,12 @@ SIGNUP = "/api/method/clinic_network.provisioning.signup"
 VERIFY = "/api/method/clinic_network.provisioning.verify_signup"
 
 
+def without_built_assets():
+	"""CI installs with --skip-assets: no assets.json, and Frappe's page head then fails to render
+	any web page (get_assets_json() is None). The page logic under test doesn't depend on assets."""
+	return patch("frappe.utils.get_assets_json", return_value={})
+
+
 def clear_rate_limits():
 	frappe.cache.delete_keys("rl:clinic_network.provisioning")
 
@@ -101,16 +107,21 @@ class TestSignupEndToEnd(EndToEndCase):
 		self.assertEqual(statuses[-1], 429)
 
 	def test_signup_pages_exist_on_the_platform_host_only(self):
-		response = self.request("get", "/clinic-signup", PLATFORM_DOMAIN)
+		with without_built_assets():
+			response = self.request("get", "/clinic-signup", PLATFORM_DOMAIN)
 		self.assertEqual(response.status_code, 200)
 		self.assertIn(f".{PLATFORM_DOMAIN}", response.get_data(as_text=True))
 		self.assertEqual(self.request("get", "/clinic-signup", self.f.A.domain).status_code, 404)
 		self.assertEqual(self.request("get", "/clinic-signup-verify", self.f.A.domain).status_code, 404)
 
 	def test_confirmation_page_never_echoes_markup(self):
-		response = self.request(
-			"get", "/clinic-signup-verify", PLATFORM_DOMAIN, query_string={"token": '"><script>x()</script>'}
-		)
+		with without_built_assets():
+			response = self.request(
+				"get",
+				"/clinic-signup-verify",
+				PLATFORM_DOMAIN,
+				query_string={"token": '"><script>x()</script>'},
+			)
 		self.assertEqual(response.status_code, 200)
 		self.assertNotIn("<script>x()", response.get_data(as_text=True))
 
