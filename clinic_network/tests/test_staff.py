@@ -78,6 +78,12 @@ def make_staff_clinic(key: str) -> frappe._dict:
 	)
 
 
+def masked(email: str) -> str:
+	"""How audit rows name an invitee: the invite outlives nothing, the audit row outlives the invite."""
+	local, domain = email.split("@", 1)
+	return f"{local[0]}***@{domain}"
+
+
 def new_email(prefix: str = "invitee") -> str:
 	return f"{prefix}-{frappe.generate_hash(length=8).lower()}@invited.example"
 
@@ -406,11 +412,33 @@ class TestInvite(StaffCase):
 			self.invite()
 		self.invite(admin=self.T.admin)  # another clinic has its own limit
 
-	def test_invite_emails_per_address_are_capped(self):
+	def test_invite_emails_are_capped_per_clinic_and_address(self):
 		email = new_email()
-		results = [self.invite(email, admin=admin) for admin in (self.S.admin, self.T.admin) * 3]
+		results = [self.invite(email) for _ in range(staff.MAILS_PER_ADDRESS + 1)]
 		self.assertEqual(len(self.box.to(email)), staff.MAILS_PER_ADDRESS)
 		self.assertEqual({r["status"] for r in results}, {"Pending"})
+		self.invite(email, admin=self.T.admin)  # another clinic can't use up this clinic's cap
+		self.assertEqual(len(self.box.to(email)), staff.MAILS_PER_ADDRESS + 1)
+
+	def test_past_the_cap_the_link_already_sent_keeps_working(self):
+		email = new_email()
+		for _ in range(staff.MAILS_PER_ADDRESS):
+			name = self.invite(email)["name"]
+		token = self.box.token_for(email)
+		self.invite(email)  # nothing sent: the token must not change
+		with set_user(self.S.admin):
+			staff.resend_invite(name)
+		self.assertEqual(len(self.box.to(email)), staff.MAILS_PER_ADDRESS)
+		self.accept(token)
+		self.assertTrue(frappe.db.exists("User", email))
+
+	def test_a_site_wide_ceiling_per_address(self):
+		email = new_email()
+		with patch.object(staff, "MAILS_PER_ADDRESS_SITE", 2):
+			self.invite(email, admin=self.S.admin)
+			self.invite(email, admin=self.T.admin)
+			self.invite(email, admin=self.S.admin)
+		self.assertEqual(len(self.box.to(email)), 2)
 
 
 class TestAccept(StaffCase):
@@ -574,7 +602,9 @@ class TestInvitesOfFormerAdmins(StaffCase):
 			staff.deactivate(second)
 		self.assertEqual(frappe.db.get_value(INVITE, name, ["status", "token_hash"]), ("Revoked", None))
 		self.assertEqual(frappe.db.get_value(INVITE, other, "status"), "Pending")
-		self.assertIn(f"Invite to {email} revoked: its sender {second} was deactivated", self.audit_reasons())
+		self.assertIn(
+			f"Invite to {masked(email)} revoked: its sender {second} was deactivated", self.audit_reasons()
+		)
 		self.assert_refused_link(token)
 		self.assertFalse(frappe.db.exists("User", email))
 
@@ -584,7 +614,7 @@ class TestInvitesOfFormerAdmins(StaffCase):
 			staff.set_roles(second, ["Physician"])
 		self.assertEqual(frappe.db.get_value(INVITE, name, "status"), "Revoked")
 		self.assertIn(
-			f"Invite to {email} revoked: its sender {second} is no longer a Clinic Admin",
+			f"Invite to {masked(email)} revoked: its sender {second} is no longer a Clinic Admin",
 			self.audit_reasons(),
 		)
 		self.assert_refused_link(token)
@@ -691,6 +721,121 @@ class TestRoleProfiles(StaffCase):
 		self.assertNotIn("Nursing User", frappe.get_roles(user))
 
 
+class TestMemberAccounts(StaffCase):
+	"""A member's own User document can't be shared, and only the member or an unrestricted user can
+	re-enable it or set its password (review #17, important finding 1)."""
+
+	def test_a_members_account_cant_be_shared(self):
+		member, colleague = self.make_member(), self.make_member()
+		with set_user(member):
+			for kwargs in ({"user": colleague, "write": 1}, {"everyone": 1, "read": 1}):
+				with self.subTest(**kwargs), self.assertRaises(frappe.PermissionError):
+					frappe.share.add("User", member, **kwargs)
+		self.assertEqual(
+			frappe.get_all("DocShare", filters={"share_doctype": "User", "share_name": member}, pluck="user"),
+			[member],  # the self-share Frappe makes on every save
+		)
+		frappe.get_doc("User", member).save()  # the self-share still works
+
+	def test_deactivation_removes_shares_and_api_keys(self):
+		from frappe.core.doctype.user.user import generate_keys
+		from frappe.utils.password import get_decrypted_password
+
+		member, colleague = self.make_member(), self.make_member()
+		frappe.share.add("User", member, colleague, write=1)  # made before this guard, say
+		generate_keys(member)
+		with set_user(self.S.admin):
+			staff.deactivate(member)
+		self.assertEqual(
+			frappe.get_all("DocShare", filters={"share_doctype": "User", "share_name": member}, pluck="user"),
+			[member],
+		)
+		self.assertFalse(frappe.db.get_value("User", member, "api_key"))
+		self.assertFalse(get_decrypted_password("User", member, "api_secret", raise_exception=False))
+
+	def test_only_the_member_or_an_unrestricted_user_reenables_or_sets_a_password(self):
+		import frappe.client
+		from frappe.core.doctype.user.user import change_password
+
+		member, colleague = self.make_member(), self.make_member()
+		frappe.share.add("User", member, colleague, write=1)  # a share from before the guard
+		with set_user(colleague), self.assertRaises(frappe.PermissionError):
+			change_password(member, "Another-Synthetic-Pass-9!")  # while the member is active
+		with set_user(member):
+			change_password(member, "Own-Synthetic-Pass-9!")  # their own: fine
+		frappe.db.set_value("User", member, "enabled", 0)  # deactivated outside staff.py, keeping the share
+		frappe.share.add("User", member, colleague, write=1)
+		with set_user(colleague):
+			with self.assertRaises(frappe.PermissionError):
+				frappe.client.set_value("User", member, "enabled", 1)
+			with self.assertRaises(frappe.PermissionError):
+				change_password(member, "Another-Synthetic-Pass-9!")
+		self.assertFalse(frappe.db.get_value("User", member, "enabled"))
+		with set_user(self.S.admin), self.assertRaises(frappe.PermissionError):
+			frappe.client.set_value("User", member, "enabled", 1)
+		frappe.client.set_value("User", member, "enabled", 1)  # Administrator: unrestricted
+		self.assertTrue(frappe.db.get_value("User", member, "enabled"))
+
+
+class TestPrimaryContact(StaffCase):
+	"""The Clinic Account's primary contact keeps billing control: it can't be demoted or deactivated
+	through these endpoints, and is told of every admin change (review #17, medium finding 2)."""
+
+	def setUp(self):
+		super().setUp()
+		self.contact = self.make_member(roles=("Clinic Admin",))
+		frappe.db.set_value("Clinic Account", {"company": self.S.company}, "primary_contact", self.contact)
+
+	def alerts(self) -> list[str]:
+		return frappe.get_all("Notification Log", filters={"for_user": self.contact}, pluck="subject")
+
+	def test_the_primary_contact_cant_be_demoted_or_deactivated(self):
+		with set_user(self.S.admin):
+			with self.assertRaises(frappe.ValidationError):
+				staff.deactivate(self.contact)
+			with self.assertRaises(frappe.ValidationError):
+				staff.set_roles(self.contact, ["Physician"])
+			staff.set_roles(self.contact, ["Clinic Admin", "Physician"])  # keeping Clinic Admin: fine
+		self.assertTrue(frappe.db.get_value("User", self.contact, "enabled"))
+		self.assertIn("Clinic Admin", frappe.get_roles(self.contact))
+
+	def test_the_primary_contact_is_told_of_admin_changes(self):
+		member = self.make_member()
+		other_admin = self.make_member(roles=("Clinic Admin",))
+		email = new_email()
+		before = len(self.alerts())
+		self.invite(email, roles=("Clinic Admin",))
+		with set_user(self.S.admin):
+			staff.set_roles(member, ["Clinic Admin"])
+			staff.deactivate(other_admin)
+		self.accept(self.box.token_for(email))
+		self.assertEqual(len(self.alerts()) - before, 4)
+		self.invite(roles=("Physician",))  # not an admin change
+		self.assertEqual(len(self.alerts()) - before, 4)
+
+
+class TestPlatformRolesAreNotStaff(StaffCase):
+	def test_holders_of_platform_roles_are_neither_members_nor_admins(self):
+		odd = self.make_member(roles=("Clinic Admin",))
+		frappe.get_doc("User", odd).add_roles("Platform Admin")
+		with set_user(self.S.admin):
+			with self.assertRaises(frappe.DoesNotExistError):
+				staff.set_roles(odd, ["Physician"])
+			with self.assertRaises(frappe.ValidationError):
+				staff.set_roles(self.S.admin, ["Physician"])  # odd doesn't count as a remaining admin
+
+
+class TestInviteEmails(StaffCase):
+	def test_an_unusual_inviter_name_isnt_put_in_the_email(self):
+		frappe.db.set_value(
+			"User", self.S.admin, {"first_name": "Visit", "last_name": "https://evil.example now"}
+		)
+		email = new_email()
+		self.invite(email)
+		(mail,) = self.box.to(email)
+		self.assertNotIn("evil.example", mail["message"])
+
+
 class TestAudit(StaffCase):
 	def test_each_change_is_audited_in_the_clinics_log(self):
 		email = new_email()
@@ -706,15 +851,15 @@ class TestAudit(StaffCase):
 			staff.revoke_invite(revoked)
 		rows = frappe.get_all(
 			AUDIT,
-			filters={"action": "staff", "reason": ["like", f"%{email}%"]},
+			filters={"action": "staff", "reference_name": ["in", [name, email]]},
 			fields=["company", "user", "reference_doctype", "reference_name", "reason"],
 			order_by="creation asc",
 		)
 		self.assertEqual(
 			[(r.user, r.reference_doctype, r.reason) for r in rows],
 			[
-				(self.S.admin, INVITE, f"Invited {email} as Physician"),
-				(self.S.admin, INVITE, f"Invite to {email} sent again as Physician"),
+				(self.S.admin, INVITE, f"Invited {masked(email)} as Physician"),
+				(self.S.admin, INVITE, f"Invite to {masked(email)} sent again as Physician"),
 				("Guest", "User", f"Invitation accepted by {email} as Physician"),
 				(self.S.admin, "User", f"Roles of {email}: Physician -> Nursing User"),
 				(self.S.admin, "User", f"Deactivated {email}"),
@@ -729,7 +874,17 @@ class TestAudit(StaffCase):
 
 	def test_an_existing_accounts_invite_is_audited_like_any_other(self):
 		self.invite(self.T.member)
-		self.assertIn(f"Invited {self.T.member} as Physician", self.audit_reasons())
+		self.assertIn(f"Invited {masked(self.T.member)} as Physician", self.audit_reasons())
+
+	def test_audit_rows_dont_keep_an_invitees_address(self):
+		"""The invite row is deleted 30 days after it expires; the append-only audit row stays."""
+		email = new_email()
+		name = self.invite(email)["name"]
+		with set_user(self.S.admin):
+			staff.revoke_invite(name)
+		reasons = frappe.get_all(AUDIT, filters={"reference_name": name}, pluck="reason")
+		self.assertEqual(len(reasons), 2)
+		self.assertFalse([r for r in reasons if email in r])
 
 	def test_refused_changes_leave_no_row(self):
 		before = len(self.audit_reasons())
@@ -842,6 +997,22 @@ class TestStaffEndToEnd(EndToEndCase):
 		self.assertEqual(self.login(email, PLATFORM_DOMAIN).status_code, 401)
 		response = self.request("post", ACTIVATE_PATH, self.S.host, json={"token": token})
 		self.assertEqual(response.status_code, 417)  # used
+
+	def test_the_clinic_account_row_is_really_locked(self):
+		"""The call-order test can't show the lock is held; a second connection can (review #17)."""
+		lock = {"company": self.S.company}
+		staff._lock_clinic(self.S.company)
+		try:
+			with self.secondary_connection():
+				with self.assertRaises(Exception) as caught:  # NOWAIT on a row the first one holds
+					frappe.db.get_value("Clinic Account", lock, "name", for_update=True, wait=False)
+				self.assertTrue(frappe.db.is_timedout(caught.exception), caught.exception)
+				frappe.db.rollback()
+		finally:
+			frappe.db.rollback()
+		with self.secondary_connection():  # released with the first connection's transaction
+			self.assertTrue(frappe.db.get_value("Clinic Account", lock, "name", for_update=True, wait=False))
+			frappe.db.rollback()
 
 	def test_staff_without_clinic_admin_cant_invite(self):
 		member = self.sid(self.S.member, self.S.host)
