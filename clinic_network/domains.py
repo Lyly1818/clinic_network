@@ -1,42 +1,55 @@
 """Clinic domains: platform subdomains and clinics' own domains (spec 3.1, 12 Phase 2;
 specs/003-provisioning/contracts/provisioning.md).
 
-A clinic admin adds a domain, publishes a TXT record and the platform verifies it, requests a
-certificate through the TLS adapter (`clinic_tls_issuer` hook) and, once TLS is active, makes it
-the clinic's primary domain. Resolution of hosts to clinics stays in tenancy.py.
+A clinic admin claims a domain (Clinic Domain Claim) and publishes a TXT record. The first clinic
+whose record verifies gets the Clinic Domain; the platform then requests a certificate through the
+TLS adapter (`clinic_tls_issuer` hook) and, once TLS is active, makes it the clinic's primary
+domain. Verified domains are re-checked daily. Resolution of hosts to clinics stays in tenancy.py.
 """
 
 import hashlib
 import hmac
 import ipaddress
 import re
+import time
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, cint, get_datetime, now_datetime
+from frappe.rate_limiter import rate_limit
+from frappe.utils import add_days, add_to_date, cint, get_datetime, now_datetime
 
 from clinic_network import api, crypto, lifecycle, tenancy
 
 SETTINGS = "Clinic Provisioning Settings"
+CLAIM = "Clinic Domain Claim"
 CLINIC_ADMIN = "Clinic Admin"
 PLATFORM_ADMIN_ROLES = ("Platform Admin", "System Manager")
 TXT_PREFIX = "_clinic-verify."
 TOKEN_PREFIX = "clinic-verify="
 TLS_PENDING, TLS_ACTIVE, TLS_FAILED = "Pending", "Active", "Failed"
 TLS_STATUSES = (TLS_PENDING, TLS_ACTIVE, TLS_FAILED)
+CLAIM_PENDING, CLAIM_VERIFIED = "Pending", "Verified"
 
-# Labels a clinic can't take as <label>.<platform domain> (operations, mail, auth, look-alikes).
+PENDING_CLAIMS_PER_CLINIC = 5
+CHECKS_PER_HOUR = 30  # check_domain, per user
+JOB_BUDGET_SECONDS = 240  # hourly job; the rest waits for the next run (oldest checked first)
+RECHECK_FAILURES = 3  # a verified domain is withdrawn after this many failed daily re-checks...
+RECHECK_GRACE_HOURS = 72  # ...spanning at least this long
+
+# Labels a clinic can't take as <label>.<platform domain>: operations, mail and autoconfiguration
+# names (mta-sts, autodiscover, wpad, ...), auth and payment look-alikes.
 RESERVED_SLUGS = frozenset(
 	"""
 	about abuse account accounts admin administrator api app apps assets auth autoconfig autodiscover
-	billing blog cdn clinic clinics cpanel dashboard demo desk dev directory dns docs email files ftp
-	help home hostmaster imap info login logout mail mx ns ns1 ns2 portal postmaster platform pop pop3
-	private public root security signup sign-up smtp ssl static status staging support system test
-	webmail webmaster www www1 www2
+	billing blog cdn clinic clinics cpanel dashboard demo desk dev directory dns docs email
+	enterpriseenrollment enterpriseregistration files ftp help home hostmaster id imap info isatap
+	localhost login logout lyncdiscover m mail mta-sts mx ns ns1 ns2 oauth openpgpkey pay payments
+	platform pop pop3 portal postmaster private public root security signup sign-up sip smtp sso ssl
+	staging static status support system test web webmail webmaster wpad www www1 www2
 	""".split()
 )
 
-_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
+_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
 
 
 # --- host names ------------------------------------------------------------------------------------
@@ -56,10 +69,11 @@ def is_hostname(domain: str) -> bool:
 	except ValueError:
 		pass
 	labels = domain.split(".")
-	return all(_LABEL.match(label) for label in labels) and not labels[-1].isdigit()
+	return all(_LABEL.fullmatch(label) for label in labels) and not labels[-1].isdigit()
 
 
 def validate_hostname(domain: str) -> None:
+	# The message never repeats the input: it may be markup, and messages render as HTML.
 	if not is_hostname(domain):
 		frappe.throw(_("Enter a host name such as www.your-clinic.com."))
 
@@ -72,9 +86,14 @@ def platform_domain() -> str:
 	return normalise(settings().platform_domain or "")
 
 
+def brand_names() -> list[str]:
+	return [line.strip() for line in (settings().brand_names or "").splitlines() if line.strip()]
+
+
 def is_reserved(label: str) -> bool:
 	extra = {line.strip().lower() for line in (settings().reserved_slugs or "").splitlines() if line.strip()}
-	return label in RESERVED_SLUGS or label in extra
+	brands = {re.sub(r"[^a-z0-9-]", "", brand.lower()) for brand in brand_names()}
+	return label in RESERVED_SLUGS or label in extra or label in brands
 
 
 def platform_label(domain: str) -> str | None:
@@ -92,7 +111,8 @@ def validate_clinic_domain(doc) -> None:
 	if base and doc.domain == base:
 		frappe.throw(_("The platform's own domain can't belong to a clinic."))
 	label = platform_label(doc.domain)
-	if label is not None and is_reserved(label):
+	# on insert only: a label reserved later mustn't break saving an existing clinic's domain
+	if doc.is_new() and label is not None and is_reserved(label):
 		frappe.throw(_("{0} is reserved.").format(doc.domain))
 	if not doc.is_new() and doc.has_value_changed("company"):
 		frappe.throw(_("A domain can't move to another clinic."))
@@ -127,21 +147,45 @@ def txt_records(name: str) -> list[str]:
 	return [b"".join(r.strings).decode(errors="replace") for r in answers]
 
 
-def verify(doc) -> bool:
-	"""Mark the domain verified if its TXT record holds the clinic's token; then request TLS."""
-	if doc.dns_verified:
+def _record_published(company: str, domain: str) -> bool:
+	expected = verification_token(company, domain)
+	return expected in {value.strip() for value in txt_records(txt_name(domain))}
+
+
+def verify_claim(claim) -> bool:
+	"""Check a pending claim's TXT record. The first clinic to verify gets the Clinic Domain; the
+	other clinics' pending claims on it are removed."""
+	if claim.status == CLAIM_VERIFIED:
 		return True
-	expected = verification_token(doc.company, doc.domain)
-	if expected not in {value.strip() for value in txt_records(txt_name(doc.domain))}:
+	claim.last_checked_on = now_datetime()
+	if not _record_published(claim.company, claim.domain):
+		_save(claim)
 		return False
-	doc.dns_verified = 1
-	doc.tls_status = TLS_PENDING
-	_save(doc)
+	if frappe.db.exists("Clinic Domain", claim.domain):
+		frappe.throw(_("{0} is already in use.").format(claim.domain))
+	domain = frappe.get_doc(
+		{
+			"doctype": "Clinic Domain",
+			"domain": claim.domain,
+			"company": claim.company,
+			"is_primary": 0,
+			"dns_verified": 1,
+			"tls_status": TLS_PENDING,
+		}
+	)
+	# The TXT record proves the clinic controls the domain; the name is unique, so the first wins.
+	domain.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	claim.update({"status": CLAIM_VERIFIED, "failures": 0, "failing_since": None})
+	_save(claim)
+	for other in frappe.get_all(
+		CLAIM, filters={"domain": claim.domain, "name": ["!=", claim.name]}, pluck="name"
+	):
+		_delete(CLAIM, other)
 	frappe.enqueue(
 		"clinic_network.domains.request_certificate",
-		domain=doc.domain,
+		domain=claim.domain,
 		enqueue_after_commit=True,
-		job_id=f"clinic-tls-{doc.domain}",
+		job_id=f"clinic-tls-{claim.domain}",
 		deduplicate=True,
 	)
 	return True
@@ -163,23 +207,42 @@ def _require_write(company: str) -> None:
 		frappe.throw(_("The clinic can't change its domains in its current status."), frappe.PermissionError)
 
 
-def _own_domain(domain: str, company: str):
+def _not_found():
+	frappe.throw(_("Domain not found."), frappe.DoesNotExistError)
+
+
+def _own(domain: str, company: str):
+	"""(claim or None, Clinic Domain or None) of the clinic for `domain`; not found otherwise."""
 	domain = normalise(domain)
-	if not domain or frappe.db.get_value("Clinic Domain", domain, "company") != company:
-		frappe.throw(_("Domain {0} not found.").format(domain), frappe.DoesNotExistError)
-	return frappe.get_doc("Clinic Domain", domain)
+	validate_hostname(domain)
+	claim = frappe.db.get_value(CLAIM, {"company": company, "domain": domain}, "name")
+	verified = frappe.db.get_value("Clinic Domain", {"name": domain, "company": company}, "name")
+	if not claim and not verified:
+		_not_found()
+	return (
+		frappe.get_doc(CLAIM, claim) if claim else None,
+		frappe.get_doc("Clinic Domain", verified) if verified else None,
+	)
 
 
-def _describe(doc) -> dict:
-	info = {
+def _describe_domain(doc) -> dict:
+	return {
 		"domain": doc.domain,
 		"is_primary": doc.is_primary,
 		"dns_verified": doc.dns_verified,
 		"tls_status": doc.tls_status,
 	}
-	if not doc.dns_verified:
-		info.update(txt_name=txt_name(doc.domain), txt_value=verification_token(doc.company, doc.domain))
-	return info
+
+
+def _describe_claim(claim) -> dict:
+	return {
+		"domain": claim.domain,
+		"is_primary": 0,
+		"dns_verified": 0,
+		"tls_status": TLS_PENDING,
+		"txt_name": txt_name(claim.domain),
+		"txt_value": verification_token(claim.company, claim.domain),
+	}
 
 
 @frappe.whitelist(methods=["POST"])
@@ -193,47 +256,53 @@ def add_domain(domain: str) -> dict:
 		frappe.throw(_("Addresses under {0} are given at signup.").format(base))
 	if frappe.db.exists("Clinic Domain", domain):
 		frappe.throw(_("{0} is already in use.").format(domain))
-	doc = frappe.get_doc(
-		{
-			"doctype": "Clinic Domain",
-			"domain": domain,
-			"company": company,
-			"is_primary": 0,
-			"dns_verified": 0,
-			"tls_status": TLS_PENDING,
-		}
-	)
-	# A clinic admin adds a platform record for their own clinic (company from current_clinic()).
-	doc.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
-	return _describe(doc)
+	if frappe.db.exists(CLAIM, {"company": company, "domain": domain}):
+		frappe.throw(_("{0} is already added; publish its TXT record and check it.").format(domain))
+	if frappe.db.count(CLAIM, {"company": company, "status": CLAIM_PENDING}) >= PENDING_CLAIMS_PER_CLINIC:
+		frappe.throw(_("Verify or remove a pending domain before adding another."))
+	claim = frappe.get_doc({"doctype": CLAIM, "company": company, "domain": domain, "status": CLAIM_PENDING})
+	# A clinic admin claims a domain for their own clinic (company from current_clinic()).
+	claim.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	return _describe_claim(claim)
 
 
 @frappe.whitelist()
 def list_domains() -> list[dict]:
 	company = _clinic_admin()
-	names = frappe.get_all(
+	domains = frappe.get_all(
 		"Clinic Domain", filters={"company": company}, pluck="name", order_by="is_primary desc, name asc"
 	)
-	return [_describe(frappe.get_doc("Clinic Domain", name)) for name in names]
+	pending = frappe.get_all(
+		CLAIM, filters={"company": company, "status": CLAIM_PENDING}, pluck="name", order_by="domain asc"
+	)
+	return [_describe_domain(frappe.get_doc("Clinic Domain", name)) for name in domains] + [
+		_describe_claim(frappe.get_doc(CLAIM, name)) for name in pending
+	]
 
 
 @frappe.whitelist(methods=["POST"])
+@rate_limit(limit=CHECKS_PER_HOUR, seconds=60 * 60, user_based=True)
 def check_domain(domain: str) -> dict:
 	company = _clinic_admin()
-	doc = _own_domain(domain, company)
-	verify(doc)
-	return _describe(doc)
+	_require_write(company)
+	claim, verified = _own(domain, company)
+	if claim and claim.status == CLAIM_PENDING:
+		verify_claim(claim)
+		verified = frappe.get_doc("Clinic Domain", claim.domain) if claim.status == CLAIM_VERIFIED else None
+	return _describe_domain(verified) if verified else _describe_claim(claim)
 
 
 @frappe.whitelist(methods=["POST"])
 def remove_domain(domain: str) -> None:
 	company = _clinic_admin()
 	_require_write(company)
-	doc = _own_domain(domain, company)
-	if doc.is_primary or platform_label(doc.domain) is not None:
+	claim, verified = _own(domain, company)
+	if verified and (verified.is_primary or platform_label(verified.domain) is not None):
 		frappe.throw(_("The clinic's primary domain and its platform address can't be removed."))
-	# The clinic admin removes their own clinic's domain (checked above).
-	doc.delete(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	if verified:
+		_delete("Clinic Domain", verified.name)
+	if claim:
+		_delete(CLAIM, claim.name)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -241,8 +310,10 @@ def set_tls_status(domain: str, status: str) -> None:
 	"""Platform Admin: record a certificate installed by hand (the default issuer's path)."""
 	frappe.only_for(PLATFORM_ADMIN_ROLES)
 	if status not in TLS_STATUSES:
-		frappe.throw(_("Unknown TLS status {0}").format(status))
-	doc = frappe.get_doc("Clinic Domain", normalise(domain))
+		frappe.throw(_("Unknown TLS status."))
+	domain = normalise(domain)
+	validate_hostname(domain)
+	doc = frappe.get_doc("Clinic Domain", domain)
 	if status == TLS_ACTIVE and not doc.dns_verified:
 		frappe.throw(_("Verify the domain's DNS first."))
 	_record_tls(doc, status)
@@ -295,47 +366,118 @@ def request_certificate(domain: str) -> None:
 		)
 
 
-def _record_tls(doc, status: str) -> None:
-	"""Active makes the domain the clinic's primary (spec 3.1)."""
-	if status == TLS_ACTIVE and not doc.is_primary:
-		for name in frappe.get_all(
-			"Clinic Domain",
-			filters={"company": doc.company, "is_primary": 1, "name": ["!=", doc.name]},
-			pluck="name",
-		):
-			previous = frappe.get_doc("Clinic Domain", name)
-			previous.is_primary = 0
-			_save(previous)
-		doc.is_primary = 1
-	doc.tls_status = status
+def _make_primary(doc) -> None:
+	for name in frappe.get_all(
+		"Clinic Domain",
+		filters={"company": doc.company, "is_primary": 1, "name": ["!=", doc.name]},
+		pluck="name",
+	):
+		previous = frappe.get_doc("Clinic Domain", name)
+		previous.is_primary = 0
+		_save(previous)
+	doc.is_primary = 1
 	_save(doc)
 
 
-# --- hourly job ------------------------------------------------------------------------------------
+def _record_tls(doc, status: str) -> None:
+	"""Active makes the domain the clinic's primary (spec 3.1)."""
+	doc.tls_status = status
+	if status == TLS_ACTIVE and not doc.is_primary:
+		_make_primary(doc)
+	else:
+		_save(doc)
+
+
+# --- scheduled jobs --------------------------------------------------------------------------------
 
 
 def verify_pending() -> None:
-	"""Check unverified custom domains; remove claims older than domain_claim_days so nobody can
-	squat a domain they can't verify. Each domain is committed on its own."""
+	"""Hourly: check pending claims, oldest check first, within JOB_BUDGET_SECONDS; remove claims
+	older than domain_claim_days. Each claim is committed on its own."""
+	started = time.monotonic()
 	cutoff = add_days(now_datetime(), -(cint(settings().domain_claim_days) or 7))
-	for row in frappe.get_all("Clinic Domain", filters={"dns_verified": 0}, fields=["name", "creation"]):
-		if platform_label(row.name) is not None:
-			continue  # platform subdomains are provisioned verified; a person handles any other
-		savepoint = f"clinic_domain_{frappe.generate_hash(length=10)}"
-		frappe.db.savepoint(savepoint)
-		try:
-			if get_datetime(row.creation) < cutoff:
-				frappe.delete_doc("Clinic Domain", row.name)
-			else:
-				verify(frappe.get_doc("Clinic Domain", row.name))
-		except Exception:
-			frappe.db.rollback(save_point=savepoint)
-			frappe.log_error(
-				title=f"Clinic domain: check failed for {row.name}",
-				reference_doctype="Clinic Domain",
-				reference_name=row.name,
-			)
-		_commit()
+	claims = frappe.get_all(
+		CLAIM,
+		filters={"status": CLAIM_PENDING},
+		fields=["name", "creation"],
+		order_by="last_checked_on asc, creation asc",
+	)
+	for row in claims:
+		if time.monotonic() - started > JOB_BUDGET_SECONDS:
+			break
+		if get_datetime(row.creation) < cutoff:
+			_isolated(row.name, _delete, CLAIM, row.name)
+		else:
+			_isolated(row.name, lambda name: verify_claim(frappe.get_doc(CLAIM, name)), row.name)
+
+
+def recheck_verified() -> None:
+	"""Daily: a verified custom domain whose TXT record is gone RECHECK_FAILURES times over at least
+	RECHECK_GRACE_HOURS is withdrawn (ownership can lapse); the platform subdomain becomes primary
+	again and the clinic is told."""
+	started = time.monotonic()
+	for name in frappe.get_all(
+		CLAIM, filters={"status": CLAIM_VERIFIED}, pluck="name", order_by="last_checked_on asc"
+	):
+		if time.monotonic() - started > JOB_BUDGET_SECONDS:
+			break
+		_isolated(name, _recheck, name)
+
+
+def _recheck(name: str) -> None:
+	claim = frappe.get_doc(CLAIM, name)
+	now = now_datetime()
+	claim.last_checked_on = now
+	if _record_published(claim.company, claim.domain):
+		claim.update({"failures": 0, "failing_since": None})
+		_save(claim)
+		return
+	claim.failures = cint(claim.failures) + 1
+	claim.failing_since = claim.failing_since or now
+	grace_over = get_datetime(claim.failing_since) <= add_to_date(now, hours=-RECHECK_GRACE_HOURS)
+	if claim.failures < RECHECK_FAILURES or not grace_over:
+		_save(claim)
+		return
+	_withdraw(claim)
+
+
+def _withdraw(claim) -> None:
+	if frappe.db.exists("Clinic Domain", {"name": claim.domain, "company": claim.company}):
+		was_primary = frappe.db.get_value("Clinic Domain", claim.domain, "is_primary")
+		_delete("Clinic Domain", claim.domain)
+		if was_primary and (subdomain := _platform_subdomain(claim.company)):
+			_make_primary(frappe.get_doc("Clinic Domain", subdomain))
+	_delete(CLAIM, claim.name)
+	notify_clinic_admins(
+		claim.company,
+		_("{0} was removed from your clinic: its verification record is no longer published.").format(
+			claim.domain
+		),
+	)
+
+
+def _platform_subdomain(company: str) -> str | None:
+	"""The clinic's platform subdomain, or (a clinic set up by hand) its oldest other verified domain."""
+	names = frappe.get_all(
+		"Clinic Domain",
+		filters={"company": company, "dns_verified": 1},
+		pluck="name",
+		order_by="creation asc",
+	)
+	return next((n for n in names if platform_label(n) is not None), names[0] if names else None)
+
+
+def _isolated(name: str, fn, *args) -> None:
+	savepoint = f"clinic_domain_{frappe.generate_hash(length=10)}"
+	frappe.db.savepoint(savepoint)
+	try:
+		fn(*args)
+	except Exception:
+		frappe.db.rollback(save_point=savepoint)
+		frappe.log_error(
+			title=f"Clinic domain: check failed for {name}", reference_doctype=CLAIM, reference_name=name
+		)
+	_commit()
 
 
 # --- internals -------------------------------------------------------------------------------------
@@ -347,16 +489,19 @@ def _save(doc) -> None:
 	doc.save(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
 
 
+def _delete(doctype: str, name: str) -> None:
+	# Callers check the record is the clinic admin's own, or run as the scheduler.
+	doc = frappe.get_doc(doctype, name)
+	doc.delete(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+
+
 def _commit() -> None:
 	# Scheduler only: one domain per transaction, so one bad domain doesn't undo the others.
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 
-def notify_platform_admins(subject: str, doctype: str, name: str) -> None:
-	users = frappe.get_all(
-		"Has Role", filters={"role": "Platform Admin", "parenttype": "User"}, pluck="parent"
-	)
-	for user in set(users):
+def _notify(users, subject: str, doctype: str, name: str) -> None:
+	for user in sorted(set(users)):
 		if not frappe.db.get_value("User", user, "enabled"):
 			continue
 		log = frappe.get_doc(
@@ -369,5 +514,25 @@ def notify_platform_admins(subject: str, doctype: str, name: str) -> None:
 				"subject": subject,
 			}
 		)
-		# An in-app alert addressed to a platform admin; the job may run as the user who queued it.
+		# An in-app alert to a platform or clinic admin; the job may run as the user who queued it.
 		log.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+
+
+def notify_platform_admins(subject: str, doctype: str, name: str) -> None:
+	users = frappe.get_all(
+		"Has Role", filters={"role": "Platform Admin", "parenttype": "User"}, pluck="parent"
+	)
+	_notify(users, subject, doctype, name)
+
+
+def notify_clinic_admins(company: str, subject: str) -> None:
+	members = frappe.get_all(
+		"User Permission", filters={"allow": "Company", "for_value": company}, pluck="user"
+	)
+	admins = frappe.get_all(
+		"Has Role",
+		filters={"role": CLINIC_ADMIN, "parenttype": "User", "parent": ["in", members or [""]]},
+		pluck="parent",
+	)
+	contact = frappe.db.get_value("Clinic Account", {"company": company}, "primary_contact")
+	_notify(admins + ([contact] if contact else []), subject, "Company", company)

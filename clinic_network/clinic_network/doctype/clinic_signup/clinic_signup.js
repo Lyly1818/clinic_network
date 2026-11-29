@@ -3,13 +3,15 @@
 
 frappe.ui.form.on("Clinic Signup", {
 	refresh(frm) {
-		if (frm.doc.status !== "Failed" || !frappe.user.has_role(["Platform Admin", "System Manager"])) {
-			return;
-		}
-		frm.add_custom_button(__("Retry Provisioning"), () =>
-			frappe
-				.xcall("clinic_network.provisioning.retry", { signup: frm.doc.name })
-				.then(() => frm.reload_doc())
+		if (!["Failed", "Held"].includes(frm.doc.status)) return;
+		if (!frappe.user.has_role(["Platform Admin", "System Manager"])) return;
+		const call = (method) =>
+			frappe.xcall(`clinic_network.provisioning.${method}`, { signup: frm.doc.name }).then(() => frm.reload_doc());
+		frm.add_custom_button(frm.doc.status === "Held" ? __("Provision Now") : __("Retry Provisioning"), () =>
+			call("retry")
+		);
+		frm.add_custom_button(__("Release Address"), () =>
+			frappe.confirm(__("Free this signup's address and clinic name for someone else?"), () => call("release"))
 		);
 	},
 });

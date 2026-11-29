@@ -21,8 +21,9 @@ VERIFY = "/api/method/clinic_network.provisioning.verify_signup"
 
 
 def without_built_assets():
-	"""CI installs with --skip-assets: no assets.json, and Frappe's page head then fails to render
-	any web page (get_assets_json() is None). The page logic under test doesn't depend on assets."""
+	"""Only for the page tests. CI installs with --skip-assets, so there is no assets.json and
+	Frappe's page head can't render any web page (get_assets_json() is None). Production always has
+	built assets, so this stub can't hide a real rendering failure of these pages."""
 	return patch("frappe.utils.get_assets_json", return_value={})
 
 
@@ -105,6 +106,31 @@ class TestSignupEndToEnd(EndToEndCase):
 				)
 		self.assertEqual(statuses[:-1], [200] * provisioning.SIGNUPS_PER_HOUR)
 		self.assertEqual(statuses[-1], 429)
+
+	def test_confirmation_is_rate_limited_per_ip(self):
+		statuses = [
+			self.request("post", VERIFY, PLATFORM_DOMAIN, json={"token": "x" * 43}).status_code
+			for _ in range(provisioning.CONFIRMATIONS_PER_HOUR + 1)
+		]
+		self.assertEqual(set(statuses[:-1]), {417})  # invalid link, answered normally
+		self.assertEqual(statuses[-1], 429)
+
+	def test_ipv6_addresses_of_one_network_share_a_limit(self):
+		statuses = []
+		with mailbox():
+			for i in range(provisioning.SIGNUPS_PER_HOUR + 1):
+				headers = {"X-Forwarded-For": f"2001:db8:5:6::{i + 1:x}"}  # one /64, a new address each time
+				response = self.request(
+					"post", SIGNUP, PLATFORM_DOMAIN, json=signup_values(), headers=headers
+				)
+				statuses.append(response.status_code)
+		self.assertEqual(statuses[-1], 429)
+		other_network = {"X-Forwarded-For": "2001:db8:5:7::1"}
+		with mailbox():
+			response = self.request(
+				"post", SIGNUP, PLATFORM_DOMAIN, json=signup_values(), headers=other_network
+			)
+		self.assertEqual(response.status_code, 200)
 
 	def test_signup_pages_exist_on_the_platform_host_only(self):
 		with without_built_assets():

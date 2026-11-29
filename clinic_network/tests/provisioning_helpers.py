@@ -24,6 +24,10 @@ def configure(**values) -> None:
 			"reserved_slugs": "",
 			"default_country": "United States",
 			"domain_claim_days": 7,
+			"max_clinics_per_hour": 1000,
+			"max_clinics_per_day": 1000,
+			"brand_names": "",
+			"signup_countries": "United States\nGermany",
 			**values,
 		}
 	)

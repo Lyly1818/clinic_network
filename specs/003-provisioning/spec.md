@@ -134,14 +134,18 @@ no record, another clinic's token, and the right token; a fake TLS issuer.
    **Then** `dns_verified` is set, the host resolves to the clinic, and a certificate is requested
    after commit; when the issuer reports Active, `tls_status` is Active and the domain becomes
    primary.
-4. **Given** a domain any clinic already holds (verified or pending), a platform subdomain, the
-   platform domain itself, an IP address or a malformed host, **When** a clinic admin adds it,
-   **Then** it is refused.
+4. **Given** a domain another clinic has verified, a platform subdomain, the platform domain
+   itself, an IP address or a malformed host, **When** a clinic admin adds it, **Then** it is
+   refused. A domain another clinic only claimed (pending) can still be claimed: the first clinic
+   to verify it gets it (changed after the security review: a pending claim used to block others).
 5. **Given** clinic staff without the Clinic Admin role, another clinic's admin, a platform user
    or a guest, **When** they add, list, check or remove a clinic's domains, **Then** they are
    refused or see only their own clinic's.
-6. **Given** an unverified claim older than the claim window (7 days), **When** the daily job
-   runs, **Then** it is removed, so nobody can squat a domain they can't verify.
+6. **Given** an unverified claim older than the claim window (7 days), **When** the hourly job
+   runs, **Then** it is removed; a clinic holds at most 5 pending claims.
+7. **Given** a verified custom domain whose TXT record is gone, **When** 3 daily re-checks over at
+   least 72 hours fail, **Then** the domain is withdrawn, the platform subdomain is primary again
+   and the clinic's admins are told.
 
 ### Edge Cases
 
@@ -160,8 +164,10 @@ no record, another clinic's token, and the right token; a fake TLS issuer.
 
 - **FR-001**: A guest signup page and endpoint exist on the platform host only; clinic hosts
   refuse them.
-- **FR-002**: Signup is rate-limited per IP (endpoint: 5 per hour; confirmation: 10 per hour)
-  and per email address (3 emails per day), and answers identically whatever the email's state.
+- **FR-002**: Signup is off by default and open only for listed countries. It is rate-limited per
+  IP, IPv6 per /64 (endpoint: 5 per hour; confirmation: 10 per hour), per email address (3 emails
+  per day) and platform-wide (10 new clinics per hour, 50 per day; beyond that, signups are held for
+  a Platform Admin), has a challenge hook point, and answers identically whatever the email's state.
 - **FR-003**: Confirmation is by a single-use random token (only its SHA-256 is stored) that
   expires after `verification_hours` (default 24).
 - **FR-004**: Slugs: 3–40 characters, `a-z`, `0-9` and inner hyphens, no `xn--` or `--`, not
@@ -173,8 +179,9 @@ no record, another clinic's token, and the right token; a fake TLS issuer.
   Company, and emails a set-password link on the clinic's address. The data key is created by the
   Clinic Account itself (`crypto.new_wrapped_key`).
 - **FR-006**: The Clinic Account is inserted before any user of the clinic exists.
-- **FR-007**: The job is one transaction: on failure everything is rolled back, the signup is
-  Failed, an Error Log is written and Platform Admins are notified. Rerunning is safe.
+- **FR-007**: The job is one transaction, and any commit during it (upstream DDL) aborts it: on
+  failure everything is rolled back, the signup is Failed, an Error Log is written and Platform
+  Admins are notified. Rerunning is safe; lost jobs are queued again hourly.
 - **FR-008**: Provisioning knows nothing about billing.
 - **FR-009**: Clinic admins add, list, check and remove their own clinic's custom domains through
   whitelisted methods that take the clinic from `api.current_clinic()`, never from an argument.
@@ -190,7 +197,9 @@ no record, another clinic's token, and the right token; a fake TLS issuer.
 
 - **Clinic Signup** (new, platform): one signup request and its provisioning state.
 - **Clinic Provisioning Settings** (new single, platform): platform domain, URL scheme, signup
-  switch, confirmation hours, extra reserved slugs, default country, domain claim days.
+  switch, open countries, confirmation hours, extra reserved slugs, brand names, default country,
+  domain claim days, new-clinic caps.
+- **Clinic Domain Claim** (new, platform): a clinic's pending or verified claim on its own domain.
 - **Healthcare Service Unit.is_virtual** (new Custom Field): a Virtual location.
 - **Clinic Admin** (new role): clinic administration without System Manager (ADR-002 §4).
 - Uses: Clinic Account, Clinic Domain, Company, User, User Permission, Healthcare Practitioner,

@@ -7,34 +7,42 @@ nothing about billing: billing reacts to the Clinic Account's `Signup` lifecycle
 """
 
 import hashlib
+import importlib
+import ipaddress
 import re
 import secrets
+import unicodedata
 from contextlib import contextmanager
 from urllib.parse import parse_qs, urlparse
 
 import frappe
 from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
-from frappe.rate_limiter import rate_limit
 from frappe.utils import add_to_date, cint, escape_html, get_datetime, now_datetime, validate_email_address
 
 from clinic_network import domains, tenancy
 
 SIGNUP = "Clinic Signup"
 PENDING, VERIFIED, PROVISIONED, FAILED, EXPIRED = "Pending", "Verified", "Provisioned", "Failed", "Expired"
+HELD, RELEASED = "Held", "Released"
+QUEUED = (VERIFIED, PROVISIONED, FAILED)  # confirmations that count against the platform-wide caps
 
 CLINIC_ADMIN_ROLES = (domains.CLINIC_ADMIN, "Healthcare Administrator")
-SIGNUPS_PER_HOUR = 5  # per IP
-CONFIRMATIONS_PER_HOUR = 10  # per IP
+SIGNUPS_PER_HOUR = 5  # per IP (IPv6: per /64)
+CONFIRMATIONS_PER_HOUR = 10  # per IP (IPv6: per /64)
 MAILS_PER_ADDRESS = 3  # per day
 SIGNUP_RETENTION_DAYS = 30  # unconfirmed signups are deleted after this (data minimisation)
 
-_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$")
-_CLINIC_NAME = re.compile(r"^[^\W_][\w .,&'()-]{1,79}$")
-_PERSON_NAME = re.compile(r"^[^\W\d_][^\W\d_ .'-]*(?:[ .'-]+[^\W\d_]+)*\.?$")
+_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{1,38}[a-z0-9]")
+_CLINIC_NAME = re.compile(r"[^\W_][\w .,&'()-]{1,79}")
+_PERSON_NAME = re.compile(r"[^\W\d_][^\W\d_ .'-]*(?:[ .'-]+[^\W\d_]+)*\.?")
 
 
 class SlugUnavailable(frappe.ValidationError):
+	pass
+
+
+class CommitDuringBuild(frappe.ValidationError):
 	pass
 
 
@@ -42,7 +50,8 @@ class SlugUnavailable(frappe.ValidationError):
 
 
 def ensure_setup() -> None:
-	"""The Clinic Admin role and Healthcare Service Unit.is_virtual (spec 3.1, 5.1)."""
+	"""The Clinic Admin role, Healthcare Service Unit.is_virtual (spec 3.1, 5.1), and ERPNext's
+	regional Custom Fields (see ensure_regional_fields)."""
 	if not frappe.db.exists("Role", domains.CLINIC_ADMIN):
 		frappe.get_doc({"doctype": "Role", "role_name": domains.CLINIC_ADMIN, "desk_access": 1}).insert()
 	create_custom_fields(
@@ -60,6 +69,28 @@ def ensure_setup() -> None:
 		},
 		update=True,
 	)
+	ensure_regional_fields()
+
+
+def ensure_regional_fields() -> None:
+	"""Create the ERPNext regional Custom Fields of the countries open for signup, now (migrate, or
+	when the settings change). Inserting a Company runs its country's regional setup, which creates
+	them on first use: a schema change, and so a commit in the middle of provisioning. Once they
+	exist unchanged, that setup changes no schema. Only the allowed countries: Italy, South Africa
+	and the UAE define the same fields differently and rewrite each other's on every Company."""
+	for country in allowed_countries():
+		try:
+			module = importlib.import_module(f"erpnext.regional.{frappe.scrub(country)}.setup")
+		except ImportError:
+			continue
+		if make_custom_fields := getattr(module, "make_custom_fields", None):
+			make_custom_fields()
+
+
+def allowed_countries() -> list[str]:
+	"""Countries open for signup (a person opens one after its country review, spec 7 and 12)."""
+	lines = (domains.settings().signup_countries or "").splitlines()
+	return [line.strip() for line in lines if line.strip()]
 
 
 # --- validation ------------------------------------------------------------------------------------
@@ -68,7 +99,14 @@ def ensure_setup() -> None:
 def check_slug(slug: str | None) -> str:
 	"""The normalised slug, or SlugUnavailable: malformed, reserved and taken get one answer."""
 	slug = (slug or "").strip().lower()
-	if not _SLUG.match(slug) or "--" in slug or domains.is_reserved(slug) or _slug_taken(slug):
+	brands = [re.sub(r"[^a-z0-9]", "", brand) for brand in domains.brand_names()]
+	if (
+		not _SLUG.fullmatch(slug)
+		or "--" in slug
+		or domains.is_reserved(slug)
+		or any(brand and brand in slug.replace("-", "") for brand in brands)
+		or _slug_taken(slug)
+	):
 		frappe.throw(_("This address is not available. Choose another one."), SlugUnavailable)
 	return slug
 
@@ -81,21 +119,25 @@ def _slug_taken(slug: str) -> bool:
 
 
 def _clean(clinic_name, email, first_name, last_name, country, address_line1, city, pincode) -> dict:
-	clinic_name = " ".join((clinic_name or "").split())
-	if not _CLINIC_NAME.match(clinic_name):
+	clinic_name = " ".join(unicodedata.normalize("NFKC", clinic_name or "").split())
+	if not _CLINIC_NAME.fullmatch(clinic_name):
 		frappe.throw(_("Enter the clinic's name (2 to 80 letters, digits, spaces and & ' . , - ( ))."))
+	if len(scripts_of(clinic_name)) > 1 or any(
+		brand.casefold() in clinic_name.casefold() for brand in domains.brand_names()
+	):
+		frappe.throw(_("This clinic name can't be used. Choose another one."))
 	email = (email or "").strip().lower()
 	if len(email) > 140 or not validate_email_address(email):
 		frappe.throw(_("Enter a valid email address."))
 	names = {}
 	for field, value, required in (("first_name", first_name, True), ("last_name", last_name, False)):
 		value = " ".join((value or "").split())
-		if (required or value) and (len(value) > 60 or not _PERSON_NAME.match(value)):
+		if (required or value) and (len(value) > 60 or not _PERSON_NAME.fullmatch(value)):
 			frappe.throw(_("Enter your first and last name."))
 		names[field] = value or None
 	country = country or domains.settings().default_country or "United States"
-	if not frappe.db.exists("Country", country):
-		frappe.throw(_("Choose a country from the list."))
+	if country not in allowed_countries() or not frappe.db.exists("Country", country):
+		frappe.throw(_("Sign-up isn't open for this country yet. Choose a country from the list."))
 	address = {"address_line1": address_line1, "city": city, "pincode": pincode}
 	address = {k: " ".join((v or "").split()) or None for k, v in address.items()}
 	if any(address.values()) and not (address["address_line1"] and address["city"]):
@@ -105,6 +147,17 @@ def _clean(clinic_name, email, first_name, last_name, country, address_line1, ci
 	if any(len(v) > 140 or "<" in v or ">" in v for v in address.values() if v):
 		frappe.throw(_("Enter a plain street address."))
 	return {"clinic_name": clinic_name, "email": email, **names, "country": country, **address}
+
+
+def scripts_of(text: str) -> set[str]:
+	"""Writing systems of the letters in `text` (Latin, Cyrillic, Greek, ...; Han, Hiragana and
+	Katakana count as one). A name mixing them may imitate another (confusables)."""
+	scripts = set()
+	for char in text:
+		if char.isalpha():
+			script = unicodedata.name(char, "UNKNOWN").split(" ", 1)[0]
+			scripts.add("CJK" if script in ("CJK", "HIRAGANA", "KATAKANA") else script)
+	return scripts
 
 
 def _platform_host_only() -> None:
@@ -126,7 +179,6 @@ def _received() -> str:
 
 # Reviewed guest endpoint (specs/003 US2): rate-limited, platform host only, same answer for every email.
 @frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
-@rate_limit(limit=SIGNUPS_PER_HOUR, seconds=60 * 60)
 def signup(
 	clinic_name: str,
 	slug: str,
@@ -137,11 +189,14 @@ def signup(
 	address_line1: str | None = None,
 	city: str | None = None,
 	pincode: str | None = None,
+	challenge: str | None = None,
 ) -> str:
 	"""Record a pending signup and email a confirmation link. The answer is the same whatever
 	state the email address is in (no account enumeration)."""
+	_limit_per_ip("signup", SIGNUPS_PER_HOUR)
 	_platform_host_only()
 	_require_signup_open()
+	_check_challenge(challenge)
 	values = _clean(clinic_name, email, first_name, last_name, country, address_line1, city, pincode)
 	values["slug"] = check_slug(slug)
 	email = values["email"]
@@ -175,9 +230,10 @@ def _invalid_link():
 
 # Reviewed guest endpoint (specs/003 US2): rate-limited, single-use hashed token, one error text.
 @frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
-@rate_limit(limit=CONFIRMATIONS_PER_HOUR, seconds=60 * 60)
 def verify_signup(token: str) -> str:
-	"""Confirm the email address: claim the slug and Company name and queue the job once."""
+	"""Confirm the email address: claim the slug and Company name, then queue the job once, or
+	hold the signup for a Platform Admin when the platform-wide caps are reached."""
+	_limit_per_ip("verify_signup", CONFIRMATIONS_PER_HOUR)
 	_platform_host_only()
 	_require_signup_open()
 	name = (
@@ -201,15 +257,42 @@ def verify_signup(token: str) -> str:
 		{
 			"claimed_slug": doc.slug,  # unique: a concurrent confirmation of the same slug fails here
 			"company": _company_name(doc),  # unique
-			"status": VERIFIED,
+			"status": HELD if _over_caps() else VERIFIED,
 			"verified_on": now_datetime(),
 			"token_hash": None,
 			"token_expires_on": None,
 		}
 	)
 	_save(doc)
-	_enqueue(doc.name)
+	if doc.status == HELD:
+		_report_hold(doc)
+	else:
+		_enqueue(doc.name)
 	return _("Thank you. We are setting up your clinic and will email you a link to sign in.")
+
+
+def _over_caps() -> bool:
+	"""Platform-wide limits on new clinics per hour and per day (counted at confirmation)."""
+	settings = domains.settings()
+	now = now_datetime()
+	for hours, cap in ((1, settings.max_clinics_per_hour), (24, settings.max_clinics_per_day)):
+		since = add_to_date(now, hours=-hours)
+		if frappe.db.count(SIGNUP, {"status": ["in", QUEUED], "verified_on": [">=", since]}) >= cint(cap):
+			return True
+	return False
+
+
+def _report_hold(doc) -> None:
+	key = frappe.cache.make_key("clinic_network:signup_hold_reported")
+	# one alert per hour, however many signups are held
+	if frappe.cache.set(key, 1, ex=60 * 60, nx=True):  # nosemgrep: frappe-cache-breaks-multitenancy
+		domains.notify_platform_admins(
+			_(
+				"New clinic sign-ups are held: the hourly or daily limit is reached. Review them in Clinic Signup."
+			),
+			SIGNUP,
+			doc.name,
+		)
 
 
 def _company_name(doc) -> str:
@@ -237,15 +320,32 @@ def _enqueue(signup: str) -> None:
 
 @frappe.whitelist(methods=["POST"])
 def retry(signup: str) -> None:
-	"""Platform Admin: run a failed signup's provisioning again, from the start."""
+	"""Platform Admin: provision a Held signup, or run a Failed one again from the start."""
 	frappe.only_for(domains.PLATFORM_ADMIN_ROLES)
 	doc = frappe.get_doc(SIGNUP, signup, for_update=True)
-	if doc.status != FAILED:
-		frappe.throw(_("Only a failed signup can be retried."))
+	if doc.status not in (FAILED, HELD):
+		frappe.throw(_("Only a held or failed signup can be provisioned."))
 	doc.status = VERIFIED
 	doc.error = None
 	_save(doc)
 	_enqueue(doc.name)
+
+
+@frappe.whitelist(methods=["POST"])
+def release(signup: str) -> None:
+	"""Platform Admin, after review: free a Held or Failed signup's slug and Company name. Never for
+	a clinic that ever existed (its address and name stay taken)."""
+	frappe.only_for(domains.PLATFORM_ADMIN_ROLES)
+	doc = frappe.get_doc(SIGNUP, signup, for_update=True)
+	if doc.status not in (FAILED, HELD):
+		frappe.throw(_("Only a held or failed signup can be released."))
+	if doc.company and (
+		frappe.db.exists("Clinic Account", {"company": doc.company})
+		or frappe.db.exists("Clinic Lifecycle Event", {"company": doc.company})
+	):
+		frappe.throw(_("This signup's clinic exists or existed; its address can't be released."))
+	doc.update({"status": RELEASED, "claimed_slug": None, "company": None})
+	_save(doc)
 
 
 # --- the job ---------------------------------------------------------------------------------------
@@ -260,6 +360,8 @@ def provision(signup: str) -> None:
 		if doc.status != VERIFIED:
 			return
 		doc.attempts = cint(doc.attempts) + 1
+		frappe.flags.clinic_provisioning_build = True
+		frappe.db.before_commit.add(_refuse_commit)
 		try:
 			_build(doc)
 		except Exception as e:
@@ -269,7 +371,17 @@ def provision(signup: str) -> None:
 		else:
 			doc.update({"status": PROVISIONED, "provisioned_on": now_datetime(), "error": None})
 			_save(doc)
+		finally:
+			frappe.flags.clinic_provisioning_build = False
 		_commit()
+
+
+def _refuse_commit() -> None:
+	"""before_commit while a clinic is being built: anything that commits (upstream DDL commits
+	first) would make part of the clinic permanent and release the signup's lock. Abort instead;
+	provision() then rolls the whole attempt back."""
+	if frappe.flags.get("clinic_provisioning_build"):
+		frappe.throw(_("A commit was attempted while the clinic was being built."), CommitDuringBuild)
 
 
 def _build(doc) -> None:
@@ -427,8 +539,14 @@ def _send_activation(doc, user, host: str) -> None:
 	"""A set-password link on the clinic's own address (the admin signs in only there)."""
 	key = parse_qs(urlparse(user._reset_password()).query)["key"][0]
 	link = f"{_scheme()}://{host}/update-password?key={key}"
-	message = _("Your clinic {0} is ready at {1}. Set your password to sign in: {2}").format(
-		escape_html(doc.clinic_name), f"{_scheme()}://{host}", f'<a href="{link}">{link}</a>'
+	message = _(
+		"Your clinic {0} is ready at {1}. Set your password to sign in: {2}<br><br>The link works for a"
+		" limited time. If it has expired, use Forgot Password on {3}."
+	).format(
+		escape_html(doc.clinic_name),
+		f"{_scheme()}://{host}",
+		f'<a href="{link}">{link}</a>',
+		f"{_scheme()}://{host}/login",
 	)
 	_send_mail(doc.email, _("Your clinic is ready"), message)
 
@@ -474,6 +592,42 @@ def _commit() -> None:
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 
+# --- guards on records clinics edit -----------------------------------------------------------------
+
+
+def _practitioner_user_allowed(doc) -> bool:
+	"""`user_id` may name only staff of the practitioner's own clinic."""
+	user, company = doc.get("user_id"), doc.get("company")
+	if not user or company not in tenancy.clinic_companies():
+		return True  # nothing linked, or not a clinic's practitioner: upstream behaviour
+	if not doc.is_new() and user == frappe.db.get_value("Healthcare Practitioner", doc.name, "user_id"):
+		return True  # unchanged
+	staff = frappe.db.exists("User Permission", {"user": user, "allow": "Company", "for_value": company})
+	return bool(staff) and tenancy.user_clinics(user) == {company}
+
+
+def _refuse_practitioner_user(exception=None):
+	frappe.throw(_("This user can't be linked to the practitioner."), exception or frappe.ValidationError)
+
+
+def practitioner_has_permission(doc, ptype=None, user=None, debug=False) -> bool:
+	"""has_permission for Healthcare Practitioner: the permission check is the only hook that runs
+	before Frappe's link validation ("Could not find User ...") and Marley's own check (missing,
+	disabled, already assigned), which would let any clinic admin probe other clinics' accounts
+	through `user_id`. Every refusal gets one answer."""
+	if ptype in ("create", "write") and tenancy.access(user)[0] != tenancy.ALL:
+		if not _practitioner_user_allowed(doc):
+			_refuse_practitioner_user(frappe.PermissionError)
+	return True
+
+
+def validate_practitioner_user(doc, method=None):
+	"""before_validate: the same rule for code paths that skip the permission check."""
+	if not frappe.flags.get("cross_clinic") and tenancy.access()[0] != tenancy.ALL:
+		if not _practitioner_user_allowed(doc):
+			_refuse_practitioner_user()
+
+
 # --- daily job -------------------------------------------------------------------------------------
 
 
@@ -493,7 +647,59 @@ def expire_signups() -> None:
 		frappe.delete_doc(SIGNUP, name)  # scheduler: runs as Administrator
 
 
+def requeue_stale() -> None:
+	"""Hourly: queue again the Verified signups whose job was lost (a worker restart, a full
+	queue). The job id deduplicates a job still queued; provision() does nothing once Provisioned."""
+	cutoff = add_to_date(now_datetime(), hours=-1)
+	for name in frappe.get_all(SIGNUP, filters={"status": VERIFIED, "modified": ["<", cutoff]}, pluck="name"):
+		frappe.enqueue(
+			"clinic_network.provisioning.provision",
+			queue="long",
+			timeout=1800,
+			signup=name,
+			job_id=f"clinic-provision-{name}",
+			deduplicate=True,
+		)
+
+
 # --- internals -------------------------------------------------------------------------------------
+
+
+def ip_bucket(ip: str | None) -> str:
+	"""What a rate limit counts: the IPv4 address, or the IPv6 /64 (one subscriber's network)."""
+	try:
+		address = ipaddress.ip_address((ip or "").strip())
+	except ValueError:
+		return ip or "unknown"
+	if address.version == 6:
+		if address.ipv4_mapped:
+			return str(address.ipv4_mapped)
+		return str(ipaddress.ip_network(f"{address}/64", strict=False))
+	return str(address)
+
+
+def _limit_per_ip(endpoint: str, limit: int, seconds: int = 60 * 60) -> None:
+	"""Frappe's rate_limit counts each full IPv6 address; this counts per /64. request_ip is the
+	first X-Forwarded-For value: the proxy in front of the site must overwrite that header."""
+	if not tenancy.in_request():
+		return
+	bucket = ip_bucket(getattr(frappe.local, "request_ip", None))
+	key = frappe.cache.make_key(f"rl:clinic_network.provisioning.{endpoint}:{bucket}")
+	frappe.cache.set(key, 0, ex=seconds, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
+	if frappe.cache.incrby(key, 1) > limit:
+		frappe.throw(_("Too many requests. Please try again later."), frappe.RateLimitExceededError)
+
+
+def _challenge_verifier():
+	"""The `clinic_signup_challenge` hook (a CAPTCHA or Turnstile adapter), or None."""
+	hooks = frappe.get_hooks("clinic_signup_challenge")
+	return frappe.get_attr(hooks[-1]) if hooks else None
+
+
+def _check_challenge(challenge: str | None) -> None:
+	verifier = _challenge_verifier()
+	if verifier and not verifier(challenge, getattr(frappe.local, "request_ip", None)):
+		frappe.throw(_("Please complete the check and try again."))
 
 
 def _hash(value: str) -> str:

@@ -9,10 +9,16 @@
   "url_scheme",
   "signup_enabled",
   "default_country",
+  "signup_countries",
   "column_break_1",
   "verification_hours",
   "domain_claim_days",
-  "reserved_slugs"
+  "reserved_slugs",
+  "limits_section",
+  "max_clinics_per_hour",
+  "max_clinics_per_day",
+  "column_break_2",
+  "brand_names"
  ],
  "fields": [
   {
@@ -33,7 +39,8 @@
    "fieldname": "signup_enabled",
    "fieldtype": "Check",
    "label": "Self-Service Signup Enabled",
-   "default": "1"
+   "default": "0",
+   "description": "Off by default: switch on once the platform domain, wildcard DNS and certificate, email and the proxy's X-Forwarded-For handling are in place."
   },
   {
    "fieldname": "default_country",
@@ -41,6 +48,13 @@
    "options": "Country",
    "label": "Default Country",
    "default": "United States"
+  },
+  {
+   "fieldname": "signup_countries",
+   "fieldtype": "Small Text",
+   "label": "Countries Open for Signup",
+   "default": "United States",
+   "description": "One per line. Open a country only after its country review. Italy, South Africa and the United Arab Emirates can't be open together: ERPNext's regional setups for them conflict."
   },
   {
    "fieldname": "column_break_1",
@@ -65,10 +79,40 @@
    "fieldtype": "Small Text",
    "label": "More Reserved Addresses",
    "description": "One per line, in addition to the built-in list (www, admin, api, ...)."
+  },
+  {
+   "fieldname": "limits_section",
+   "fieldtype": "Section Break",
+   "label": "Limits"
+  },
+  {
+   "fieldname": "max_clinics_per_hour",
+   "fieldtype": "Int",
+   "label": "New Clinics per Hour",
+   "default": "10",
+   "non_negative": 1,
+   "description": "Confirmations beyond this are held for a Platform Admin."
+  },
+  {
+   "fieldname": "max_clinics_per_day",
+   "fieldtype": "Int",
+   "label": "New Clinics per Day",
+   "default": "50",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "column_break_2",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "brand_names",
+   "fieldtype": "Small Text",
+   "label": "Platform Brand Names",
+   "description": "One per line. No clinic name or address may contain them."
   }
  ],
  "links": [],
- "modified": "2026-11-28 20:00:00.000000",
+ "modified": "2026-11-29 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Provisioning Settings",

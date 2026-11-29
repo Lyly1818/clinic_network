@@ -10,7 +10,7 @@
 | first_name, last_name | Data | the admin (and first practitioner) |
 | country | Link Country | Company country; currency from Frappe's country info |
 | address_line1, city, pincode | Data | optional; none → Virtual location |
-| status | Select, read-only | Pending, Verified, Provisioned, Failed, Expired |
+| status | Select, read-only | Pending, Verified, Held, Provisioned, Failed, Expired, Released |
 | claimed_slug | Data, unique | set at confirmation |
 | company | Data, unique | Company name claimed at confirmation |
 | token_hash | Data, hidden | SHA-256 of the confirmation token; cleared at confirmation |
@@ -29,11 +29,28 @@ Desk (the endpoints and the job do). Autoname: hash.
 | --- | --- | --- |
 | platform_domain | — | host name; subdomains are `<slug>.<platform_domain>` |
 | url_scheme | https | https or http (http only for local benches) |
-| signup_enabled | 1 | |
+| signup_enabled | 0 | a person switches it on |
+| signup_countries | United States | one per line; not two of Italy, South Africa, UAE |
+| max_clinics_per_hour | 10 | confirmations beyond are held |
+| max_clinics_per_day | 50 | |
+| brand_names | — | one per line; refused in slugs and clinic names |
 | verification_hours | 24 | ≥ 1 |
 | reserved_slugs | — | extra reserved labels, one per line |
 | default_country | United States | |
 | domain_claim_days | 7 | ≥ 1; unverified custom domains are removed after this |
+
+## Clinic Domain Claim (new, platform scope)
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| domain | Data | the claimed host name |
+| company | Link Company | the claiming clinic |
+| status | Select | Pending, Verified |
+| last_checked_on | Datetime | hourly (pending) or daily (verified) check |
+| failures, failing_since | Int, Datetime | failed daily re-checks of a verified domain |
+
+Name: a hash of company and domain (one claim per clinic and domain). Several clinics may claim
+the same domain; the Clinic Domain goes to the first that verifies.
 
 ## Healthcare Service Unit.is_virtual (new Custom Field, module Clinic Network)
 

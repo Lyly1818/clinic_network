@@ -68,6 +68,11 @@ class TestSlugs(ProvisioningCase):
 			"platform",
 			"mail",
 			"signup",
+			"mta-sts",
+			"wpad",
+			"sso",
+			"payments",
+			"m",
 		]:
 			with self.subTest(slug=slug), self.assertRaises(provisioning.SlugUnavailable):
 				provisioning.check_slug(slug)
@@ -77,6 +82,14 @@ class TestSlugs(ProvisioningCase):
 		for slug in ("acme-health", "other-name"):
 			with self.subTest(slug=slug), self.assertRaises(provisioning.SlugUnavailable):
 				provisioning.check_slug(slug)
+
+	def test_brand_names_are_reserved_in_slugs_and_clinic_names(self):
+		configure(brand_names="Lumen")
+		for slug in ("lumen", "lumen-care", "mylumen"):
+			with self.subTest(slug=slug), self.assertRaises(provisioning.SlugUnavailable):
+				provisioning.check_slug(slug)
+		with mailbox(), self.assertRaises(frappe.ValidationError):
+			guest_signup(**signup_values(clinic_name="The LUMEN Care Clinic"))
 
 	def test_slug_of_an_existing_domain_is_taken(self):
 		slug = unique_slug()
@@ -160,10 +173,48 @@ class TestSignup(ProvisioningCase):
 			{"clinic_name": "y" * 81},
 			{"first_name": ""},
 			{"country": "Atlantis"},
+			{"country": "Italy"},  # not open for signup
 		]
 		for overrides in cases:
 			with self.subTest(overrides=overrides), mailbox(), self.assertRaises(frappe.ValidationError):
 				guest_signup(**signup_values(**overrides))
+
+	def test_clinic_names_are_normalised_and_mixed_scripts_refused(self):
+		fullwidth = "".join(chr(0xFEE0 + ord(c)) if c != " " else c for c in "Sunny  Clinic")
+		values = signup_values(clinic_name=fullwidth)  # NFKC folds it to "Sunny Clinic"
+		with mailbox():
+			guest_signup(**values)
+		self.assertEqual(signup_by_slug(values["slug"]).clinic_name, "Sunny Clinic")
+		# Cyrillic Es, Greek Alpha among Latin letters
+		for name in ("\u0421linic Look-alike", "Clinic \u0391lpha"):
+			with self.subTest(name=name), mailbox(), self.assertRaises(frappe.ValidationError):
+				guest_signup(**signup_values(clinic_name=name))
+		self.assertEqual(provisioning.scripts_of("\u6771\u4eac\u30af\u30ea\u30cb\u30c3\u30af"), {"CJK"})
+
+	def test_challenge_adapter_is_checked(self):
+		verifier = lambda token, ip: token == "passed"  # noqa: E731
+		with patch.object(provisioning, "_challenge_verifier", return_value=verifier), mailbox() as box:
+			refused = signup_values()
+			with self.assertRaises(frappe.ValidationError):
+				guest_signup(**refused, challenge="failed")
+			accepted = signup_values()
+			guest_signup(**accepted, challenge="passed")
+		self.assertFalse(frappe.db.exists("Clinic Signup", {"slug": refused["slug"]}))
+		self.assertEqual(box.to(refused["email"]), [])
+		self.assertTrue(frappe.db.exists("Clinic Signup", {"slug": accepted["slug"]}))
+
+	def test_signup_is_off_until_a_person_switches_it_on(self):
+		self.assertEqual(
+			frappe.get_meta("Clinic Provisioning Settings").get_field("signup_enabled").default, "0"
+		)
+
+	def test_ipv6_addresses_are_counted_per_64(self):
+		self.assertEqual(provisioning.ip_bucket("2001:db8:1:2::1"), "2001:db8:1:2::/64")
+		self.assertEqual(provisioning.ip_bucket("2001:db8:1:2:ffff::9"), "2001:db8:1:2::/64")
+		self.assertNotEqual(provisioning.ip_bucket("2001:db8:1:3::1"), "2001:db8:1:2::/64")
+		self.assertEqual(provisioning.ip_bucket("203.0.113.7"), "203.0.113.7")
+		self.assertEqual(provisioning.ip_bucket("::ffff:203.0.113.7"), "203.0.113.7")
+		self.assertEqual(provisioning.ip_bucket(None), "unknown")
 
 	def test_signup_is_refused_on_a_clinic_host(self):
 		frappe.local.clinic_company = self.f.A.company
@@ -261,6 +312,34 @@ class TestConfirmation(ProvisioningCase):
 		self.assertEqual(
 			frappe.db.get_value("Clinic Signup", {"email": second["email"]}, "status"), "Pending"
 		)
+
+	def test_confirmations_over_the_platform_cap_are_held_for_a_platform_admin(self):
+		since = add_to_date(now_datetime(), hours=-1)
+		queued = frappe.db.count(
+			"Clinic Signup", {"status": ["in", provisioning.QUEUED], "verified_on": [">=", since]}
+		)
+		configure(max_clinics_per_hour=queued + 1)
+		frappe.cache.delete_keys("clinic_network:signup_hold_reported")
+		first, second = signup_values(), signup_values()
+		with mailbox() as box:
+			guest_signup(**first)
+			guest_signup(**second)
+			with patch("frappe.enqueue") as enqueue:
+				guest_verify(box.token_for(first["email"]))
+				guest_verify(box.token_for(second["email"]))
+		self.assertEqual(enqueue.call_count, 1)
+		held = signup_by_slug(second["slug"])
+		self.assertEqual(held.status, "Held")
+		self.assertEqual(held.claimed_slug, second["slug"])  # its address stays reserved meanwhile
+		self.assertTrue(
+			frappe.db.exists(
+				"Notification Log", {"for_user": self.f.platform, "document_type": "Clinic Signup"}
+			)
+		)
+		with set_user(self.f.platform), patch("frappe.enqueue") as enqueue:
+			provisioning.retry(held.name)
+		enqueue.assert_called_once()
+		self.assertEqual(signup_by_slug(second["slug"]).status, "Verified")
 
 	def test_an_existing_company_name_is_never_claimed(self):
 		with mailbox() as box:
@@ -422,9 +501,108 @@ class TestProvisioning(ProvisioningCase):
 		self.assertEqual(frappe.db.get_value("Clinic Signup", name, "status"), "Failed")
 		self.assertFalse(frappe.db.exists("Clinic Account", claimed))
 
+	def test_open_countries_provision_without_a_commit(self):
+		# The commit guard is on during the build: a regional setup that changed the schema would
+		# fail the signup. United States has a regional setup, Germany none.
+		for country in ("United States", "Germany"):
+			with self.subTest(country=country):
+				signup, _box = self.provisioned(country=country)
+				self.assertEqual((signup.status, signup.error), ("Provisioned", None))
+
+	def test_regional_fields_are_created_only_for_open_countries(self):
+		with (
+			patch("erpnext.regional.united_states.setup.make_custom_fields") as us,
+			patch("erpnext.regional.italy.setup.make_custom_fields") as italy,
+		):
+			provisioning.ensure_regional_fields()
+		us.assert_called_once()
+		italy.assert_not_called()
+
+	def test_conflicting_regions_cannot_be_open_together(self):
+		with self.assertRaises(frappe.ValidationError):
+			configure(signup_countries="Italy\nUnited Arab Emirates")
+
+	def test_released_slug_can_be_signed_up_again_but_never_a_clinics(self):
+		from clinic_network.tests.fixtures import make_company
+
+		with mailbox() as box:
+			name = confirmed_signup(box)
+			make_company(frappe.db.get_value("Clinic Signup", name, "company"), "RELSE")
+			run_job(name)  # fails: the Company appeared
+		slug = frappe.db.get_value("Clinic Signup", name, "slug")
+		with self.assertRaises(provisioning.SlugUnavailable):
+			provisioning.check_slug(slug)
+		with set_user(self.f.A.staff), self.assertRaises(frappe.PermissionError):
+			provisioning.release(name)
+		with set_user(self.f.platform):
+			provisioning.release(name)
+		self.assertEqual(
+			frappe.db.get_value("Clinic Signup", name, ["status", "claimed_slug", "company"]),
+			("Released", None, None),
+		)
+		self.assertEqual(provisioning.check_slug(slug), slug)
+		provisioned, _box = self.provisioned()
+		with set_user(self.f.platform), self.assertRaises(frappe.ValidationError):
+			provisioning.release(provisioned.name)
+
 	def test_only_platform_admins_retry(self):
 		with self.assertRaises(frappe.PermissionError), set_user(self.f.A.staff):
 			provisioning.retry("anything")
+
+
+class TestPractitionerUserGuard(ProvisioningCase):
+	"""Clinic admins hold Healthcare Administrator, which can write Healthcare Practitioner.user_id;
+	Marley's own check would tell them whether another clinic's user exists or is disabled."""
+
+	def link(self, user_id):
+		with set_user(self.f.A.staff):
+			return frappe.get_doc(
+				{
+					"doctype": "Healthcare Practitioner",
+					"first_name": f"Linked {frappe.generate_hash(length=6)}",
+					"company": self.f.A.company,
+					"user_id": user_id,
+				}
+			).insert()
+
+	def test_only_the_clinics_own_staff_can_be_linked_and_refusals_look_alike(self):
+		messages = []
+		for user_id in (self.f.B.staff, "nobody@nowhere.test", self.f.A.client, "Administrator"):
+			with self.subTest(user_id=user_id), self.assertRaises(frappe.PermissionError) as caught:
+				self.link(user_id)
+			messages.append(str(caught.exception))
+			frappe.clear_messages()
+		self.assertEqual(len(set(messages)), 1)
+		# The clinic's own staff pass the guard. (Marley then adds a User Permission, which only a
+		# platform user may create, so the link itself is made by the platform for now.)
+		own = make_user_in_clinic(self.f.A.company)
+		practitioner = frappe.get_doc(
+			{
+				"doctype": "Healthcare Practitioner",
+				"first_name": "Own",
+				"company": self.f.A.company,
+				"user_id": own,
+			}
+		)
+		self.assertTrue(provisioning._practitioner_user_allowed(practitioner))
+		practitioner.insert()  # as Administrator
+		with set_user(self.f.A.staff):
+			self.assertTrue(
+				frappe.has_permission("Healthcare Practitioner", "write", doc=practitioner)
+			)  # unchanged
+			practitioner.user_id = self.f.B.staff  # changing an existing link is checked too
+			with self.assertRaises(frappe.PermissionError):
+				practitioner.save()
+			frappe.clear_messages()
+
+
+def make_user_in_clinic(company):
+	from clinic_network.tests.fixtures import grant_clinic, make_user
+
+	user = make_user(f"linked-{frappe.generate_hash(length=6).lower()}@clinic-a.test", ["Physician"])
+	grant_clinic(user, company)
+	tenancy.clear_membership_cache()
+	return user
 
 
 class TestProvisioningFailure(IntegrationTestCase):
@@ -485,3 +663,20 @@ class TestProvisioningFailure(IntegrationTestCase):
 		self.assertEqual(frappe.db.get_value("Clinic Signup", name, "status"), "Provisioned")
 		self.assertEqual(lifecycle.status_of(company), lifecycle.TRIAL)
 		self.assertEqual(len(box.to(email)), 1)
+
+	def test_a_commit_inside_the_company_insert_aborts_the_build(self):
+		# ERPNext's regional setup can change the schema (DDL commits first) inside Company.insert.
+		with mailbox() as box:
+			name = confirmed_signup(box)
+		frappe.db.commit()
+		company = frappe.db.get_value("Clinic Signup", name, "company")
+		ddl = lambda company, country: frappe.db.sql_ddl("select 1")  # noqa: E731
+		with (
+			mailbox(),
+			patch("erpnext.setup.doctype.company.company.install_country_fixtures", side_effect=ddl),
+		):
+			provisioning.provision(name)
+		self.assertEqual(frappe.db.get_value("Clinic Signup", name, "status"), "Failed")
+		self.assertIn("CommitDuringBuild", frappe.db.get_value("Clinic Signup", name, "error"))
+		self.assertFalse(frappe.db.exists("Company", company))
+		self.assertFalse(frappe.db.exists("Clinic Account", {"company": company}))

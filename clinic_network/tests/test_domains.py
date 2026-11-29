@@ -6,13 +6,14 @@ from unittest.mock import patch
 import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
-from frappe.utils import add_days, now_datetime
+from frappe.utils import add_days, add_to_date, now_datetime
 
 from clinic_network import domains, provisioning, tenancy
 from clinic_network.tests.fixtures import grant_clinic, make_two_clinics, make_user
 from clinic_network.tests.provisioning_helpers import PLATFORM_DOMAIN, configure
 
 RECORDS: dict[str, list[str]] = {}
+CLAIM = "Clinic Domain Claim"
 
 
 def fake_txt(name):
@@ -38,30 +39,39 @@ class DomainCase(IntegrationTestCase):
 	def setUp(self):
 		configure()
 		RECORDS.clear()
-		patcher = patch.object(domains, "txt_records", side_effect=fake_txt)
-		patcher.start()
-		self.addCleanup(patcher.stop)
-		commit = patch.object(domains, "_commit")
-		commit.start()
-		self.addCleanup(commit.stop)
+		for target in (
+			patch.object(domains, "txt_records", side_effect=fake_txt),
+			patch.object(domains, "_commit"),
+		):
+			target.start()
+			self.addCleanup(target.stop)
 
 	def add(self, user, domain):
 		with set_user(user):
 			return domains.add_domain(domain)
 
+	def check(self, user, domain):
+		with set_user(user), patch("frappe.enqueue"):
+			return domains.check_domain(domain)
+
 	def publish(self, domain, company):
 		RECORDS[domains.txt_name(domain)] = [domains.verification_token(company, domain)]
 
+	def verified(self, label, user=None, company=None):
+		domain = own_domain(label)
+		self.add(user or self.admin_a, domain)
+		self.publish(domain, company or self.f.A.company)
+		self.check(user or self.admin_a, domain)
+		return domain
+
 
 class TestAddingDomains(DomainCase):
-	def test_admin_adds_a_domain_and_gets_the_record_to_publish(self):
+	def test_admin_claims_a_domain_and_gets_the_record_to_publish(self):
 		domain = own_domain("www.a")
 		result = self.add(self.admin_a, domain.upper())
-		doc = frappe.get_doc("Clinic Domain", domain)
-		self.assertEqual(
-			(doc.company, doc.dns_verified, doc.is_primary, doc.tls_status),
-			(self.f.A.company, 0, 0, "Pending"),
-		)
+		claim = frappe.get_doc(CLAIM, {"domain": domain})
+		self.assertEqual((claim.company, claim.status), (self.f.A.company, "Pending"))
+		self.assertFalse(frappe.db.exists("Clinic Domain", domain))  # a claim reserves nothing
 		self.assertEqual(result["txt_name"], f"_clinic-verify.{domain}")
 		self.assertEqual(result["txt_value"], domains.verification_token(self.f.A.company, domain))
 		self.assertTrue(result["txt_value"].startswith("clinic-verify="))
@@ -77,11 +87,8 @@ class TestAddingDomains(DomainCase):
 		self.assertEqual(len(tokens), 3)
 
 	def test_refused_hosts(self):
-		pending_b = own_domain("pending.b")
-		self.add(self.admin_b, pending_b)
 		for domain in [
 			self.f.B.domain,  # verified, another clinic's
-			pending_b,  # pending, another clinic's
 			self.f.A.domain,  # already the clinic's own
 			f"someone.{PLATFORM_DOMAIN}",
 			PLATFORM_DOMAIN,
@@ -96,17 +103,40 @@ class TestAddingDomains(DomainCase):
 			with self.subTest(domain=domain), self.assertRaises(frappe.ValidationError):
 				self.add(self.admin_a, domain)
 
-	def test_only_clinic_admins_add_domains(self):
-		for user in (self.f.A.staff, self.f.platform, "Guest"):
-			with self.subTest(user=user), self.assertRaises(frappe.PermissionError):
-				self.add(user, own_domain("nope"))
+	def test_a_pending_claim_reserves_nothing_and_the_first_to_verify_wins(self):
+		contested = own_domain("contested")
+		self.add(self.admin_b, contested)  # B claims a domain it can't verify
+		self.add(self.admin_a, contested)  # the real owner can still claim it
+		self.publish(contested, self.f.A.company)
+		self.assertTrue(self.check(self.admin_a, contested)["dns_verified"])
+		self.assertEqual(frappe.db.get_value("Clinic Domain", contested, "company"), self.f.A.company)
+		self.assertFalse(frappe.db.exists(CLAIM, {"domain": contested, "company": self.f.B.company}))
+		with self.assertRaises(frappe.ValidationError):
+			self.add(self.admin_b, contested)  # now taken
 
-	def test_a_clinic_that_cannot_write_cannot_add(self):
-		with (
-			patch("clinic_network.lifecycle.can", return_value=False),
-			self.assertRaises(frappe.PermissionError),
-		):
-			self.add(self.admin_a, own_domain("suspended"))
+	def test_pending_claims_are_capped_per_clinic(self):
+		pending = frappe.db.count(CLAIM, {"company": self.f.A.company, "status": "Pending"})
+		for i in range(domains.PENDING_CLAIMS_PER_CLINIC - pending):
+			self.add(self.admin_a, own_domain(f"cap{i}"))
+		with self.assertRaises(frappe.ValidationError):
+			self.add(self.admin_a, own_domain("one-too-many"))
+
+	def test_only_clinic_admins_manage_domains(self):
+		for user in (self.f.A.staff, self.f.platform, "Guest"):
+			with self.subTest(user=user), self.assertRaises(frappe.PermissionError), set_user(user):
+				domains.add_domain(own_domain("nope"))
+			with self.subTest(user=user), self.assertRaises(frappe.PermissionError), set_user(user):
+				domains.list_domains()
+
+	def test_a_clinic_that_cannot_write_cannot_add_check_or_remove(self):
+		domain = own_domain("suspended")
+		self.add(self.admin_a, domain)
+		self.publish(domain, self.f.A.company)
+		with patch("clinic_network.lifecycle.can", return_value=False), set_user(self.admin_a):
+			for call in (domains.add_domain, domains.check_domain, domains.remove_domain):
+				with self.subTest(call=call.__name__), self.assertRaises(frappe.PermissionError):
+					call(domain)
+		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
 
 	def test_listing_shows_only_the_clinics_domains(self):
 		a, b = own_domain("list.a"), own_domain("list.b")
@@ -120,6 +150,15 @@ class TestAddingDomains(DomainCase):
 		self.assertNotIn(self.f.B.domain, listed)
 		self.assertEqual(listed[a]["txt_value"], domains.verification_token(self.f.A.company, a))
 		self.assertNotIn("txt_value", listed[self.f.A.domain])  # verified: nothing to publish
+
+	def test_errors_never_repeat_markup(self):
+		payload = "<img src=x onerror=alert(1)>.example"
+		with set_user(self.admin_a):
+			for call in (domains.add_domain, domains.check_domain, domains.remove_domain):
+				with self.subTest(call=call.__name__), self.assertRaises(frappe.ValidationError) as caught:
+					call(payload)
+				self.assertNotIn("<img", str(caught.exception))
+				frappe.clear_messages()
 
 
 class TestVerification(DomainCase):
@@ -148,9 +187,9 @@ class TestVerification(DomainCase):
 				domains.check_domain(domain)
 			with self.assertRaises(frappe.DoesNotExistError):
 				domains.remove_domain(domain)
-		self.assertEqual(frappe.db.get_value("Clinic Domain", domain, "dns_verified"), 0)
+		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
 
-	def test_hourly_job_verifies_pending_domains(self):
+	def test_hourly_job_verifies_pending_claims(self):
 		domain, other = own_domain("hourly"), own_domain("hourly-unpublished")
 		self.add(self.admin_a, domain)
 		self.add(self.admin_a, other)
@@ -158,41 +197,75 @@ class TestVerification(DomainCase):
 		with patch("frappe.enqueue"):
 			domains.verify_pending()
 		self.assertEqual(frappe.db.get_value("Clinic Domain", domain, "dns_verified"), 1)
-		self.assertEqual(frappe.db.get_value("Clinic Domain", other, "dns_verified"), 0)
+		self.assertFalse(frappe.db.exists("Clinic Domain", other))
+		self.assertTrue(frappe.db.get_value(CLAIM, {"domain": other}, "last_checked_on"))
+
+	def test_hourly_job_stops_at_its_time_budget(self):
+		self.add(self.admin_a, own_domain("budget"))
+		with patch.object(domains, "JOB_BUDGET_SECONDS", -1), patch.object(domains, "verify_claim") as verify:
+			domains.verify_pending()
+		verify.assert_not_called()
 
 	def test_unverified_claims_expire(self):
 		old, recent = own_domain("old"), own_domain("recent")
 		self.add(self.admin_b, old)
 		self.add(self.admin_b, recent)
 		frappe.db.set_value(
-			"Clinic Domain", old, "creation", add_days(now_datetime(), -8), update_modified=False
+			CLAIM, {"domain": old}, "creation", add_days(now_datetime(), -8), update_modified=False
 		)
 		with patch("frappe.enqueue"):
 			domains.verify_pending()
-		self.assertFalse(frappe.db.exists("Clinic Domain", old))
-		self.assertTrue(frappe.db.exists("Clinic Domain", recent))
-		self.assertTrue(frappe.db.exists("Clinic Domain", self.f.B.domain))  # verified ones stay
-		self.add(self.admin_a, old)  # the expired claim no longer blocks the real owner
+		self.assertFalse(frappe.db.exists(CLAIM, {"domain": old}))
+		self.assertTrue(frappe.db.exists(CLAIM, {"domain": recent}))
 
-	def test_remove_own_unverified_domain_but_not_the_primary(self):
-		domain = own_domain("remove")
-		self.add(self.admin_a, domain)
+	def test_remove_own_claim_or_domain_but_not_the_primary(self):
+		pending, verified = own_domain("remove"), self.verified("remove-verified")
+		self.add(self.admin_a, pending)
 		with set_user(self.admin_a):
-			domains.remove_domain(domain)
+			domains.remove_domain(pending)
+			domains.remove_domain(verified)
 			with self.assertRaises(frappe.ValidationError):
 				domains.remove_domain(self.f.A.domain)
+		self.assertFalse(frappe.db.exists(CLAIM, {"domain": pending}))
+		self.assertFalse(frappe.db.exists("Clinic Domain", verified))
+		self.assertFalse(frappe.db.exists(CLAIM, {"domain": verified}))
+
+
+class TestRecheck(DomainCase):
+	def test_lapsed_domain_is_withdrawn_after_the_grace_period(self):
+		domain = self.verified("lapse")
+		with patch.object(domains, "_issuer", return_value=lambda d: "Active"):
+			domains.request_certificate(domain)  # primary now
+		RECORDS.clear()  # the clinic no longer publishes its record
+		claim = frappe.db.get_value(CLAIM, {"domain": domain}, "name")
+		for _day in range(domains.RECHECK_FAILURES):
+			domains.recheck_verified()
+		self.assertTrue(frappe.db.exists("Clinic Domain", domain))  # failures, but within 72 h
+		failing_since = add_to_date(now_datetime(), hours=-(domains.RECHECK_GRACE_HOURS + 1))
+		frappe.db.set_value(CLAIM, claim, "failing_since", failing_since)
+		domains.recheck_verified()
 		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
+		self.assertFalse(frappe.db.exists(CLAIM, claim))
+		self.assertEqual(frappe.db.get_value("Clinic Domain", self.f.A.domain, "is_primary"), 1)
+		self.assertTrue(
+			frappe.db.exists(
+				"Notification Log", {"for_user": self.admin_a, "document_name": self.f.A.company}
+			)
+		)
+
+	def test_a_republished_record_resets_the_count(self):
+		domain = self.verified("flaky")
+		claim = frappe.db.get_value(CLAIM, {"domain": domain}, "name")
+		saved = dict(RECORDS)
+		RECORDS.clear()
+		domains.recheck_verified()
+		self.assertEqual(frappe.db.get_value(CLAIM, claim, "failures"), 1)
+		RECORDS.update(saved)
+		domains.recheck_verified()
+		self.assertEqual(frappe.db.get_value(CLAIM, claim, ["failures", "failing_since"]), (0, None))
 
 
 class TestCertificates(DomainCase):
-	def verified(self, label):
-		domain = own_domain(label)
-		self.add(self.admin_a, domain)
-		self.publish(domain, self.f.A.company)
-		with patch("frappe.enqueue"), set_user(self.admin_a):
-			domains.check_domain(domain)
-		return domain
-
 	def test_active_certificate_makes_the_domain_primary(self):
 		domain = self.verified("tls")
 		with patch.object(domains, "_issuer", return_value=lambda d: "Active"):
@@ -230,13 +303,8 @@ class TestCertificates(DomainCase):
 		)
 
 	def test_issuer_hook_is_used(self):
-		with patch(
-			"frappe.get_hooks",
-			return_value=[
-				"clinic_network.domains.manual_tls_issuer",
-				"clinic_network.tests.test_domains.fake_txt",
-			],
-		):
+		hooks = ["clinic_network.domains.manual_tls_issuer", "clinic_network.tests.test_domains.fake_txt"]
+		with patch("frappe.get_hooks", return_value=hooks):
 			self.assertIs(domains._issuer(), fake_txt)
 
 
@@ -253,7 +321,14 @@ class TestClinicDomainGuards(DomainCase):
 			doc.save()
 
 	def test_platform_domain_and_reserved_labels_are_refused_for_everyone(self):
-		for domain in (PLATFORM_DOMAIN, f"www.{PLATFORM_DOMAIN}", f"admin.{PLATFORM_DOMAIN}"):
+		configure(brand_names="Lumen")
+		for domain in (
+			PLATFORM_DOMAIN,
+			f"www.{PLATFORM_DOMAIN}",
+			f"admin.{PLATFORM_DOMAIN}",
+			f"mta-sts.{PLATFORM_DOMAIN}",
+			f"lumen.{PLATFORM_DOMAIN}",
+		):
 			with self.subTest(domain=domain), self.assertRaises(frappe.ValidationError):
 				self.insert(domain)
 
