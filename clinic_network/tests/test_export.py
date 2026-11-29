@@ -528,6 +528,16 @@ class TestStaleExports(ExportTestCase):
 		self.assertFalse(os.path.exists(unknown))
 		self.assertTrue(os.path.exists(stray))  # not a clinic folder's name
 
+	def test_the_sweeps_age_check_ignores_the_sites_time_zone(self):
+		# file times are epoch seconds; a site 14 hours ahead of the server must not make a fresh
+		# folder look stale
+		folder = os.path.join(frappe.get_site_path("private", "clinic_exports"), "fedcba9876543211")
+		os.makedirs(folder, exist_ok=True)
+		self.addCleanup(shutil.rmtree, folder, True)
+		with patch("frappe.utils.data.get_system_timezone", return_value="Pacific/Kiritimati"):
+			export.sweep_folders()
+		self.assertTrue(os.path.exists(folder))
+
 	def test_a_file_removed_during_the_sweeps_scan_is_skipped(self):
 		folder = os.path.join(frappe.get_site_path("private", "clinic_exports"), "fedcba9876543210")
 		os.makedirs(folder, exist_ok=True)
