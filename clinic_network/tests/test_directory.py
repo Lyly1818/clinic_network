@@ -6,6 +6,7 @@ Synthetic data only. The expected keys and statuses are copied from the contract
 """
 
 import json
+from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -75,12 +76,18 @@ def drop_listing(company: str):
 	directory().clear_cache()
 
 
+def without_built_assets():
+	"""CI installs with --skip-assets, so Frappe's page head can't render any web page (no
+	assets.json); as in test_provisioning_e2e. Production always has built assets."""
+	return patch("frappe.utils.get_assets_json", return_value={})
+
+
 def render(host: str = PLATFORM_HOST, **query) -> tuple[int, str]:
 	"""GET /directory as Guest on `host`, in-process (same transaction as the test)."""
 	from frappe.website.serve import get_response
 
 	previous = getattr(frappe.local, "request", None), frappe.local.form_dict
-	with as_user("Guest"):
+	with as_user("Guest"), without_built_assets():
 		set_request(method="GET", path="/directory", headers={"Host": host}, query_string=query)
 		frappe.local.form_dict = frappe._dict(query)
 		tenancy.resolve_clinic()
@@ -230,7 +237,11 @@ class TestNoLeak(DirectoryCase):
 
 	def test_published_text_is_escaped(self):
 		a = self.f.A
-		set_listing(a.company, "<script>alert('dir')</script>", location="<b>Lyon</b>")
+		set_listing(a.company, "Escaped Clinic", location="<b>Lyon</b>")
+		# Frappe's save sanitizer strips <script> from Data fields; write past it (as a data import or
+		# a patch could) to show the template escapes on its own.
+		frappe.db.set_value(LISTING, a.company, "display_name", "<script>alert('dir')</script>")
+		directory().clear_cache()
 		status, html = render()
 		self.assertEqual(status, 200)
 		self.assertNotIn("<script>alert('dir')</script>", html)
@@ -428,6 +439,10 @@ class TestClinicAdmin(DirectoryCase):
 
 
 class TestPageEndToEnd(EndToEndCase):
+	def request(self, method, path, host, **kwargs):
+		with without_built_assets():
+			return super().request(method, path, host, **kwargs)
+
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
