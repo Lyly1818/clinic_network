@@ -12,6 +12,7 @@ import hmac
 import ipaddress
 import re
 import time
+import unicodedata
 
 import frappe
 from frappe import _
@@ -36,6 +37,9 @@ JOB_BUDGET_SECONDS = 240  # hourly job; the rest waits for the next run (oldest 
 RECHECK_FAILURES = 3  # a verified domain is withdrawn after this many failed daily re-checks...
 RECHECK_GRACE_HOURS = 72  # ...spanning at least this long
 UNREACHABLE_DAYS = 14  # ...or when its DNS has given no answer at all for this long (lame delegation)
+ONLY_DOMAIN_GRACE_DAYS = 7  # a clinic's only verified domain is kept this much longer, then withdrawn too
+# Names outside the platform that the control lookup tries (IANA's own; any one answering is enough)
+CONTROL_NAMES = ("example.com", "iana.org")
 
 # Labels a clinic can't take as <label>.<platform domain>: operations, mail and autoconfiguration
 # names (mta-sts, autodiscover, wpad, ...), auth and payment look-alikes.
@@ -450,14 +454,18 @@ def recheck_verified() -> None:
 
 
 def _control_lookup() -> bool:
-	"""Whether the platform's own resolver works right now: a lookup of the platform domain comes
-	back, with records or with a definite "none". If it doesn't, a failed lookup of a clinic's
-	domain says nothing about that domain."""
+	"""Whether the platform's own resolver works right now: a lookup of the platform domain and of
+	at least one name outside it (CONTROL_NAMES) comes back, with records or with a definite
+	"none". The platform's own name alone proves little: it can come from a local zone or a cache
+	while the resolver reaches nothing else. If the resolver doesn't work, a failed lookup of a
+	clinic's domain says nothing about that domain."""
 	base = platform_domain()
-	if not base:
-		return False
+	return bool(base) and _answers(base) and any(_answers(name) for name in CONTROL_NAMES)
+
+
+def _answers(name: str) -> bool:
 	try:
-		txt_records(base)
+		txt_records(name)
 	except DnsLookupFailed:
 		return False
 	return True
@@ -478,23 +486,25 @@ def _recheck(name: str, platform_dns_answers) -> None:
 			_save(claim)
 			return
 		claim.unreachable_since = claim.unreachable_since or now
-		if get_datetime(claim.unreachable_since) <= add_days(now, -UNREACHABLE_DAYS):
+		overdue = get_datetime(claim.unreachable_since) <= add_days(now, -UNREACHABLE_DAYS)
+		if overdue or claim.withdrawal_due_since:
 			_withdraw(claim, unreachable=True)
 		else:
 			_save(claim)
 		return
 	claim.unreachable_since = None
 	if published:
-		claim.update({"failures": 0, "failing_since": None})
+		claim.update({"failures": 0, "failing_since": None, "withdrawal_due_since": None})
 		_save(claim)
 		return
 	claim.failures = cint(claim.failures) + 1
 	claim.failing_since = claim.failing_since or now
 	grace_over = get_datetime(claim.failing_since) <= add_to_date(now, hours=-RECHECK_GRACE_HOURS)
-	if claim.failures < RECHECK_FAILURES or not grace_over:
+	# once an only domain's last days have begun (withdrawal_due_since), only its record ends them
+	if (claim.failures >= RECHECK_FAILURES and grace_over) or claim.withdrawal_due_since:
+		_withdraw(claim)
+	else:
 		_save(claim)
-		return
-	_withdraw(claim)
 
 
 def _withdraw(claim, unreachable: bool = False) -> None:
@@ -504,38 +514,131 @@ def _withdraw(claim, unreachable: bool = False) -> None:
 		filters={"company": claim.company, "dns_verified": 1, "name": ["!=", claim.domain]},
 		limit=1,
 	)
-	if held and not others:
-		# The clinic's only domain (a clinic set up by hand): withdrawing it would take the clinic
-		# offline. Keep it, start the count again, and leave it to a person.
-		claim.update({"failures": 0, "failing_since": None, "unreachable_since": None})
-		_save(claim)
-		notify_platform_admins(
-			_(
-				"{0} no longer verifies, but it is the only domain of {1}: it was kept so the clinic stays"
-				" reachable. Please contact the clinic."
-			).format(claim.domain, claim.company),
-			"Company",
-			claim.company,
-		)
+	only = bool(held and not others)
+	if only and not _last_days_over(claim, unreachable):
 		return
+	subdomain = None
 	if held:
 		was_primary = frappe.db.get_value("Clinic Domain", claim.domain, "is_primary")
+		if only:
+			subdomain = _assign_platform_subdomain(claim.company)
 		_delete("Clinic Domain", claim.domain)
-		if was_primary and (subdomain := _primary_after_withdrawal(claim.company)):
-			_make_primary(frappe.get_doc("Clinic Domain", subdomain))
+		primary = subdomain or (was_primary and _primary_after_withdrawal(claim.company))
+		if primary:
+			_make_primary(frappe.get_doc("Clinic Domain", primary))
 	_delete(CLAIM, claim.name)
-	notify_platform_admins(
-		_("{0} was withdrawn from {1}: remove its nginx entry and certificate.").format(
-			claim.domain, claim.company
-		),
-		"Company",
-		claim.company,
+	withdrawn = _("{0} was withdrawn from {1}: remove its nginx entry and certificate.").format(
+		claim.domain, claim.company
 	)
+	if only and subdomain:
+		withdrawn += " " + _("It was the clinic's only domain: the clinic is now at {0}.").format(subdomain)
+	elif only:
+		withdrawn += " " + _("It was the clinic's only domain: the clinic has no address now. Add one.")
+	notify_platform_admins(withdrawn, "Company", claim.company)
 	if unreachable:
 		reason = _("{0} was removed from your clinic: its DNS no longer answers.")
 	else:
 		reason = _("{0} was removed from your clinic: its verification record is no longer published.")
-	notify_clinic_admins(claim.company, reason.format(claim.domain))
+	reason = reason.format(claim.domain)
+	notify_clinic_admins(claim.company, reason)
+	if only:
+		# the clinic's staff knew no other address: an in-app notice alone would never reach them
+		if subdomain:
+			where = _("Your clinic is now at {0}.").format(f"{_scheme()}://{subdomain}")
+		else:
+			where = _("Your clinic has no address at the moment. Please contact the platform's support.")
+		email_clinic_admins(
+			claim.company, _("{0} was removed from your clinic").format(claim.domain), f"{reason} {where}"
+		)
+
+
+def _last_days_over(claim, unreachable: bool) -> bool:
+	"""A clinic's only verified domain (a clinic set up by hand, with no platform subdomain) that is
+	due for withdrawal is kept ONLY_DOMAIN_GRACE_DAYS longer, so the clinic can publish its record
+	again; the counts are not started again. Not for ever: a lapsed domain can be registered by
+	someone else, who would then receive the clinic's logins. Returns whether those days are over;
+	on the first of them, tells the platform and the clinic."""
+	now = now_datetime()
+	if claim.withdrawal_due_since:
+		over = get_datetime(claim.withdrawal_due_since) <= add_days(now, -ONLY_DOMAIN_GRACE_DAYS)
+		if not over:
+			_save(claim)
+		return over
+	claim.withdrawal_due_since = now
+	_save(claim)
+	notify_platform_admins(
+		_(
+			"{0} no longer verifies and is the only domain of {1}. The clinic was told; unless its"
+			" record is published again, the domain is withdrawn in {2} days."
+		).format(claim.domain, claim.company, ONLY_DOMAIN_GRACE_DAYS),
+		"Company",
+		claim.company,
+	)
+	if unreachable:
+		notice = _(
+			"{0} can no longer be verified as your clinic's: its DNS no longer answers. Unless its"
+			" verification record can be read again within {1} days, {0} is removed from your clinic."
+		)
+	else:
+		notice = _(
+			"{0} can no longer be verified as your clinic's: its verification record is no longer"
+			" published. Unless it is published again within {1} days, {0} is removed from your clinic."
+		)
+	notice = notice.format(claim.domain, ONLY_DOMAIN_GRACE_DAYS)
+	notify_clinic_admins(claim.company, notice)
+	record = _("The record to publish: a TXT record named {0} with the value {1}").format(
+		txt_name(claim.domain), verification_token(claim.company, claim.domain)
+	)
+	email_clinic_admins(
+		claim.company,
+		_("{0} is about to be removed from your clinic").format(claim.domain),
+		f"{notice} {record}",
+	)
+	return False
+
+
+def _slug_base(company: str) -> str:
+	"""A platform label made from the clinic's name."""
+	name = frappe.db.get_value("Clinic Account", {"company": company}, "clinic_name") or company
+	plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+	slug = re.sub(r"[^a-z0-9]+", "-", plain).strip("-")[:30].strip("-")
+	return slug if len(slug) >= 3 else "clinic"
+
+
+def _assign_platform_subdomain(company: str) -> str | None:
+	"""Create a platform subdomain for a clinic that has none (the wildcard DNS record and
+	certificate cover it), under the same rules as a signup's address. None if no platform domain
+	is configured."""
+	from clinic_network import provisioning  # provisioning imports this module
+
+	base = platform_domain()
+	if not base:
+		return None
+	name = _slug_base(company)
+	suffixed = [
+		f"{stem}-{frappe.generate_hash(length=6).lower()}" for stem in (name, name, "clinic", "clinic")
+	]
+	slug = next(
+		(candidate for candidate in (name, *suffixed) if provisioning.slug_available(candidate)), None
+	)
+	if not slug:
+		frappe.throw(_("No platform address could be found for {0}.").format(company))
+	host = f"{slug}.{base}"
+	frappe.get_doc(
+		{
+			"doctype": "Clinic Domain",
+			"domain": host,
+			"company": company,
+			"is_primary": 0,
+			"dns_verified": 1,
+			"tls_status": TLS_ACTIVE,
+		}
+	).insert()
+	return host
+
+
+def _scheme() -> str:
+	return settings().url_scheme or "https"
 
 
 def _primary_after_withdrawal(company: str) -> str | None:
@@ -586,7 +689,7 @@ def _commit() -> None:
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 
-def _notify(users, subject: str, doctype: str, name: str) -> None:
+def notify_users(users, subject: str, doctype: str, name: str) -> None:
 	for user in sorted(set(users)):
 		if not frappe.db.get_value("User", user, "enabled"):
 			continue
@@ -608,10 +711,10 @@ def notify_platform_admins(subject: str, doctype: str, name: str) -> None:
 	users = frappe.get_all(
 		"Has Role", filters={"role": "Platform Admin", "parenttype": "User"}, pluck="parent"
 	)
-	_notify(users, subject, doctype, name)
+	notify_users(users, subject, doctype, name)
 
 
-def notify_clinic_admins(company: str, subject: str) -> None:
+def _clinic_admins(company: str) -> list[str]:
 	members = frappe.get_all(
 		"User Permission", filters={"allow": "Company", "for_value": company}, pluck="user"
 	)
@@ -621,4 +724,25 @@ def notify_clinic_admins(company: str, subject: str) -> None:
 		pluck="parent",
 	)
 	contact = frappe.db.get_value("Clinic Account", {"company": company}, "primary_contact")
-	_notify(admins + ([contact] if contact else []), subject, "Company", company)
+	return sorted({*admins, *([contact] if contact else [])})
+
+
+def notify_clinic_admins(company: str, subject: str) -> None:
+	notify_users(_clinic_admins(company), subject, "Company", company)
+
+
+def email_clinic_admins(company: str, subject: str, message: str) -> None:
+	"""Best effort: the job that withdraws a domain must not depend on outgoing mail."""
+	recipients = [user for user in _clinic_admins(company) if frappe.db.get_value("User", user, "enabled")]
+	if not recipients:
+		return
+	try:
+		_send_mail(recipients, subject, message)
+	except frappe.OutgoingEmailError:
+		frappe.clear_messages()
+		frappe.log_error(title=f"Clinic domain notice not sent to {company}")
+
+
+def _send_mail(recipients: list[str], subject: str, message: str) -> None:
+	# Email Queue: sent only if the transaction commits.
+	frappe.sendmail(recipients=recipients, subject=subject, message=message)

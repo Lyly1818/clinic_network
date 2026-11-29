@@ -19,6 +19,7 @@ from clinic_network import api, crypto, lifecycle, provisioning, tenancy
 from clinic_network.tests.fixtures import make_two_clinics
 from clinic_network.tests.provisioning_helpers import (
 	PLATFORM_DOMAIN,
+	bulk_release,
 	configure,
 	confirmed_signup,
 	guest_signup,
@@ -661,7 +662,7 @@ class TestProvisioning(ProvisioningCase):
 			with self.assertRaises(frappe.ValidationError):
 				provisioning.release_held()  # everything, by accident: refused
 			self.assertEqual(frappe.db.get_value("Clinic Signup", names[0], "status"), "Held")
-			self.assertGreaterEqual(provisioning.release_held(all=1), 2)
+			self.assertGreaterEqual(bulk_release(all=1)[0], 2)
 		for name in names:
 			status, slug, email = frappe.db.get_value(
 				"Clinic Signup", name, ["status", "claimed_slug", "email"]
@@ -683,16 +684,108 @@ class TestProvisioning(ProvisioningCase):
 		names = (same_net, same_net_too, same_domain, old)
 		statuses = lambda: tuple(frappe.db.get_value("Clinic Signup", n, "status") for n in names)  # noqa: E731
 		with mailbox(), set_user(self.f.platform):
-			provisioning.release_held(ip="2001:db8:9:9::77")  # one IPv6 /64
+			bulk_release(ip="2001:db8:9:9::77")  # one IPv6 /64
 			self.assertEqual(statuses(), ("Released", "Released", "Held", "Held"))
-			provisioning.release_held(email_domain="FLOOD.example")
+			bulk_release(email_domain="FLOOD.example")
 			self.assertEqual(statuses(), ("Released", "Released", "Released", "Held"))
-			provisioning.release_held(
-				since=str(add_to_date(now_datetime(), days=-1))
-			)  # nothing recent is left
+			bulk_release(since=str(add_to_date(now_datetime(), days=-1)))  # nothing recent is left
 			self.assertEqual(statuses()[3], "Held")
-			provisioning.release_held(until=str(add_to_date(now_datetime(), days=-1)))
+			bulk_release(until=str(add_to_date(now_datetime(), days=-1)))
 			self.assertEqual(statuses()[3], "Released")
+
+	def status(self, name):
+		return frappe.db.get_value("Clinic Signup", name, "status")
+
+	def bulk_notices(self):
+		return frappe.get_all(
+			"Notification Log",
+			filters={"for_user": self.f.platform, "subject": ["like", "Bulk release finished%"]},
+			pluck="subject",
+		)
+
+	def test_bulk_release_runs_in_the_background_in_chunks(self):
+		# After a flood there can be thousands: one request transaction would hit the web worker's
+		# timeout or Frappe's write limit.
+		with mailbox() as box:
+			names = [self.held(box, email=f"{i}-{unique_slug()}@chunks.example") for i in range(5)]
+		with mailbox(), set_user(self.f.platform), patch.object(provisioning, "RELEASE_CHUNK", 2):
+			with patch("frappe.enqueue") as enqueue:
+				self.assertEqual(provisioning.release_held(email_domain="chunks.example"), 5)
+			self.assertEqual({self.status(name) for name in names}, {"Held"})  # nothing in the request
+			self.assertEqual(enqueue.call_args.args[0], "clinic_network.provisioning.release_held_job")
+			self.assertEqual(enqueue.call_args.kwargs["queue"], "long")
+			_count, commits = bulk_release(email_domain="chunks.example")
+		self.assertEqual(commits.call_count, 4)  # one per chunk (2 + 2 + 1), then the report
+		self.assertEqual({self.status(name) for name in names}, {"Released"})
+
+	def test_bulk_release_leaves_changed_rows_alone_and_reports(self):
+		with mailbox() as box:
+			retried, failed, gone, held = (
+				self.held(box, email=f"{i}-{unique_slug()}@changed.example") for i in range(4)
+			)
+
+		def meanwhile():  # between the request and the job
+			frappe.db.set_value("Clinic Signup", retried, "status", "Verified")  # a person retried it
+			frappe.db.set_value("Clinic Signup", failed, "status", "Failed")
+			frappe.delete_doc("Clinic Signup", gone, force=True, ignore_permissions=True)
+
+		before = len(self.bulk_notices())
+		with mailbox() as box, set_user(self.f.platform):
+			count, _commits = bulk_release(before_job=meanwhile, email_domain="changed.example")
+		self.assertEqual(count, 4)
+		# the bulk release is for held signups only: a failed one is a person's decision
+		self.assertEqual(
+			(self.status(retried), self.status(failed), self.status(held)), ("Verified", "Failed", "Released")
+		)
+		self.assertEqual(len(box.sent), 1)
+		notices = self.bulk_notices()
+		self.assertEqual(len(notices), before + 1)  # the Platform Admin who asked is told the outcome
+		self.assertIn("1 released", notices[0])
+		self.assertIn("3 left alone", notices[0])
+
+	def test_one_row_that_fails_does_not_undo_the_batch(self):
+		with mailbox() as box:
+			first, bad, last = (self.held(box, email=f"{i}-{unique_slug()}@bad.example") for i in range(3))
+		release = provisioning._release
+
+		def flaky(doc):
+			if doc.name == bad:
+				raise RuntimeError("synthetic failure")
+			return release(doc)
+
+		with mailbox(), set_user(self.f.platform), patch.object(provisioning, "_release", side_effect=flaky):
+			bulk_release(email_domain="bad.example")
+		self.assertEqual(
+			(self.status(first), self.status(bad), self.status(last)), ("Released", "Held", "Released")
+		)
+		self.assertTrue(
+			frappe.db.exists("Error Log", {"reference_doctype": "Clinic Signup", "reference_name": bad})
+		)
+		self.assertIn("2 released", self.bulk_notices()[0])
+
+	def test_bulk_release_refuses_an_invalid_ip(self):
+		# "unknown" is what a signup without an address is counted under: as a filter it would match
+		# every such row.
+		with mailbox() as box:
+			name = self.held(box)
+		frappe.db.set_value("Clinic Signup", name, "request_ip", None)
+		with set_user(self.f.platform), patch("frappe.enqueue") as enqueue:
+			for ip in ("unknown", "not-an-ip", "203.0.113", " "):
+				with self.subTest(ip=ip), self.assertRaises(frappe.ValidationError):
+					provisioning.release_held(ip=ip)
+		enqueue.assert_not_called()
+		self.assertEqual(self.status(name), "Held")
+
+	def test_release_goes_through_when_its_notice_cannot_be_sent(self):
+		with mailbox() as box:
+			name = self.held(box)
+		no_mail = patch.object(
+			provisioning, "_send_mail", side_effect=frappe.OutgoingEmailError("no account")
+		)
+		with set_user(self.f.platform), no_mail:
+			provisioning.release(name)  # cleaning up must not depend on outgoing mail
+		self.assertEqual(self.status(name), "Released")
+		self.assertTrue(frappe.db.exists("Error Log", {"method": ["like", f"%{name}%release notice%"]}))
 
 	def test_resend_is_offered_until_the_admin_has_a_password(self):
 		signup, _box = self.provisioned()
@@ -799,8 +892,8 @@ class TestProvisioning(ProvisioningCase):
 		with mailbox() as box:
 			name = confirmed_signup(box)
 		frappe.db.set_value("Clinic Signup", name, "status", "Held")
-		with set_user(self.f.platform):
-			provisioning.release(name)  # no outgoing mail account here: the release still goes through
+		with mailbox(), set_user(self.f.platform):
+			provisioning.release(name)
 		old = add_to_date(now_datetime(), days=-(provisioning.SIGNUP_RETENTION_DAYS + 1))
 		frappe.db.set_value("Clinic Signup", name, "creation", old, update_modified=False)
 		provisioning.expire_signups()

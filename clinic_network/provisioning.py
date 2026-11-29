@@ -35,6 +35,7 @@ ACTIVATIONS_PER_HOUR = 10  # per IP (IPv6: per /64)
 MAILS_PER_ADDRESS = 3  # per day
 SIGNUP_RETENTION_DAYS = 30  # unconfirmed signups are deleted after this (data minimisation)
 MAX_ATTEMPTS = 3  # provisioning attempts before a person has to look (a job that kills its worker)
+RELEASE_CHUNK = 50  # signups per transaction in a bulk release
 
 _SLUG = re.compile(r"[a-z0-9][a-z0-9-]{1,38}[a-z0-9]")
 _CLINIC_NAME = re.compile(r"[^\W_][\w .,&'()-]{1,79}")
@@ -102,16 +103,21 @@ def allowed_countries() -> list[str]:
 def check_slug(slug: str | None) -> str:
 	"""The normalised slug, or SlugUnavailable: malformed, reserved and taken get one answer."""
 	slug = (slug or "").strip().lower()
-	brands = [re.sub(r"[^a-z0-9]", "", brand) for brand in domains.brand_names()]
-	if (
-		not _SLUG.fullmatch(slug)
-		or "--" in slug
-		or domains.is_reserved(slug)
-		or any(brand and brand in slug.replace("-", "") for brand in brands)
-		or _slug_taken(slug)
-	):
+	if not slug_available(slug):
 		frappe.throw(_("This address is not available. Choose another one."), SlugUnavailable)
 	return slug
+
+
+def slug_available(slug: str) -> bool:
+	"""Whether a normalised slug is well-formed, not reserved, not a brand name and not taken."""
+	brands = [re.sub(r"[^a-z0-9]", "", brand) for brand in domains.brand_names()]
+	return bool(
+		_SLUG.fullmatch(slug)
+		and "--" not in slug
+		and not domains.is_reserved(slug)
+		and not any(brand and brand in slug.replace("-", "") for brand in brands)
+		and not _slug_taken(slug)
+	)
 
 
 def _slug_taken(slug: str) -> bool:
@@ -348,10 +354,19 @@ def release_held(
 ) -> int:
 	"""Platform Admin: release Held signups together (after a flood, say): those confirmed in a time
 	window, from one network (an IP; IPv6 by /64) or with one email domain; or every one, only with
-	an explicit all=1. Each signer is told to sign up again. Returns how many."""
+	an explicit all=1. Each signer is told to sign up again.
+
+	Returns how many matched. They are released by a background job (there can be thousands), which
+	tells the caller the outcome in a notification."""
 	frappe.only_for(domains.PLATFORM_ADMIN_ROLES)
 	if not (since or until or ip or email_domain or cint(all)):
 		frappe.throw(_("Say which held signups to release, or pass all=1 to release every one."))
+	if ip:
+		try:
+			ipaddress.ip_address(ip.strip())
+		except ValueError:
+			# anything else would be compared as text: "unknown" matches every signup with no address
+			frappe.throw(_("Enter a valid IP address."))
 	filters = [["status", "=", HELD]]
 	if since:
 		filters.append(["verified_on", ">=", get_datetime(since)])
@@ -363,9 +378,56 @@ def release_held(
 	if email_domain:
 		suffix = "@" + email_domain.strip().lower().lstrip("@")
 		rows = [r for r in rows if (r.email or "").lower().endswith(suffix)]
-	for row in rows:
-		release(row.name)
+	if rows:
+		frappe.enqueue(
+			"clinic_network.provisioning.release_held_job",
+			queue="long",
+			timeout=3600,
+			names=[r.name for r in rows],
+			requested_by=frappe.session.user,
+			enqueue_after_commit=True,
+		)
 	return len(rows)
+
+
+def release_held_job(names: list[str], requested_by: str) -> None:
+	"""Background job of release_held: RELEASE_CHUNK signups per transaction. A signup that is no
+	longer Held (retried or released meanwhile), is gone, or fails is left alone and counted; it
+	never undoes the others."""
+	released = 0
+	for start in range(0, len(names), RELEASE_CHUNK):
+		for name in names[start : start + RELEASE_CHUNK]:
+			released += _release_if_held(name)
+		_commit()
+	domains.notify_users(
+		[requested_by],
+		_(
+			"Bulk release finished: {0} released, {1} left alone (no longer held, or failed: see the"
+			" Error Log)."
+		).format(released, len(names) - released),
+		domains.SETTINGS,
+		domains.SETTINGS,
+	)
+	_commit()
+
+
+def _release_if_held(name: str) -> int:
+	savepoint = f"clinic_release_{frappe.generate_hash(length=10)}"
+	frappe.db.savepoint(savepoint)
+	try:
+		if not frappe.db.exists(SIGNUP, name):
+			return 0
+		doc = frappe.get_doc(SIGNUP, name, for_update=True)
+		if doc.status != HELD:
+			return 0
+		_release(doc)
+	except Exception:
+		frappe.db.rollback(save_point=savepoint)
+		frappe.log_error(
+			title=f"Clinic signup {name}: bulk release failed", reference_doctype=SIGNUP, reference_name=name
+		)
+		return 0
+	return 1
 
 
 @frappe.whitelist(methods=["POST"])
@@ -388,6 +450,10 @@ def release(signup: str) -> None:
 	doc = frappe.get_doc(SIGNUP, signup, for_update=True)
 	if doc.status not in (FAILED, HELD):
 		frappe.throw(_("Only a held or failed signup can be released."))
+	_release(doc)
+
+
+def _release(doc) -> None:
 	if doc.company and (
 		frappe.db.exists("Clinic Account", {"company": doc.company})
 		or frappe.db.exists("Clinic Lifecycle Event", {"company": doc.company})
@@ -407,7 +473,7 @@ def release(signup: str) -> None:
 	except frappe.OutgoingEmailError:
 		# cleaning up (after a flood, say) must not depend on outgoing mail
 		frappe.clear_messages()
-		frappe.log_error(title=f"Clinic signup {signup}: release notice not sent")
+		frappe.log_error(title=f"Clinic signup {doc.name}: release notice not sent")
 
 
 # --- the job ---------------------------------------------------------------------------------------

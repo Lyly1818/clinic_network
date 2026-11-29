@@ -11,7 +11,8 @@
   "last_checked_on",
   "failures",
   "failing_since",
-  "unreachable_since"
+  "unreachable_since",
+  "withdrawal_due_since"
  ],
  "fields": [
   {
@@ -76,10 +77,18 @@
    "label": "DNS Unreachable Since",
    "read_only": 1,
    "no_copy": 1
+  },
+  {
+   "fieldname": "withdrawal_due_since",
+   "fieldtype": "Datetime",
+   "label": "Withdrawal Due Since",
+   "read_only": 1,
+   "no_copy": 1,
+   "description": "Set when this domain stopped verifying while it was the clinic's only one: it is withdrawn a fixed number of days later."
   }
  ],
  "links": [],
- "modified": "2026-11-29 14:00:00.000000",
+ "modified": "2026-11-29 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Domain Claim",

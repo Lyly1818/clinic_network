@@ -1,6 +1,7 @@
 """Custom domains: a clinic adds its own domain with only a DNS change (spec 3.1, 12 Phase 2;
 specs/003-provisioning US4). DNS and TLS go through adapters; tests use fakes."""
 
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import frappe
@@ -25,6 +26,18 @@ def domains_unreachable(name):
 	if name.startswith(domains.TXT_PREFIX):
 		raise domains.DnsLookupFailed(name)
 	return []
+
+
+@contextmanager
+def domain_mail():
+	"""Captures the emails the domain jobs send (domains._send_mail)."""
+	sent = []
+
+	def capture(recipients, subject, message):
+		sent.append({"to": recipients, "subject": subject, "message": message})
+
+	with patch.object(domains, "_send_mail", side_effect=capture):
+		yield sent
 
 
 def own_domain(label: str) -> str:
@@ -320,39 +333,187 @@ class TestRecheck(DomainCase):
 		self.assertTrue(frappe.db.exists("Clinic Domain", domain))
 		self.assertTrue(frappe.db.exists(CLAIM, claim))
 
-	def test_a_clinics_only_domain_is_kept_and_reported(self):
-		# A clinic set up by hand, with no platform subdomain: withdrawing its only verified domain
-		# would take it offline.
-		domain = self.verified("only")
-		claim = frappe.db.get_value(CLAIM, {"domain": domain}, "name")
+	def undo_afterwards(self):
+		"""These tests change the fixture clinic's domains: put everything back for the next test."""
+		savepoint = f"test_{frappe.generate_hash(length=10)}"
+		frappe.db.savepoint(savepoint)
+
+		def undo():
+			frappe.db.rollback(save_point=savepoint)
+			tenancy.clear_domain_cache()
+
+		self.addCleanup(undo)
+
+	def only_domain(self, label):
+		"""A verified domain that is clinic A's only one (a clinic set up by hand, with no platform
+		subdomain), and its claim."""
+		self.undo_afterwards()
+		domain = self.verified(label)
 		others = frappe.get_all(
 			"Clinic Domain", filters={"company": self.f.A.company, "name": ["!=", domain]}, pluck="name"
 		)
 		for other in others:
 			frappe.db.set_value("Clinic Domain", other, "dns_verified", 0)
 		tenancy.clear_domain_cache()
-		RECORDS.clear()  # its record is gone...
-		failing_since = add_to_date(now_datetime(), hours=-(domains.RECHECK_GRACE_HOURS + 1))
-		frappe.db.set_value(
-			CLAIM, claim, {"failures": domains.RECHECK_FAILURES, "failing_since": failing_since}
-		)
-		domains.recheck_verified()
-		self.assertTrue(frappe.db.exists("Clinic Domain", domain))  # ...but the clinic stays reachable
-		self.assertEqual(tenancy.clinic_for_host(domain), self.f.A.company)
-		subjects = frappe.get_all(
+		return domain, frappe.db.get_value(CLAIM, {"domain": domain}, "name")
+
+	def overdue(self, claim, unreachable=False):
+		"""The claim's domain is due for withdrawal at the next re-check."""
+		if unreachable:
+			long_ago = add_to_date(now_datetime(), days=-(domains.UNREACHABLE_DAYS + 1))
+			frappe.db.set_value(CLAIM, claim, "unreachable_since", long_ago)
+		else:
+			failing_since = add_to_date(now_datetime(), hours=-(domains.RECHECK_GRACE_HOURS + 1))
+			frappe.db.set_value(
+				CLAIM, claim, {"failures": domains.RECHECK_FAILURES, "failing_since": failing_since}
+			)
+
+	def notices(self, user, domain):
+		return frappe.get_all(
 			"Notification Log",
-			filters={"for_user": self.f.platform, "subject": ["like", f"%{domain}%"]},
+			filters={"for_user": user, "subject": ["like", f"%{domain}%"]},
 			pluck="subject",
 		)
-		self.assertTrue(any("only" in subject for subject in subjects), subjects)
-		# with another verified domain again, the next failed run withdraws it
-		for other in others:
-			frappe.db.set_value("Clinic Domain", other, "dns_verified", 1)
-		frappe.db.set_value(
-			CLAIM, claim, {"failures": domains.RECHECK_FAILURES, "failing_since": failing_since}
+
+	def test_a_clinics_only_domain_is_kept_for_a_bounded_grace_period_then_withdrawn(self):
+		# A lapsed domain can be registered again by someone else, who would then receive the
+		# clinic's logins. Keeping it for ever "so the clinic stays reachable" is not an option.
+		domain, claim = self.only_domain("only")
+		RECORDS.clear()  # its record is gone
+		self.overdue(claim)
+		with domain_mail() as mail:
+			domains.recheck_verified()
+		# kept for now, and the count is not started again
+		self.assertEqual(tenancy.clinic_for_host(domain), self.f.A.company)
+		failures, failing_since, due = frappe.db.get_value(
+			CLAIM, claim, ["failures", "failing_since", "withdrawal_due_since"]
 		)
+		self.assertGreater(failures, domains.RECHECK_FAILURES)
+		self.assertTrue(failing_since and due)
+		# the platform and the clinic are told, the clinic by email too (it may be unable to sign in)
+		self.assertTrue(self.notices(self.f.platform, domain))
+		self.assertTrue(self.notices(self.admin_a, domain))
+		(notice,) = [m for m in mail if self.admin_a in m["to"]]
+		self.assertIn(domains.txt_name(domain), notice["message"])
+		self.assertIn(domains.verification_token(self.f.A.company, domain), notice["message"])
+		self.assertIn(f"{domains.ONLY_DOMAIN_GRACE_DAYS} days", notice["message"])
+
+		# the next days: still kept, and nobody is told again
+		told = len(self.notices(self.f.platform, domain)), len(self.notices(self.admin_a, domain))
+		with domain_mail() as mail:
+			domains.recheck_verified()
+		self.assertTrue(frappe.db.exists("Clinic Domain", domain))
+		self.assertEqual(
+			(len(self.notices(self.f.platform, domain)), len(self.notices(self.admin_a, domain))), told
+		)
+		self.assertFalse(mail)
+
+		# the grace period is over: the clinic gets a platform subdomain and the domain is withdrawn
+		almost = add_to_date(now_datetime(), days=-(domains.ONLY_DOMAIN_GRACE_DAYS - 1))
+		frappe.db.set_value(CLAIM, claim, "withdrawal_due_since", almost)
 		domains.recheck_verified()
+		self.assertTrue(frappe.db.exists("Clinic Domain", domain))
+		over = add_to_date(now_datetime(), days=-(domains.ONLY_DOMAIN_GRACE_DAYS + 1))
+		frappe.db.set_value(CLAIM, claim, "withdrawal_due_since", over)
+		with domain_mail() as mail:
+			domains.recheck_verified()
 		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
+		self.assertFalse(frappe.db.exists(CLAIM, claim))
+		self.assertIsNone(tenancy.clinic_for_host(domain))
+		(subdomain,) = frappe.get_all(
+			"Clinic Domain", filters={"company": self.f.A.company, "dns_verified": 1}, pluck="name"
+		)
+		label = domains.platform_label(subdomain)
+		self.assertTrue(label and provisioning._SLUG.fullmatch(label), subdomain)
+		self.assertEqual(frappe.db.get_value("Clinic Domain", subdomain, "is_primary"), 1)
+		self.assertEqual(tenancy.clinic_for_host(subdomain), self.f.A.company)
+		(notice,) = [m for m in mail if self.admin_a in m["to"]]
+		self.assertIn(f"https://{subdomain}", notice["message"])  # where the clinic is now
+		self.assertTrue(any(subdomain in subject for subject in self.notices(self.f.platform, domain)))
+
+	def test_an_only_domain_whose_dns_stays_unreachable_gets_the_same_grace_period(self):
+		domain, claim = self.only_domain("only-lame")
+		self.overdue(claim, unreachable=True)
+		with patch.object(domains, "txt_records", side_effect=domains_unreachable):
+			with domain_mail() as mail:
+				domains.recheck_verified()
+			self.assertTrue(frappe.db.exists("Clinic Domain", domain))
+			self.assertTrue(frappe.db.get_value(CLAIM, claim, "unreachable_since"))  # not started again
+			(notice,) = [m for m in mail if self.admin_a in m["to"]]
+			self.assertIn("DNS no longer answers", notice["message"])
+			over = add_to_date(now_datetime(), days=-(domains.ONLY_DOMAIN_GRACE_DAYS + 1))
+			frappe.db.set_value(CLAIM, claim, "withdrawal_due_since", over)
+			domains.recheck_verified()
+		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
+
+	def test_republishing_the_record_ends_the_grace_period(self):
+		domain, claim = self.only_domain("only-back")
+		saved = dict(RECORDS)
+		RECORDS.clear()
+		self.overdue(claim)
+		domains.recheck_verified()
+		self.assertTrue(frappe.db.get_value(CLAIM, claim, "withdrawal_due_since"))
+		RECORDS.update(saved)
+		domains.recheck_verified()
+		self.assertEqual(
+			frappe.db.get_value(CLAIM, claim, ["failures", "failing_since", "withdrawal_due_since"]),
+			(0, None, None),
+		)
+		self.assertTrue(frappe.db.exists("Clinic Domain", domain))
+
+	def test_an_only_domain_is_withdrawn_even_when_no_subdomain_can_be_given(self):
+		# No platform domain is configured: the clinic is left without an address (a Platform Admin
+		# has to add one) rather than on a domain that may be in someone else's hands.
+		domain, claim = self.only_domain("only-bare")
+		RECORDS.clear()
+		self.overdue(claim)
+		over = add_to_date(now_datetime(), days=-(domains.ONLY_DOMAIN_GRACE_DAYS + 1))
+		frappe.db.set_value(CLAIM, claim, "withdrawal_due_since", over)
+		with patch.object(domains, "platform_domain", return_value=""):
+			domains.recheck_verified()
+		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
+		self.assertFalse(
+			frappe.get_all("Clinic Domain", filters={"company": self.f.A.company, "dns_verified": 1})
+		)
+		self.assertTrue(any("no address" in subject for subject in self.notices(self.f.platform, domain)))
+
+	def test_the_subdomain_given_to_a_clinic_is_free_and_allowed(self):
+		self.undo_afterwards()
+		base = domains._slug_base(self.f.A.company)
+		self.assertTrue(provisioning._SLUG.fullmatch(base), base)
+		first = domains._assign_platform_subdomain(self.f.A.company)
+		self.assertEqual(first, f"{base}.{PLATFORM_DOMAIN}")
+		second = domains._assign_platform_subdomain(self.f.A.company)  # the plain name is taken now
+		self.assertNotEqual(second, first)
+		self.assertTrue(provisioning._SLUG.fullmatch(domains.platform_label(second)), second)
+		with patch.object(domains, "_slug_base", return_value="admin"):  # a reserved label
+			third = domains._assign_platform_subdomain(self.f.A.company)
+		self.assertNotEqual(domains.platform_label(third), "admin")
+		self.assertFalse(domains.is_reserved(domains.platform_label(third)))
+
+	def test_the_control_lookup_needs_a_name_outside_the_platform(self):
+		# The platform's own name can come from a local zone or a cache while the resolver reaches
+		# nothing else: then a failed lookup of a clinic's domain still says nothing about it.
+		domain = self.verified("control")
+		claim = frappe.db.get_value(CLAIM, {"domain": domain}, "name")
+
+		def only_the_platform_answers(name):
+			if name == PLATFORM_DOMAIN:
+				return []
+			raise domains.DnsLookupFailed(name)
+
+		with patch.object(domains, "txt_records", side_effect=only_the_platform_answers):
+			domains.recheck_verified()
+		self.assertIsNone(frappe.db.get_value(CLAIM, claim, "unreachable_since"))
+
+		def one_outside_name_answers(name):
+			if name in (PLATFORM_DOMAIN, domains.CONTROL_NAMES[-1]):
+				return []
+			raise domains.DnsLookupFailed(name)
+
+		with patch.object(domains, "txt_records", side_effect=one_outside_name_answers):
+			domains.recheck_verified()
+		self.assertTrue(frappe.db.get_value(CLAIM, claim, "unreachable_since"))
 
 	def test_an_answer_ends_an_unreachable_spell(self):
 		domain = self.verified("back")

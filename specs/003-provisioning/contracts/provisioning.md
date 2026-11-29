@@ -10,12 +10,17 @@ Internal to `clinic_network` (not part of `clinic_network.api`). Source spec: 3.
 | `clinic_network.provisioning.verify_signup` | POST | Guest | 10 / hour / IP (IPv6: /64) | `{"message": <text>}` |
 | `clinic_network.provisioning.retry` | POST | Platform Admin, System Manager | — | `None` (Held or Failed → Verified, queued) |
 | `clinic_network.provisioning.release` | POST | Platform Admin, System Manager | — | `None` (Held or Failed → Released, claims freed) |
-| `clinic_network.provisioning.release_held(since, until, ip, email_domain, all)` | POST | Platform Admin, System Manager | — | number of Held signups released: those confirmed in a time window, from one network (an IP; IPv6 by /64) or with one email domain; every one only with an explicit `all=1` (no filter and no `all` is refused) |
-
-A released signer is emailed that the sign-up wasn't completed and to sign up again (best effort:
-the release doesn't depend on outgoing mail).
+| `clinic_network.provisioning.release_held(since, until, ip, email_domain, all)` | POST | Platform Admin, System Manager | — | number of Held signups that matched (released by a background job, see below) |
 | `clinic_network.provisioning.resend_activation` | POST | Platform Admin, System Manager | — | `None` (new activation link emailed; the old one stops working) |
 
+- **`release_held`** matches the Held signups confirmed in a time window, from one network (`ip`:
+  a valid IP address, anything else is refused; IPv6 by /64) or with one email domain; every one
+  only with an explicit `all=1` (no filter and no `all` is refused). It only queues
+  `provisioning.release_held_job` (queue `long`), which releases them 50 per transaction. A signup
+  that is no longer Held by then (retried, released, deleted), or whose release fails, is left alone
+  and counted; it never undoes the others. The caller gets a notification with both counts.
+- A released signer is emailed that the sign-up wasn't completed and to sign up again (best effort:
+  the release doesn't depend on outgoing mail).
 - **Off by default**: `signup_enabled` is 0 until a person switches it on.
 - **Countries**: only `signup_countries` (default United States) can sign up. Their ERPNext regional
   Custom Fields are created on migrate and when the setting changes, never during a build. The UAE
@@ -159,11 +164,20 @@ clinic; pending claims expire after `domain_claim_days` (7).
   say so). A lookup that fails either way (timeout, no name server: `domains.DnsLookupFailed`)
   doesn't count, unless the domain's DNS gives no answer at all for 14 days (lame delegation,
   SERVFAIL): then it is withdrawn too, and the clinic is told its DNS no longer answers. That
-  count runs only while a control lookup of the platform domain succeeds in the same run: an
-  outage of the platform's own resolver never counts against anyone. A domain that is the clinic's
-  **only** verified domain is never withdrawn: it is kept, the count starts again and Platform
-  Admins are told to contact the clinic. Domains a Platform Admin created by hand have no claim and
-  aren't re-checked.
+  count runs only while a control lookup succeeds in the same run (the platform domain and at
+  least one name outside it, `domains.CONTROL_NAMES`): an outage of the platform's own resolver
+  never counts against anyone. Domains a Platform Admin created by hand have no claim and aren't
+  re-checked.
+- **A clinic's only verified domain** (a clinic set up by hand, with no platform subdomain) that is
+  due for withdrawal is kept 7 more days (`domains.ONLY_DOMAIN_GRACE_DAYS`,
+  `Clinic Domain Claim.withdrawal_due_since`), not for ever: a lapsed domain can be registered by
+  someone else, who would then receive the clinic's logins. On the first of those days the Platform
+  Admins and the clinic's admins are told, the clinic by email too, with the record to publish. The
+  counts are not started again; only the record verifying again ends the 7 days. After them the
+  clinic gets a platform subdomain made from its name (same rules as a signup's address), which
+  becomes its primary domain, the domain is withdrawn, and the clinic's admins are emailed the new
+  address. With no platform domain configured the domain is withdrawn all the same and the Platform
+  Admins are told the clinic has no address.
 - On verification, `domains.request_certificate(domain)` is queued after commit.
 
 ### TLS adapter (hook point)
