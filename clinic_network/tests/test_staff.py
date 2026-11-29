@@ -557,6 +557,140 @@ class TestChanges(StaffCase):
 			staff.check_request()  # an enabled member: nothing
 
 
+class TestInvitesOfFormerAdmins(StaffCase):
+	"""An invite works only while its sender is still an active Clinic Admin of that clinic, so a
+	deactivated or demoted admin can't come back through an invite they sent (review R1)."""
+
+	def second_admin_invites(self, roles=("Clinic Admin",)):
+		second = self.make_member(roles=("Clinic Admin",))
+		email = new_email()
+		name = self.invite(email, roles=roles, admin=second)["name"]
+		return second, email, name, self.box.token_for(email)
+
+	def test_deactivating_an_admin_revokes_their_pending_invites(self):
+		second, email, name, token = self.second_admin_invites()
+		other = self.invite()["name"]  # sent by the remaining admin: untouched
+		with set_user(self.S.admin):
+			staff.deactivate(second)
+		self.assertEqual(frappe.db.get_value(INVITE, name, ["status", "token_hash"]), ("Revoked", None))
+		self.assertEqual(frappe.db.get_value(INVITE, other, "status"), "Pending")
+		self.assertIn(f"Invite to {email} revoked: its sender {second} was deactivated", self.audit_reasons())
+		self.assert_refused_link(token)
+		self.assertFalse(frappe.db.exists("User", email))
+
+	def test_removing_clinic_admin_revokes_their_pending_invites(self):
+		second, email, name, token = self.second_admin_invites()
+		with set_user(self.S.admin):
+			staff.set_roles(second, ["Physician"])
+		self.assertEqual(frappe.db.get_value(INVITE, name, "status"), "Revoked")
+		self.assertIn(
+			f"Invite to {email} revoked: its sender {second} is no longer a Clinic Admin",
+			self.audit_reasons(),
+		)
+		self.assert_refused_link(token)
+
+	def test_a_role_change_that_keeps_clinic_admin_keeps_the_invites(self):
+		second, email, name, token = self.second_admin_invites()
+		with set_user(self.S.admin):
+			staff.set_roles(second, ["Clinic Admin", "Physician"])
+		self.assertEqual(frappe.db.get_value(INVITE, name, "status"), "Pending")
+		self.accept(token)
+		self.assertTrue(frappe.db.exists("User", email))
+
+	def test_an_invite_whose_sender_lost_access_another_way_is_refused(self):
+		"""Disabled or demoted outside this module (Desk, a Platform Admin): checked at acceptance."""
+		for change in ("disabled", "demoted"):
+			with self.subTest(change=change):
+				second, email, name, token = self.second_admin_invites(roles=("Physician",))
+				if change == "disabled":
+					frappe.db.set_value("User", second, "enabled", 0)
+				else:
+					frappe.get_doc("User", second).remove_roles("Clinic Admin")
+				self.assert_refused_link(token)
+				self.assertEqual(frappe.db.get_value(INVITE, name, "status"), "Pending")  # token kept
+				self.assertFalse(frappe.db.exists("User", email))
+
+
+class TestEmailInput(StaffCase):
+	def test_lists_and_trailing_text_are_refused(self):
+		"""Frappe's validate_email_address accepts a comma-separated list and checks only the start of
+		each address (review S1)."""
+		for email in (
+			f"{new_email()}, {self.T.member}",
+			f"{new_email()};{self.T.member}",
+			f"{new_email()} {self.T.member}",
+			"someone@invited.example>junk",
+			"someone@invited.example junk",
+		):
+			with self.subTest(email=email), self.assertRaises(frappe.ValidationError):
+				self.invite(email)
+		self.assertEqual(self.box.sent, [])
+		self.assertFalse(frappe.db.exists(INVITE, {"email": ["like", "%,%"]}))
+
+
+class TestDeactivationLeftovers(StaffCase):
+	"""What deactivation must also end besides sessions (review S2)."""
+
+	def test_deactivation_clears_the_reset_key(self):
+		user = self.make_member()
+		frappe.get_doc("User", user)._reset_password()
+		self.assertTrue(frappe.db.get_value("User", user, "reset_password_key"))
+		with set_user(self.S.admin):
+			staff.deactivate(user)
+		self.assertFalse(frappe.db.get_value("User", user, "reset_password_key"))
+
+	def test_jobs_of_a_disabled_member_are_refused(self):
+		self.assertIn("clinic_network.staff.check_job", frappe.get_hooks("before_job"))
+		user = self.make_member()
+		with set_user(user):
+			staff.check_job(method="frappe.desk.doctype.bulk_update.bulk_update.submit_cancel_or_update_docs")
+		frappe.db.set_value("User", user, "enabled", 0)
+		with set_user(user), self.assertRaises(frappe.AuthenticationError):
+			staff.check_job(method="frappe.desk.doctype.bulk_update.bulk_update.submit_cancel_or_update_docs")
+		with set_user(user):
+			staff.check_job(method="clinic_network.audit.write_entries")  # their last reads are still audited
+		with set_user("Administrator"):
+			staff.check_job(method="frappe.desk.doctype.bulk_update.bulk_update.submit_cancel_or_update_docs")
+
+
+class TestConcurrentAdminChanges(StaffCase):
+	def test_the_last_admin_check_runs_under_the_clinic_account_lock(self):
+		"""Two admins deactivating each other at once: the second waits for the first (review S3)."""
+		calls = []
+		lock, keep = staff._lock_clinic, staff._keep_an_admin
+		second = self.make_member(roles=("Clinic Admin",))
+		third = self.make_member(roles=("Clinic Admin",))
+		with (
+			patch.object(staff, "_lock_clinic", side_effect=lambda c: (calls.append("lock"), lock(c))[1]),
+			patch.object(
+				staff, "_keep_an_admin", side_effect=lambda c, u: (calls.append("check"), keep(c, u))[1]
+			),
+			set_user(self.S.admin),
+		):
+			staff.deactivate(second)
+			staff.set_roles(third, ["Physician"])
+		self.assertEqual(calls, ["lock", "check", "lock", "check"])
+
+
+class TestRoleProfiles(StaffCase):
+	def test_members_with_a_role_profile_are_refused(self):
+		"""Frappe resets a role-profile user's roles on save, so a change would be undone silently."""
+		profile = "Synthetic Staff Profile"
+		if not frappe.db.exists("Role Profile", profile):
+			frappe.get_doc(
+				{"doctype": "Role Profile", "role_profile": profile, "roles": [{"role": "Physician"}]}
+			).insert()
+		user = self.make_member()
+		doc = frappe.get_doc("User", user)
+		doc.append("role_profiles", {"role_profile": profile})
+		doc.save()
+		before = len(self.audit_reasons())
+		with set_user(self.S.admin), self.assertRaises(frappe.ValidationError):
+			staff.set_roles(user, ["Nursing User"])
+		self.assertEqual(len(self.audit_reasons()), before)
+		self.assertNotIn("Nursing User", frappe.get_roles(user))
+
+
 class TestAudit(StaffCase):
 	def test_each_change_is_audited_in_the_clinics_log(self):
 		email = new_email()
