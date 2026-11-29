@@ -194,8 +194,9 @@ unchanged and nothing of A remains.
   encrypt each ZIP with the clinic key, so purging the key also shreds forgotten copies.
 - **D3 Users at purge**: users who belong only to the purged clinic are deleted (no Deleted
   Document copy). The primary contact is kept, disabled and without clinic membership, because
-  the Clinic Account (kept as the platform's record) links to it. Alternative: clear
-  `primary_contact` and delete that user too.
+  the Clinic Account (kept as the platform's record) links to it. **Decided 2026-11-29**: keep
+  the primary contact disabled (the alternative, clearing `primary_contact` and deleting that
+  user, was declined).
 - **D4 Company row kept**: Company is `global` in the registry and the Clinic Account (and the
   platform's billing records) link to it, so the purge keeps the Company row (name and settings)
   and deletes everything company-scoped under it (accounts, cost centers, warehouses included).
@@ -211,4 +212,5 @@ unchanged and nothing of A remains.
   `get_pdf`, which needs wkhtmltopdf or a browser not present on every bench. Characters outside
   Latin-1 show as "?" in the PDF; the JSON is exact.
 - **D8 Early purge at the clinic's written request**: designed, not built (contract §"Early
-  purge").
+  purge"). **Decided 2026-11-29**: not built for now; the 90-day window stands for every clinic
+  and the lifecycle contract is unchanged.

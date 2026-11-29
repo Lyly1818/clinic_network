@@ -144,6 +144,9 @@ DocTypes only; constitution III).
 
 ## Early purge at the clinic's written request (designed, not built)
 
+Deferred (decision 2026-11-29): not built for now. Kept here as the design to start from if it is
+picked up later.
+
 The clinic is the controller and may instruct the processor to delete sooner than 90 days. Today
 the lifecycle forbids it: Cancelled → Archived and `purge_allowed` need `purge_due_on` reached
 and the 7-day notice aged 7 days, "whoever asks". Proposed design (needs a person's approval and a
