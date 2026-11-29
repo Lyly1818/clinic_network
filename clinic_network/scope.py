@@ -2,7 +2,7 @@
 
 import frappe
 from frappe import _
-from frappe.model.base_document import BaseDocument
+from frappe.model.document import Document
 
 from clinic_network import tenancy
 from clinic_network.classification import (
@@ -173,7 +173,7 @@ def has_permission(doc, ptype=None, user=None, debug=False) -> bool:
 		return kind == PLATFORM
 	if kind != CLINIC or scope is None:
 		return False
-	if not isinstance(doc, BaseDocument):
+	if not isinstance(doc, Document):
 		return _probe_allowed(doc, ptype, clinic)
 	company = doc.get("company")
 	if company == clinic:
@@ -186,18 +186,19 @@ def has_permission(doc, ptype=None, user=None, debug=False) -> bool:
 
 
 def _probe_allowed(probe, ptype, clinic: str) -> bool:
-	"""Frappe asks about a kind of record on another record with a plain-dict probe (Comment's
-	per-type read check in `get_document_comments`, behind the desk's form load). It isn't a saved
-	record and has no company, so it's answered for the record it refers to: reading only, and for
-	a clinic record only when it is this clinic's. The rows themselves are then filtered by company
-	(`query_conditions`)."""
-	if (ptype or "read") not in PROBE_PTYPES:
+	"""Frappe asks whether a user may read a kind of comment on a record with a plain-dict probe
+	(`get_document_comments`, behind the desk's form load and the document-follow digest). It isn't
+	a saved record. Frappe then reads the comment rows with `frappe.get_all`, which nothing filters
+	by company, so this answer is the only clinic check: yes only for reading, only for a Comment
+	probe that names no other clinic, and only on a clinic record of this clinic. Comments on shared
+	records are filtered row by row in `desk_load` instead."""
+	if probe.get("doctype") != "Comment" or (ptype or "read") not in PROBE_PTYPES:
+		return False
+	if probe.get("company") not in (None, "", clinic):
 		return False
 	reference = probe.get("reference_doctype")
-	if not isinstance(reference, str) or not reference:
+	if not isinstance(reference, str) or scope_of(reference) != DIRECT:
 		return False
-	if scope_of(reference) != DIRECT:
-		return True
 	return company_of(reference, probe.get("reference_name")) == clinic
 
 

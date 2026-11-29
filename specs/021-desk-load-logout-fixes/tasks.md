@@ -7,3 +7,13 @@
 - [X] T003 `tenancy.check_login`: Guest isn't refused
 - [X] T004 Ruff, import-linter, Semgrep; full suite on the dev bench; PR flagged for a person's
   security review
+
+## Review of #21 (head 513721b)
+
+- [X] T005 Tests first: a shared record with comments, a file and an assignment from both clinics
+  (fails without the desk overrides); probe cases (another clinic's company, not a Comment probe, no
+  reference, no reference name, shared and unclassified records, select and report); sign-out ends
+  in 401 for the cookie, and another clinic's session is still refused at sign-out
+- [X] T006 R1: the probe fails closed (only a Comment probe on this clinic's `direct` record)
+- [X] T007 R2: `desk_load` overrides for the form load on shared records
+- [X] T008 S1: `Document` from `frappe.model.document`

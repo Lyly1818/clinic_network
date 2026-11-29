@@ -31,8 +31,13 @@ whether the user may read each kind of comment on the record with a plain-dict p
 1. **Given** a comment on A's patient (company A), **When** A's staff load the form on A's
    address, **Then** it returns 200 with that comment, and no comment of Clinic B's.
 2. **Given** B's patient, **When** A's staff load its form, **Then** it is refused (403).
-3. **Given** a comment probe for A's patient, **Then** A's staff may read; for B's patient they may
-   not; and a probe never answers yes to a write.
+3. **Given** a comment probe for A's patient, **Then** A's staff may read; for B's patient, a
+   probe naming another clinic, a probe that isn't a Comment's, one with no reference, or one on a
+   shared or unclassified record, they may not; and a probe never answers yes to a write.
+4. **Given** a record every clinic reads (`global`, such as a Medical Department) with comments,
+   files and assignments from Clinic A and Clinic B, **When** A's staff load its form (`getdoc` or
+   `get_docinfo`), **Then** they see A's comments and none of B's comments, files, assignments or
+   people.
 
 ### User Story 2 - Clinic members sign out on their clinic's address (Priority: P1)
 
@@ -46,14 +51,22 @@ which runs `on_login`; `tenancy.check_login` refused Guest as a non-member.
 **Acceptance Scenarios**:
 
 1. **Given** a session on A's address, **When** the user signs out by either route, **Then** 200,
-   and the same cookie no longer belongs to the user.
+   and the same cookie is signed out (401).
+2. **Given** A's session on B's address, **When** it signs out there, **Then** 403, as for any
+   request; the session still works on A's address.
 
 ## Requirements *(mandatory)*
 
 - **FR-001**: `scope.has_permission` MUST answer a plain-dict probe (anything that isn't a
-  `BaseDocument`) for the record it refers to (`reference_doctype`, `reference_name`): for reading
-  only (read, select, report); for a `direct` record only when it is the user's clinic's; with no
-  reference, no. Saved documents are answered as before.
+  `Document`) yes only for a Comment probe, for reading (read, select, report), whose own company is
+  unset or the user's clinic, on a `direct` record of the user's clinic. Anything else, no: Frappe
+  reads the comment rows with `frappe.get_all`, which nothing filters by company. Saved documents are
+  answered as before.
+- **FR-003**: On a record that isn't a clinic record, the desk's form load (`getdoc`,
+  `get_docinfo`, `get_communications`, `get_filtered_attachments`) MUST give a clinic user only rows
+  stamped with their clinic (comments and comment logs, files, communications, assignments) and
+  leave out shares, view logs and hook-supplied timeline content; the people shown come only from
+  what is left.
 - **FR-002**: `tenancy.check_login` MUST not refuse Guest (the sign-in Frappe makes while signing
   out); every other sign-in is checked as before.
 
