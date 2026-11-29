@@ -5,10 +5,11 @@ lifecycle.py, so a change to either side fails here.
 """
 
 from contextlib import contextmanager
+from functools import partial
 from unittest.mock import patch
 
 import frappe
-from frappe.tests import IntegrationTestCase
+from frappe.tests import IntegrationTestCase, timeout
 from frappe.tests.classes.context_managers import change_settings, freeze_time, set_user
 from frappe.utils import add_days, getdate, today
 
@@ -61,6 +62,40 @@ def nested_listener(event, method=None):
 def failing_listener(event, method=None):
 	if event.company in FAIL_FOR:
 		raise frappe.ValidationError("synthetic listener failure")
+
+
+def side_effect(company):
+	"""Stands in for an email or a job a listener sends once the transition is committed."""
+
+
+def queueing_listener(event, method=None):
+	"""A listener written the way the contract says: slow work goes after the commit."""
+	frappe.db.after_commit.add(partial(side_effect, event.company))
+	frappe.publish_realtime("clinic_lifecycle_test", {"company": event.company}, after_commit=True)
+
+
+def queued_for(company) -> int:
+	"""After-commit work queued for `company` that would run at the next commit."""
+	return sum(
+		1
+		for f in frappe.db.after_commit._functions
+		if isinstance(f, partial) and f.func is side_effect and f.args == (company,)
+	)
+
+
+def forget_side_effects() -> None:
+	"""Tests never commit, so queued after-commit work would carry over to the next test."""
+	queue = frappe.db.after_commit._functions
+	kept = [f for f in queue if not (isinstance(f, partial) and f.func is side_effect)]
+	queue.clear()
+	queue.extend(kept)
+	if log := getattr(frappe.local, "_realtime_log", None):
+		log[:] = [p for p in log if p.get("event") != "clinic_lifecycle_test"]
+
+
+def realtime_for(company) -> int:
+	log = getattr(frappe.local, "_realtime_log", None) or []
+	return sum(1 for params in log if (params.get("message") or {}).get("company") == company)
 
 
 @contextmanager
@@ -145,6 +180,7 @@ class LifecycleTestCase(IntegrationTestCase):
 		FAIL_FOR.clear()
 		NESTED.clear()
 		COMMITS.clear()
+		forget_side_effects()
 		# The daily job commits after each account; record the state at each commit instead, so
 		# the test's data is still rolled back.
 		commits = patch.object(lifecycle, "_commit", side_effect=self.record_commit)
@@ -339,15 +375,53 @@ class TestTransitions(LifecycleTestCase):
 			lifecycle.payment_succeeded(self.one, "synthetic: late payment")
 		self.assertIsNone(lifecycle.payment_failed(self.one, "synthetic"))
 
-	def test_concurrent_change_is_checked_against_the_committed_status(self):
-		"""The account row is locked and re-read, so a stale in-memory copy can't decide."""
-		stale = account(self.one)
-		lifecycle.transition(self.one, "Active", "synthetic", "Billing")
-		stale.reload()
-		self.assertEqual(stale.status, "Active")
-		lifecycle.cancel(self.one, "synthetic", "Clinic")
-		with self.assertRaises(lifecycle.IllegalTransition):
-			lifecycle.transition(self.one, "Past due", "synthetic", "Billing")
+
+class TestConcurrency(IntegrationTestCase):
+	"""Two database connections, so a change committed by another request is really concurrent.
+	The account must be committed for the second connection to see it; tearDown removes it."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.company = make_company("Lifecycle Concurrency Clinic (Test)", "LCCT")
+
+	def setUp(self):
+		new_account(self.company)
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit -- the second connection must see it
+
+	def tearDown(self):
+		with self.primary_connection():
+			frappe.db.rollback()
+		frappe.db.delete("Clinic Lifecycle Event", {"company": self.company})
+		frappe.db.delete("Clinic Account", {"company": self.company})
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit -- undo the committed set-up
+		frappe.clear_document_cache("Clinic Account", self.company)
+
+	@timeout(20, "the lifecycle's row lock wasn't released")
+	def test_transition_decides_on_the_committed_status_not_a_stale_snapshot(self):
+		with self.primary_connection():
+			# this request has read the account (its snapshot says Trial) ...
+			self.assertEqual(frappe.db.get_value("Clinic Account", self.company, "status"), "Trial")
+		with self.secondary_connection():
+			# ... and another request cancels the clinic and commits
+			lifecycle.cancel(self.company, "synthetic: cancelled elsewhere", "Clinic")
+			frappe.db.commit()  # nosemgrep: frappe-manual-commit -- the concurrent request
+		frappe.clear_document_cache("Clinic Account", self.company)
+		with self.primary_connection():
+			# Trial -> Past due is allowed; Cancelled -> Past due isn't: the row lock reads the latest
+			# committed status, so the stale snapshot can't decide.
+			with self.assertRaises(lifecycle.IllegalTransition):
+				lifecycle.transition(self.company, "Past due", "synthetic", "Billing")
+			self.assertIsNone(
+				lifecycle.transition(self.company, "Active", "synthetic", "Billing", expected_from="Trial")
+			)
+
+	@timeout(20, "the lifecycle's row lock wasn't released")
+	def test_transition_holds_the_row_lock_until_the_transaction_ends(self):
+		with self.primary_connection():
+			lifecycle.transition(self.company, "Active", "synthetic", "Billing")
+		with self.secondary_connection(), self.assertRaises(frappe.QueryTimeoutError):
+			frappe.db.get_value("Clinic Account", self.company, "status", for_update=True, wait=False)
 
 
 # --- US1: the lifecycle is the only way ----------------------------------------------------------
@@ -445,9 +519,9 @@ class TestGuard(LifecycleTestCase):
 
 
 class TestChangeStatusEndpoint(LifecycleTestCase):
-	def call(self, user, status="Active"):
+	def call(self, user, status="Active", expected_from="Trial"):
 		with set_user(user):
-			return lifecycle.change_status(self.one, status, "synthetic: by hand")
+			return lifecycle.change_status(self.one, status, "synthetic: by hand", expected_from)
 
 	def test_clinic_staff_and_billing_users_are_refused(self):
 		for user in (self.f.A.staff, BILLING_USER, "Guest"):
@@ -464,6 +538,17 @@ class TestChangeStatusEndpoint(LifecycleTestCase):
 
 	def test_endpoint_is_whitelisted(self):
 		self.assertIn(lifecycle.change_status, frappe.whitelisted)
+
+	def test_admin_acting_on_a_stale_form_is_refused(self):
+		"""The admin opened the form while the clinic was Trial; it paid before they clicked Cancel."""
+		lifecycle.payment_succeeded(self.one, "synthetic: paid")
+		before = len(events(self.one))
+		with self.assertRaises(lifecycle.StaleStatus):
+			self.call(self.f.platform, "Cancelled", expected_from="Trial")
+		self.assertEqual(lifecycle.status_of(self.one), "Active")
+		self.assertEqual(len(events(self.one)), before)
+		with self.assertRaises(frappe.ValidationError):
+			self.call(self.f.platform, "Cancelled", expected_from="Payed")
 
 
 # --- US3: capabilities and listeners -------------------------------------------------------------
@@ -514,6 +599,38 @@ class TestListeners(LifecycleTestCase):
 		self.assertEqual(lifecycle.status_of(self.one), "Trial")
 		self.assertEqual(account(self.one).status, "Trial")
 		self.assertEqual(len(events(self.one)), before)
+
+	def test_rolled_back_transition_drops_its_after_commit_work(self):
+		"""Frappe's rollback to a savepoint keeps db.after_commit: the lifecycle must drop what the
+		undone transition queued, or its emails and jobs go out for a change that never happened."""
+		FAIL_FOR.add(self.one)
+		with (
+			listener("clinic_network.tests.test_lifecycle.queueing_listener"),
+			listener("clinic_network.tests.test_lifecycle.failing_listener"),
+		):
+			with self.assertRaises(frappe.ValidationError):
+				lifecycle.transition(self.one, "Active", "synthetic", "Billing")
+		self.assertEqual(queued_for(self.one), 0)
+		self.assertEqual(realtime_for(self.one), 0)
+		# the realtime queue still works afterwards (its flush is re-registered)
+		frappe.publish_realtime("clinic_lifecycle_test", {"company": "probe"}, after_commit=True)
+		self.assertIn(
+			"flush_realtime_log", [getattr(f, "__name__", "") for f in frappe.db.after_commit._functions]
+		)
+
+	def test_committed_transition_keeps_its_after_commit_work(self):
+		with listener("clinic_network.tests.test_lifecycle.queueing_listener"):
+			lifecycle.transition(self.one, "Active", "synthetic", "Billing")
+		self.assertEqual(queued_for(self.one), 1)
+		self.assertEqual(realtime_for(self.one), 1)
+
+	def test_work_queued_before_a_failed_transition_is_kept(self):
+		frappe.db.after_commit.add(partial(side_effect, self.one))
+		FAIL_FOR.add(self.one)
+		with listener("clinic_network.tests.test_lifecycle.failing_listener"):
+			with self.assertRaises(frappe.ValidationError):
+				lifecycle.transition(self.one, "Active", "synthetic", "Billing")
+		self.assertEqual(queued_for(self.one), 1)
 
 
 # --- US2: the daily job --------------------------------------------------------------------------
@@ -665,34 +782,71 @@ class TestDailyJob(LifecycleTestCase):
 		self.assertEqual([e.notice_days for e in events(self.one, event="Purge notice")], [90])
 		self.assertEqual(lifecycle.status_of(self.one), "Active")
 
+	def past_due_listing(self, *companies):
+		"""The daily job's Past due listing is exactly `companies`, in that order (other listings
+		empty), so the commits can be counted."""
+
+		def accounts(wanted, **filters):
+			return list(companies) if wanted == "Past due" else []
+
+		return patch.object(lifecycle, "_accounts", side_effect=accounts)
+
 	def test_each_account_is_committed_on_its_own(self):
 		new_account(self.two)
 		for company in (self.one, self.two):
 			lifecycle.payment_failed(company, "synthetic")
 		FAIL_FOR.add(self.one)
-		with listener("clinic_network.tests.test_lifecycle.failing_listener"):
-			with freeze_time(add_days(today(), 14)):
-				lifecycle.daily()
-		self.assertTrue(COMMITS, "the daily job commits")
-		# a commit after the failing account holds its unchanged status, and one holds the other's
-		# change: the failure didn't hold back or undo the other clinic
-		self.assertTrue(any(c[self.one] == "Past due" and c[self.two] == "Suspended" for c in COMMITS))
+		with (
+			listener("clinic_network.tests.test_lifecycle.failing_listener"),
+			freeze_time(add_days(today(), 14)),
+			self.past_due_listing(self.one, self.two),
+		):
+			lifecycle.daily()
+		# one commit per account, in order: after the failing account (nothing changed yet), then
+		# after the other one (its change). A single commit at the end would leave one entry.
+		self.assertEqual(
+			[(c[self.one], c[self.two]) for c in COMMITS],
+			[("Past due", "Past due"), ("Past due", "Suspended")],
+		)
 
 	def test_one_failing_account_does_not_stop_the_others(self):
 		new_account(self.two)
 		for company in (self.one, self.two):
 			lifecycle.payment_failed(company, "synthetic")
 		FAIL_FOR.add(self.one)
+		logged_before = set(error_logs(self.one))
 		with listener("clinic_network.tests.test_lifecycle.failing_listener"):
 			with freeze_time(add_days(today(), 14)):
 				lifecycle.daily()
 		self.assertEqual(lifecycle.status_of(self.one), "Past due")
 		self.assertEqual(lifecycle.status_of(self.two), "Suspended")
-		self.assertTrue(
-			frappe.db.exists(
-				"Error Log", {"method": ["like", "%Clinic lifecycle%"], "creation": [">=", today()]}
-			)
-		)
+		self.assertEqual(len(set(error_logs(self.one)) - logged_before), 1, "one new Error Log for it")
+		self.assertFalse(error_logs(self.two))
+
+	def test_failed_account_sends_nothing_and_the_others_still_do(self):
+		"""The daily job commits after a failed account: its undone transition must not send the
+		emails and jobs its listeners queued (and again on every retry)."""
+		new_account(self.two)
+		for company in (self.one, self.two):
+			lifecycle.payment_failed(company, "synthetic")
+		FAIL_FOR.add(self.one)
+		with (
+			listener("clinic_network.tests.test_lifecycle.queueing_listener"),
+			listener("clinic_network.tests.test_lifecycle.failing_listener"),
+			freeze_time(add_days(today(), 14)),
+			self.past_due_listing(self.one, self.two),
+		):
+			lifecycle.daily()
+		self.assertEqual((queued_for(self.one), realtime_for(self.one)), (0, 0))
+		self.assertEqual((queued_for(self.two), realtime_for(self.two)), (1, 1))
+
+
+def error_logs(company) -> list[str]:
+	return frappe.get_all(
+		"Error Log",
+		filters={"reference_doctype": "Clinic Account", "reference_name": company},
+		pluck="name",
+	)
 
 
 # --- purge hand-over ------------------------------------------------------------------------------
@@ -797,10 +951,60 @@ class TestPatch(LifecycleTestCase):
 				)
 				self.assertFalse(patch.backfill(account(self.one)), "a second run changes nothing")
 
+	def test_suspended_account_gets_its_past_due_dates(self):
+		from clinic_network.patches.v2_0 import clinic_account_lifecycle_dates as patch
+
+		as_before_the_lifecycle(self.one, "Suspended")
+		patch.backfill(account(self.one))
+		doc = account(self.one)
+		for field in lifecycle.STATE_FIELDS["Suspended"]:
+			self.assertTrue(doc.get(field), field)
+		# as if its grace period had just ended
+		self.assertEqual(getdate(doc.grace_ends_on), getdate(today()))
+		self.assertEqual(getdate(doc.past_due_since), getdate(add_days(today(), -14)))
+
+	def test_unchanged_status_is_recorded_as_a_backfill_not_a_transition(self):
+		"""A listener reacting to Transition events (billing, the contract's example) must not fire
+		for a clinic that only got its dates."""
+		from clinic_network.patches.v2_0 import clinic_account_lifecycle_dates as patch
+
+		for status in ("Trial", "Past due", "Suspended", "Cancelled"):
+			with self.subTest(status=status):
+				new_account(self.one)
+				as_before_the_lifecycle(self.one, status)
+				before = len(events(self.one))
+				patch.backfill(account(self.one))
+				added = events(self.one)[before:]
+				self.assertEqual(added[0].event, "Backfill")
+				self.assertEqual((added[0].from_status, added[0].to_status), (status, status))
+				self.assertFalse([e for e in added if e.event == "Transition"])
+
+	def test_archived_and_not_purged_is_a_real_transition_to_cancelled(self):
+		from clinic_network.patches.v2_0 import clinic_account_lifecycle_dates as patch
+
+		as_before_the_lifecycle(self.one, "Archived")
+		before = len(events(self.one))
+		patch.backfill(account(self.one))
+		added = events(self.one)[before:]
+		self.assertEqual(
+			[(e.event, e.from_status, e.to_status, e.notice_days or 0) for e in added],
+			[("Transition", "Archived", "Cancelled", 0), ("Purge notice", "Cancelled", "Cancelled", 90)],
+		)
+
 	def test_archived_and_already_purged_stays_archived(self):
+		"""Its data is gone: no export window, no purge date, no purge notice."""
 		from clinic_network.patches.v2_0 import clinic_account_lifecycle_dates as patch
 
 		as_before_the_lifecycle(self.one, "Archived", purged_on="2026-01-15")
-		patch.backfill(account(self.one))
+		before = len(events(self.one))
+		self.assertTrue(patch.backfill(account(self.one)))
 		doc = account(self.one)
 		self.assertEqual((doc.status, str(doc.purged_on)), ("Archived", "2026-01-15"))
+		self.assertTrue(doc.status_since)
+		for field in lifecycle.DATE_FIELDS:
+			if field != "purged_on":
+				self.assertIsNone(doc.get(field), field)
+		added = events(self.one)[before:]
+		self.assertEqual([(e.event, e.to_status) for e in added], [("Backfill", "Archived")])
+		self.assertFalse(lifecycle.purge_allowed(self.one))
+		self.assertFalse(patch.backfill(account(self.one)), "a second run changes nothing")
