@@ -71,7 +71,9 @@ self-share, ends every session of the user and revokes the pending invites they 
 audit row. Sessions end inside the deactivation's transaction (`clinic_network.sessions.end_sessions`:
 the Sessions rows are deleted and the cached sessions dropped now and again after the commit), not
 with Frappe's `clear_sessions`, which commits after each session it deletes: a failure later in the
-deactivation rolls all of it back, sessions included. The User
+deactivation rolls all of it back, sessions included. They end before the User is saved: in a
+request, Frappe's own sign-out on disable (`User.check_enable_disable` → `login_manager.logout` →
+`clear_sessions`) then finds none, so it deletes and commits nothing. The User
 Permission and roles stay (the account remains the clinic's former staff). Refused for oneself,
 for the clinic's primary contact, and for the clinic's last active Clinic Admin (under the Clinic
 Account lock, as in `set_roles`). Deactivating a Clinic Admin alerts the primary contact. Already

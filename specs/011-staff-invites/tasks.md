@@ -55,6 +55,7 @@ membership. Tests first, failing before the implementation.
 ## Phase 2e: Review after #23: deactivation commits part-way
 
 - [X] T029 Tests first, then: `deactivate` ends sessions with `sessions.end_sessions` (no commit part-way; a later failure rolls back the sessions too); the purge's sign-out of the primary contact likewise (`test_purge`'s expected failure becomes a test)
+- [X] T031 Tests first (with `frappe.local.login_manager` set, as in a request), then: sessions end before the User is saved, so Frappe's sign-out on disable finds none and commits nothing (CI at `009609e`)
 
 ## Phase 3: Checks
 
