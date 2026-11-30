@@ -617,6 +617,7 @@ class TestAcceptOnASuspectDomain(StaffCase):
 
 
 HELD = "held-clinic.example"  # a clinic domain that stopped verifying (domains.suspect_domains)
+REAL_SEND_MAIL = staff._send_mail  # StaffCase patches it; one test goes through the Email Queue
 
 
 @contextmanager
@@ -662,6 +663,28 @@ class TestInviteToASuspectDomain(StaffCase):
 		with set_user(self.S.admin):
 			listed = {row["email"]: row["status"] for row in staff.list_staff()["invites"]}
 		self.assertEqual(listed[account], "Pending")
+
+	def test_nothing_is_queued_for_the_mail_hold_to_catch(self):
+		"""domains.hold_mail (Email Queue before_insert) takes a held address off any queued email, but
+		keeps the email, its working link included, as an error in the platform's Email Queue."""
+		if not frappe.db.exists("Email Account", {"default_outgoing": 1}):  # as test_export's
+			frappe.get_doc(
+				{
+					"doctype": "Email Account",
+					"email_account_name": "Staff Invites (Test)",
+					"email_id": "invites@platform.test",
+					"enable_outgoing": 1,
+					"default_outgoing": 1,
+					"no_smtp_authentication": 1,
+					"smtp_server": "smtp.platform.test",
+				}
+			).insert()
+		with held(), patch.object(staff, "_send_mail", REAL_SEND_MAIL):
+			before = frappe.db.count("Email Queue")
+			self.invite(new_email())
+			self.assertEqual(frappe.db.count("Email Queue"), before + 1)  # an ordinary invite is queued
+			self.invite(held_email())
+			self.assertEqual(frappe.db.count("Email Queue"), before + 1)
 
 	def test_a_resend_sends_nothing_and_drops_the_link_sent_before_the_hold(self):
 		email = held_email()

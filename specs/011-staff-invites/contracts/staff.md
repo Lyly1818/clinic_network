@@ -47,7 +47,9 @@ clinic's member or invite, a portal patient, or a name that doesn't exist is "no
    and the listed invite are the same.
    If the address is on a **held clinic domain** (`passwords.held_domain`: a clinic domain that
    stopped verifying or was withdrawn, `domains.suspect_domains`; specs/003), nothing is sent, no
-   link and no notice: the domain may have changed hands, and its mail with it. No token is stored,
+   link and no notice: the domain may have changed hands, and its mail with it. (`domains.hold_mail`
+   would take the address off the queued email, but keep the email, link included, as an error in
+   the Email Queue; nothing is queued at all.) No token is stored,
    and a token stored before the hold is cleared (also past the cap in 5), so the link sent then
    stays refused once the domain verifies again; the admin invites again to send a new one. The
    response, the listed invite (`Pending`, a new expiry as for any send) and the audit row are the
