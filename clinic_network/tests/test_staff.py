@@ -603,6 +603,19 @@ class TestAccept(StaffCase):
 		self.assertEqual(tenancy.user_clinics(email), {self.T.company})
 
 
+class TestAcceptOnASuspectDomain(StaffCase):
+	def test_an_address_on_a_suspect_domain_gets_the_one_answer_and_no_account(self):
+		# specs/003: a clinic domain that stopped verifying may be in other hands, and its mail with it
+		email = new_email()
+		self.invite(email)
+		token = self.box.token_for(email)
+		with patch("clinic_network.domains.suspect_domains", return_value={email.split("@")[1]}):
+			self.assert_refused_link(token)
+			self.assertFalse(frappe.db.exists("User", email))
+		self.accept(token)  # nothing was burned: it works once the domain verifies again
+		self.assertTrue(frappe.db.exists("User", email))
+
+
 class TestChanges(StaffCase):
 	def test_role_changes_keep_roles_outside_the_allowlist(self):
 		if not frappe.db.exists("Role", "Synthetic Clinical Role"):
@@ -965,7 +978,8 @@ class TestPrimaryContact(StaffCase):
 		self.assertIn("Clinic Admin", frappe.get_roles(self.contact))
 
 	def test_alerts_dont_go_through_another_features_private_helper(self):
-		with patch("clinic_network.domains._notify", side_effect=AssertionError("private helper")):
+		# (the domains helper is `notify_users` since specs/003's second review; staff still has its own)
+		with patch("clinic_network.domains.notify_users", side_effect=AssertionError("private helper")):
 			self.invite(roles=("Clinic Admin",))
 		self.assertEqual(len(self.alerts()), 1)
 

@@ -26,6 +26,17 @@ class ClinicProvisioningSettings(Document):
 		if self.platform_domain:
 			self.platform_domain = domains.normalise(self.platform_domain)
 			domains.validate_hostname(self.platform_domain)
+		before = self.get_doc_before_save()
+		old = domains.normalise(before.platform_domain) if before else ""
+		if old and old != (self.platform_domain or ""):
+			# Every clinic's subdomain under it would count as the clinic's own domain from then on:
+			# no activation or support access there, and a verification record asked of each.
+			if frappe.db.exists("Clinic Domain", {"domain": ["like", f"%.{old}"]}):
+				frappe.throw(
+					_(
+						"Clinics have addresses under {0}: the platform domain can't be changed or cleared."
+					).format(old)
+				)
 		for field in ("verification_hours", "domain_claim_days", "activation_days"):
 			if cint(self.get(field)) < 1:
 				frappe.throw(_("{0} must be at least 1.").format(_(self.meta.get_label(field))))

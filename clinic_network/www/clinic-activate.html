@@ -2,6 +2,14 @@
 
 {% block title %}{{ _("Activate your clinic account") }}{% endblock %}
 
+{% block meta_block %}
+	{{ super() }}
+	<meta name="referrer" content="no-referrer">
+	{#- Here, not at the end of the page: before anything a site adds to the head (Website Settings:
+	analytics, say) can read the address. The form's hidden field already holds the token. -#}
+	<script>history.replaceState(null, "", window.location.pathname);</script>
+{% endblock %}
+
 {% block page_content %}
 <div class="container" style="max-width: 36rem">
 	<h1>{{ _("Activate your clinic account") }}</h1>

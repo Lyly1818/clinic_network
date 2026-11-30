@@ -10,12 +10,22 @@ Internal to `clinic_network` (not part of `clinic_network.api`). Source spec: 3.
 | `clinic_network.provisioning.verify_signup` | POST | Guest | 10 / hour / IP (IPv6: /64) | `{"message": <text>}` |
 | `clinic_network.provisioning.retry` | POST | Platform Admin, System Manager | — | `None` (Held or Failed → Verified, queued) |
 | `clinic_network.provisioning.release` | POST | Platform Admin, System Manager | — | `None` (Held or Failed → Released, claims freed) |
-| `clinic_network.provisioning.release_held(since, until, ip, email_domain, all)` | POST | Platform Admin, System Manager | — | number of Held signups released: those confirmed in a time window, from one network (an IP; IPv6 by /64) or with one email domain; every one only with an explicit `all=1` (no filter and no `all` is refused) |
-
-A released signer is emailed that the sign-up wasn't completed and to sign up again (best effort:
-the release doesn't depend on outgoing mail).
+| `clinic_network.provisioning.release_held(since, until, ip, email_domain, all)` | POST | Platform Admin, System Manager | — | number of Held signups that matched (released by a background job, see below) |
 | `clinic_network.provisioning.resend_activation` | POST | Platform Admin, System Manager | — | `None` (new activation link emailed; the old one stops working) |
 
+- **`release_held`** matches the Held signups confirmed in a time window, from one network (`ip`:
+  a valid IP address, anything else is refused; IPv6 by /64) or with one email domain; every one
+  only with an explicit `all=1` (no filter and no `all` is refused). It only queues
+  `provisioning.release_held_job` (queue `long`), which releases them 50 per transaction. A signup
+  that is no longer Held by then (retried, released, deleted), or whose release fails, is left alone
+  and counted; it never undoes the others. The caller gets a notification with both counts. Each
+  signup runs in `transaction.atomic()` (specs/002, D12), so a failed one also loses what it queued
+  for the commit. A deadlock costs the chunk it happened in (logged; those signups stay Held) and
+  the job goes on; if the transaction can't even be rolled back, the job ends. If the job is
+  killed, the chunks already committed stay released and no notification is sent; calling
+  `release_held` again is safe (it only ever touches Held signups).
+- A released signer is emailed that the sign-up wasn't completed and to sign up again (best effort:
+  the release doesn't depend on outgoing mail).
 - **Off by default**: `signup_enabled` is 0 until a person switches it on.
 - **Countries**: only `signup_countries` (default United States) can sign up. Their ERPNext regional
   Custom Fields are created on migrate and when the setting changes, never during a build. The UAE
@@ -105,6 +115,16 @@ Platform Admin.
   subdomain**, not on the clinic's other hosts (its own domain's DNS is in other hands).
 - The token is compared again (`hmac.compare_digest`) once the signup's row is locked, so a
   request that found the signup just before a resend can't use the replaced token.
+- The pages opened with a token in the address (`/clinic-activate`, `/clinic-signup-verify`) send
+  `Referrer-Policy: no-referrer` (header and `<meta>`), so requests the page makes (scripts, fonts
+  or tracking a site adds through Website Settings) don't carry the address in `Referer`. An
+  inline script right after that `<meta>`, before the site's own head HTML, takes the token out
+  of the address bar (`history.replaceState`), so scripts that read `location.href` later don't
+  see it. After a reload the form has no token: the person opens the emailed link again (it isn't
+  burned). Limits: the address stays in the browser's history list and in the web server's
+  access log; behind bench's nginx, which adds its own `Referrer-Policy`, the browser applies
+  nginx's value to the first requests and the `<meta>` to later ones (both keep the path and
+  query from other sites).
 - `activate` checks the token, burns it, creates a fresh Frappe reset key for the admin and returns
   Frappe's set-password page to go to. Frappe's own expiry (`reset_password_link_expiry_duration`,
   20 minutes by default, unchanged) therefore starts at the click, not when the email was sent.
@@ -147,6 +167,8 @@ clinic; pending claims expire after `domain_claim_days` (7).
   HMAC-SHA256(`crypto.derived_key("clinic-domain-verification")`, company + "\n" + domain).
 - Hourly job `domains.verify_pending`: checks pending claims, least recently checked first, within
   a 240-second budget; removes claims older than `domain_claim_days`.
+  Both jobs run each domain in `transaction.atomic()` and commit it on its own: a check that fails
+  is logged and undone together with what it queued for the commit (a certificate request).
 - Daily job `domains.recheck_verified`: a verified custom domain whose record is missing on 3
   re-checks spanning at least 72 hours is withdrawn: its Clinic Domain is deleted, the platform
   subdomain becomes primary again, and the clinic's admins and the Platform Admins (nginx entry,
@@ -154,11 +176,94 @@ clinic; pending claims expire after `domain_claim_days` (7).
   say so). A lookup that fails either way (timeout, no name server: `domains.DnsLookupFailed`)
   doesn't count, unless the domain's DNS gives no answer at all for 14 days (lame delegation,
   SERVFAIL): then it is withdrawn too, and the clinic is told its DNS no longer answers. That
-  count runs only while a control lookup of the platform domain succeeds in the same run: an
-  outage of the platform's own resolver never counts against anyone. A domain that is the clinic's
-  **only** verified domain is never withdrawn: it is kept, the count starts again and Platform
-  Admins are told to contact the clinic. Domains a Platform Admin created by hand have no claim and
-  aren't re-checked.
+  count runs only while a control lookup succeeds in the same run (the platform domain and at
+  least one name outside it, `domains.CONTROL_NAMES`): an outage of the platform's own resolver
+  never counts against anyone. Domains a Platform Admin created by hand are checked too (next item).
+- **Domains created by hand.** A clinic's own verified domain that has no claim (a Platform Admin
+  inserted the Clinic Domain directly) gets a Verified claim: `Clinic Domain.on_update`
+  (`domains.ensure_claim`) for new ones, the patch `v2_0.claims_for_hand_created_domains` for
+  existing ones. From then on the daily check, the suspect state, the mail hold, the withdrawal
+  and the end of sessions apply to it as to any claimed domain. Platform subdomains get no claim,
+  nor do the domains of an Archived clinic (nobody is left there to publish a record).
+  - A **Pending claim** the clinic already has on that domain (it added the domain and could not
+    publish the record) becomes this Verified claim; other clinics' Pending claims on the domain
+    are removed, as when a claim verifies. Left Pending, it could never verify (the domain is
+    taken) and would expire, leaving the domain unchecked.
+  - Its clinic was never asked for a verification record, so the claim starts with a **notice
+    period** of 14 days (`domains.HAND_SET_NOTICE_DAYS`, `Clinic Domain Claim.check_from`). Until
+    then a missing record or an unanswered lookup counts for nothing: no failure, no clock, and
+    the domain is not suspect (no mail hold). Seeing the record ends the notice period at once.
+    Removing the domain during it is checked like any removal: unless its record is published at
+    that moment, a Clinic Reset Hold is created and a Platform Admin looks.
+  - A Platform Admin who deletes a claim in the desk and saves the Clinic Domain again gives it a
+    new claim with a new notice period (a trusted role; runbook).
+  - When the claim is made, the clinic's admins are told in the app, and by email, which TXT
+    record to publish and by when. The email never goes to a mailbox on the domain itself or a
+    subdomain of it: if the domain has already changed hands, its holder would receive the value,
+    publish it and be verified. The Platform Admins get the record too, with how many admins were
+    left out, and are told to reach the clinic themselves when none could be emailed.
+- **A clinic's only verified domain** (a clinic set up by hand, with no platform subdomain) that is
+  due for withdrawal is kept 7 more days (`domains.ONLY_DOMAIN_GRACE_DAYS`,
+  `Clinic Domain Claim.withdrawal_due_since`), not for ever: a lapsed domain can be registered by
+  someone else, who would then receive the clinic's logins. On the first of those days the Platform
+  Admins and the clinic's admins are told, the clinic by email too, with the record to publish. The
+  counts are not started again; only the record verifying again ends the 7 days. After them the
+  clinic gets a platform subdomain made from its name (same rules as a signup's address; a name
+  that is a reserved label or holds a brand name becomes `clinic-<random>`), which becomes its
+  primary domain, the domain is withdrawn, and the clinic's admins are emailed the new address.
+  With no platform domain configured the domain is withdrawn all the same and the Platform Admins
+  are told the clinic has no address. A lookup that fails (timeout) never withdraws a domain in
+  those days: only a definite "no record", or the 14 days without any answer.
+- **A domain that stops verifying may have changed hands, and its mail with it.** A
+  set-password or sign-in link sent to a mailbox on it would work on any host where its user may
+  sign in. So:
+  - `domains.suspect_domains()` are the verified domains that have stopped verifying, from the
+    first failed daily check (record missing, or no answer while the control lookup succeeds)
+    until they verify again, plus the domains with a **Clinic Reset Hold** (platform scope). A
+    hold is created, and the Platform Admins told, when a domain's claim goes while it doesn't
+    verify (the daily job's withdrawal, the clinic admin's `remove_domain`, a deletion in the
+    desk: `Clinic Domain Claim.on_trash`), and when a domain verifies again after failing for more
+    than 72 hours or after its last days began (its record's value is public, so its
+    reappearance doesn't show who holds the domain). A Platform Admin deletes a hold once the
+    addresses are changed or confirmed; nothing else lifts it. A domain that verifies when it is
+    removed gets no hold.
+  - **No email at all** goes to an address on a suspect domain or a subdomain of it, whatever
+    sends it: `Email Queue.before_insert` (`domains.hold_mail`) drops those recipients, and an
+    email left without any is kept as an error. This covers set-password and sign-in links,
+    one-time codes, notifications and reports, for users of any clinic. Emails queued before the
+    domain became suspect are not recalled.
+  - On top of that, for such a user (`passwords.held_domain`) no set-password link is made:
+    Forgot Password answers as always and sends nothing; a caller that needs the link (an
+    invitation's welcome email) gets an error; `activate`, and `staff.accept` behind it, answer
+    as for any invalid link and burn nothing; `update_password` refuses a key issued
+    earlier; no activation mail is sent (`resend_activation` is refused, a build fails); and
+    Frappe's "Login with email link" makes no key and refuses one issued earlier
+    (`passwords.send_login_link`, `passwords.login_via_key`). The Platform Admins are told on the
+    first failed check, with the number of users, to change those addresses if the domain has
+    changed hands.
+  - Emails about the domain never go to an admin whose own mailbox is on it; the Platform Admins
+    are told how many were left out. A primary contact who is no longer a member of the clinic
+    gets nothing.
+  - On the first of an **only** domain's last 7 days, and at the withdrawal of an only or a
+    **primary** domain, every session of the clinic's members (staff and portal clients) is ended,
+    their API keys are removed, their OAuth bearer tokens are revoked and their unused OAuth
+    authorization codes invalidated: none is tied to a host, so one sent to whoever holds the
+    domain would work on any address of the clinic. Members sign in again; integrations need new
+    keys. Sessions are deleted inside the transaction (Frappe's `clear_sessions` commits). Their
+    cache entries, and every cache entry of those users (a session can be in the cache only), are
+    removed then and again after the commit, so a request in flight can't put one back. The
+    deleted rows are what ends the sessions; the cache is best effort and never raises: the known
+    sessions are dropped first, then one scan (`HSCAN`, each entry unpickled on its own) per
+    clinic finds the others, and a cache that is down or an entry that can't be read is logged and
+    skipped (Frappe then reads sessions from the database, where they are gone). The withdrawal
+    of a second, non-primary domain signs nobody out.
+  - The domain of an **Archived** clinic is withdrawn without the 7 more days, without a new
+    platform subdomain and without email: nobody is left there.
+  - A support grant (specs/008) can't be approved for a clinic without a platform subdomain: it
+    could not be used, and would start working unasked when a withdrawal gives the clinic one.
+- **Resolver errors**: `txt_records` turns every error other than a definite "no such name" or
+  "no TXT record" into `DnsLookupFailed` (also an error raised by a `clinic_dns_resolver` hook), so
+  an unexpected error counts as "no answer" instead of leaving the domain trusted.
 - On verification, `domains.request_certificate(domain)` is queued after commit.
 
 ### TLS adapter (hook point)

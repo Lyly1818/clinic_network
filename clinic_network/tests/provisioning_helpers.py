@@ -126,3 +126,18 @@ def run_job(signup: str) -> None:
 		patch.object(provisioning, "_rollback", side_effect=_fresh_transaction),
 	):
 		provisioning.provision(signup)
+
+
+def bulk_release(before_job=None, **filters):
+	"""release_held as its caller sees it, then its background job inside the test's transaction.
+	`before_job` runs between the two. Returns (the count release_held gave, the job's commits)."""
+	with patch("frappe.enqueue") as enqueue:
+		count = provisioning.release_held(**filters)
+	if not enqueue.called:
+		return count, None
+	queued = enqueue.call_args.kwargs
+	if before_job:
+		before_job()
+	with patch.object(provisioning, "_commit", side_effect=_fresh_transaction) as commit:
+		provisioning.release_held_job(names=queued["names"], requested_by=queued["requested_by"])
+	return count, commit
