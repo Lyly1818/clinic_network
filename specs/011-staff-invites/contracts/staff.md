@@ -48,9 +48,11 @@ clinic's member or invite, a portal patient, or a name that doesn't exist is "no
 5. At most 3 invite emails (links or notices) per clinic and address per day, and 10 per address
    across clinics (so another clinic can't use up this clinic's). The cap is checked before the
    token changes: past it nothing is sent, the link already sent keeps working, and the response is
-   the same. Each send counts itself on both counters first and is decided on the counts that
-   gives back, so two sends at the same moment can't both take the last place; a refused send is
-   taken off both again.
+   the same. Both counters are counted in one Redis script (`staff._count`): one more on each, or
+   on neither if either would pass its limit, so two sends at the same moment can't both take the
+   last place and a refused send uses up neither. The script also leaves an expiry on each counter,
+   so a counter can't come back from an expiry without one and stop resetting. The hourly invite
+   limit is counted the same way; refused attempts don't count towards it.
 6. If the roles include Clinic Admin, the clinic's primary contact gets an in-app alert.
 
 ### `set_roles(user, roles)`
