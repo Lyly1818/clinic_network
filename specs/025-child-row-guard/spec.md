@@ -34,8 +34,9 @@ the whole save is refused and nothing is written.
   row keeps its contents and its parent.
 - The same inside one clinic (another of the user's own records, or a submitted one) is refused.
 - A row moved between two table fields of the same document (same child DocType) is refused.
-- A row that claims to exist but isn't stored anywhere is refused with the same message (Frappe
-  would silently drop it), so the answer doesn't tell whether a row name exists elsewhere.
+- A row that claims to exist but isn't stored anywhere is left to Frappe, whose `UPDATE` matches
+  nothing for it, as before. Upstream relies on this: Marley deletes a record's own row with
+  `frappe.db.delete` and then saves the document it loaded earlier (`manage_fee_validity`).
 
 **US2. Nothing legitimate breaks.**
 
@@ -55,7 +56,7 @@ the whole save is refused and nothing is written.
       refused; B's row is unchanged (contents, `parent`, `parenttype`, `parentfield`).
 - [ ] The same within Clinic A (draft ← submitted record) is refused; the submitted row is unchanged.
 - [ ] Moving a row between two table fields of one document is refused.
-- [ ] A row naming a nonexistent row gets the same refusal as one naming another record's row.
+- [ ] A row stored nowhere (deleted underneath, or invented) saves as before, and nothing is created.
 - [ ] Through `frappe.client.save` and `frappe.client.insert` (child row with a `name`): refused.
 - [ ] Normal saves (edit, add, delete rows), submit, update after submit, cancel and amend work.
 - [ ] Duplicate (`frappe.copy_doc`) and an `in_import` save of a record's own rows work.

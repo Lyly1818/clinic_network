@@ -5,11 +5,16 @@ Frappe saves a child row that arrives with a `name` as an existing row: `update_
 without checking whose row that is. A user who may write one record could rewrite, and move to it,
 a row of any other record: another clinic's, or a submitted one. `check_rows` runs as a `"*"`
 document event right before each write (save, submit, update after submit, cancel) and refuses
-a row that claims to exist but isn't a stored row of this document, in this table field.
+a row whose name is stored under another parent, parent DocType or table field.
+
+A row whose name is stored nowhere is left to Frappe, which updates nothing for it (as before):
+upstream code deletes a document's own row with `frappe.db.delete` and then saves the document it
+loaded earlier (Marley's `manage_fee_validity`).
 """
 
 import frappe
 from frappe import _
+from frappe.query_builder.functions import Coalesce
 
 
 def check_rows(doc, method=None):
@@ -24,27 +29,31 @@ def check_rows(doc, method=None):
 		if not existing or frappe.get_meta(df.options).is_virtual:
 			# a virtual child DocType has no table; its controller stores its own rows
 			continue
-		ours = _stored_rows(df.options, doc, df.fieldname, [str(row.name) for row in existing])
-		for row in existing:
-			if str(row.name) not in ours:
-				frappe.throw(
-					_("Row #{0} of {1} is not part of this document. Reload it and try again.").format(
-						row.idx, _(df.label or df.fieldname)
-					),
-					frappe.ValidationError,
-				)
+		foreign = _stored_elsewhere(df.options, doc, df.fieldname, [str(row.name) for row in existing])
+		if foreign:
+			# the database matched the names with its own collation; find the row it meant
+			row = next((r for r in existing if str(r.name).casefold() in foreign), existing[0])
+			frappe.throw(
+				_("Row #{0} of {1} is not part of this document. Reload it and try again.").format(
+					row.idx, _(df.label or df.fieldname)
+				),
+				frappe.ValidationError,
+			)
 
 
-def _stored_rows(child_doctype: str, doc, fieldname: str, names: list[str]) -> set[str]:
-	"""Which of `names` are stored rows of `doc` in `fieldname` (one query for the whole field)."""
+def _stored_elsewhere(child_doctype: str, doc, fieldname: str, names: list[str]) -> set[str]:
+	"""Which of `names` are stored rows of another parent, parent DocType or table field (one query
+	for the whole field), casefolded."""
 	table = frappe.qb.DocType(child_doctype)
 	rows = (
 		frappe.qb.from_(table)
 		.select(table.name)
 		.where(table.name.isin(names))
-		.where(table.parent == str(doc.name))
-		.where(table.parenttype == doc.doctype)
-		.where(table.parentfield == fieldname)
+		.where(
+			(Coalesce(table.parent, "") != str(doc.name))
+			| (Coalesce(table.parenttype, "") != doc.doctype)
+			| (Coalesce(table.parentfield, "") != fieldname)
+		)
 		.run(pluck=True)
 	)
-	return {str(name) for name in rows}
+	return {str(name).casefold() for name in rows}

@@ -22,10 +22,11 @@ doc_events = {"*": {
 2. For each of `doc.meta.get_table_fields()` (the fields `update_children` writes: not computed),
    skipping virtual fields and virtual child DocTypes, collects the names of rows that are not new.
 3. One `frappe.qb` query per such field: `SELECT name FROM tab<child> WHERE name IN (...) AND
-   parent = doc.name AND parenttype = doc.doctype AND parentfield = <field>`.
-4. Any collected name not returned (compared exactly, as strings) → one `frappe.ValidationError`
-   naming only the table and the row number, never the row name or where it lives. A row of
-   another record and a row that doesn't exist get the same answer.
+   (parent != doc.name OR parenttype != doc.doctype OR parentfield != <field>)`, each parent
+   column wrapped in `COALESCE(..., '')` so an orphan row counts as foreign. The comparison uses the
+   database's collation, the same one `UPDATE ... WHERE name=%s` will use.
+4. Any name returned → one `frappe.ValidationError` naming only the table and the row number,
+   never the row name or where it lives.
 
 ## Why these events
 
@@ -36,11 +37,16 @@ added or changed are checked too. `validate` alone would miss update after submi
 `savedocs` and `frappe.client.cancel` reload the document before cancelling, but server code may
 cancel a document built from a request, and the check costs one primary-key lookup per table.
 
-## Why "must be stored here" rather than "must not be stored elsewhere"
+## Why "not stored elsewhere" rather than "must be stored here"
 
-Both close the hole. Requiring membership is one query whose answer doesn't depend on other
-records, gives one answer for "elsewhere" and "nowhere" (no probe of which row names exist), and
-also stops Frappe silently dropping a row whose `name` matches nothing.
+The first version required every existing row to be a stored row of this document, which also
+refused a row stored nowhere (one answer for "elsewhere" and "nowhere", so no probe of which row
+names exist). CI's Marley regression showed that breaks upstream: `manage_fee_validity` deletes one
+of a Fee Validity's own rows with `frappe.db.delete`, then saves the document it loaded earlier,
+whose stale row is stored nowhere (`test_fee_validity`, `test_patient_appointment.test_appointment_cancel`).
+For such a row `UPDATE ... WHERE name=%s` matches nothing, which is harmless, so it is left to Frappe.
+The cost: a save tells whether a guessed row name exists in that child table. Row names are random
+10-character hashes, and the answer says nothing about the row's record or contents.
 
 ## Alternatives considered
 

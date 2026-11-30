@@ -180,17 +180,6 @@ class TestTakeoverRefused(ChildRowCase):
 		self.assertIsNotNone(refusal(doc.save), "a row moved between two table fields")
 		self.assertEqual(stored("Navbar Item", row.name, "item_label"), before)
 
-	def test_nonexistent_row_gets_the_same_answer(self):
-		missing = self.save_plan_with_row(
-			self.f.A.staff, self.a_plan, {"name": "no-such-row", "goal": "x", "status": "Met"}
-		)
-		other = self.save_plan_with_row(
-			self.f.A.staff, self.a_plan, {"name": self.goal_of(self.b_plan), "goal": "x", "status": "Met"}
-		)
-		self.assertIsNotNone(missing, "a row that exists nowhere was silently dropped")
-		self.assertEqual(missing, other)
-		self.assertFalse(frappe.db.exists("Care Goal", "no-such-row"))
-
 	def test_client_save_is_refused(self):
 		victim = self.goal_of(self.b_plan)
 		before = stored("Care Goal", victim, "goal")
@@ -236,6 +225,26 @@ class TestLegitimateSavesWork(ChildRowCase):
 			"Care Goal", {"parent": plan, "parenttype": "Nursing Care Plan"}, pluck="goal", order_by="idx"
 		)
 		self.assertEqual(goals, ["three", "one, edited", "four"])
+
+	def test_row_stored_nowhere_is_left_to_frappe(self):
+		# Frappe's UPDATE matches nothing for it, as before the guard; nothing else is touched.
+		err = self.save_plan_with_row(
+			self.f.A.staff, self.a_plan, {"name": "no-such-row", "goal": "x", "status": "Met"}
+		)
+		self.assertIsNone(err)
+		self.assertFalse(frappe.db.exists("Care Goal", "no-such-row"))
+
+	def test_own_row_deleted_underneath_still_saves(self):
+		# Marley's manage_fee_validity deletes one of the record's own rows with frappe.db.delete,
+		# then saves the document it loaded before: the stale row is stored nowhere.
+		plan = self.care_plan(self.f.A, self.f.A.patient, ["kept", "deleted underneath"])
+		with set_user(self.f.A.staff):
+			doc = frappe.get_doc("Nursing Care Plan", plan)
+			frappe.db.delete("Care Goal", {"name": doc.goals[1].name})
+			doc.goals[0].goal = "kept, edited"
+			doc.save()
+		goals = frappe.get_all("Care Goal", {"parent": plan, "parenttype": "Nursing Care Plan"}, pluck="goal")
+		self.assertEqual(goals, ["kept, edited"])
 
 	def test_client_save_of_own_rows(self):
 		with set_user(self.f.A.staff):
