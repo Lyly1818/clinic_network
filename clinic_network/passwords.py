@@ -29,21 +29,8 @@ def platform_subdomain(company: str) -> str | None:
 	platform domain set, or a clinic without one. Its members then get upstream's link, which
 	fails closed. Stricter than `domains._primary_after_withdrawal`, which falls back to any
 	verified domain for a clinic set up by hand. The one helper for links that carry a secret
-	(password reset, activation)."""
-	base = domains.platform_domain()
-	if not base:
-		return None
-	names = frappe.get_all(
-		"Clinic Domain",
-		filters={"company": company, "dns_verified": 1},
-		pluck="domain",
-		order_by="creation asc",
-	)
-	for domain in (domains.normalise(n) for n in names):
-		label = domains.platform_label(domain)
-		if label and domain == f"{label}.{base}":
-			return domain
-	return None
+	(password reset, activation); the rule itself is `domains.platform_subdomain`."""
+	return domains.platform_subdomain(company)
 
 
 def held_domain(user: str) -> str | None:

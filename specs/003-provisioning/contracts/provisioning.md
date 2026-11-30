@@ -234,10 +234,12 @@ clinic; pending claims expire after `domain_claim_days` (7).
     addresses are changed or confirmed; nothing else lifts it. A domain that verifies when it is
     removed gets no hold.
   - **No email at all** goes to an address on a suspect domain or a subdomain of it, whatever
-    sends it: `Email Queue.before_insert` (`domains.hold_mail`) drops those recipients and names
-    them in the email's `error` field, which the desk shows on the Email Queue record. An email
-    left without any recipient is kept as an error; one with recipients left goes to them (a
-    failed send later replaces the note with Frappe's own error). This covers set-password and
+    sends it: `Email Queue.before_insert` (`domains.hold_mail`) drops those recipients and notes
+    in the email's `error` field, which the desk shows on the Email Queue record, how many were
+    left out and on which domains. The note holds no address or display name (a display name can
+    be a patient's name); the message's own headers still list them. An email left without any
+    recipient is kept as an error; one with recipients left goes to them (a failed send later
+    replaces the note with Frappe's own error). This covers set-password and
     sign-in links, one-time codes, notifications and reports, for users of any clinic. Emails
     queued before the domain became suspect are not recalled.
   - On top of that, for such a user (`passwords.held_domain`) no set-password link is made:
@@ -320,3 +322,27 @@ answers differently for missing, disabled and assigned users).
 - Not the platform domain itself; no reserved label (or brand name) directly under the platform
   domain, checked on insert.
 - `company` and `domain` can't change after insert.
+
+## The clinic's platform subdomain, and the platform domain
+
+- **One rule** (`domains.platform_subdomain(company)`, which `passwords.platform_subdomain`
+  returns): the clinic's oldest verified Clinic Domain that is a direct child of the platform
+  domain, `<label>.<platform domain>`. The wildcard DNS record and certificate cover nothing
+  deeper, so a hand-created `x.<label>.<platform domain>` doesn't count. Links that carry a
+  secret go only there, and it is what becomes primary when a clinic's own domain is withdrawn.
+- **The platform domain can't be changed or cleared** in Clinic Provisioning Settings while a
+  Clinic Domain exists under it: the subdomains would turn into "own" domains (no activation or
+  support access there, each asked for a verification record, then withdrawn). The check is in
+  the DocType's `validate` only. `frappe.db.set_single_value`, `db.set_value`, `db_set`, a patch
+  and SQL all bypass it; that is what moving it uses.
+- **Moving the platform domain** (by hand, in a bench console, in one transaction; there is no
+  command for it yet). `test_the_platform_domain_can_be_moved_by_hand_in_the_documented_order`
+  follows these steps for one clinic:
+  1. Before anything: the wildcard DNS record and certificate for `*.<new domain>` are in place.
+  2. `frappe.db.set_single_value("Clinic Provisioning Settings", "platform_domain", "<new domain>")`.
+  3. For each `<label>.<old domain>`: insert the Clinic Domain `<label>.<new domain>` (verified,
+     TLS Active), delete the old one, then make the new one primary if the old one was. Never
+     save an old subdomain in between: under the new setting a save takes it for the clinic's own
+     domain and gives it a claim and a notice period.
+  4. Commit. Everyone signs in again on the new address (cookies belong to a host), and
+     activation links already sent point at the old host: send them again (`resend_activation`).
