@@ -5,12 +5,12 @@ sees another's data). Found while reviewing mental_health PR 4 (psychotherapy no
 `reviews/mh-pr4-psychotherapy-note-review.md`, Critical 1). That PR adds its own refusal for its
 DocType and needs this platform-wide fix merged first.
 
-## The bugs (Frappe v16.61.0, `frappe/desk/doctype/dashboard_chart/dashboard_chart.py`)
+## The bug (Frappe v16.61.0, `frappe/desk/doctype/dashboard_chart/dashboard_chart.py`)
 
 `get` is whitelisted. It takes the chart either by name (`chart_name`) or as caller-supplied JSON
 (`chart`), and checks no permission itself.
 
-1. **Heatmap: an unchecked query over any DocType.** The Heatmap branch
+**Heatmap: an unchecked query over any DocType.** The Heatmap branch
    (`get_heatmap_chart_config`) counts rows with `frappe.qb.get_query`, that is
    `Engine().get_query`, whose `ignore_permissions` defaults to `True`
    (`frappe/database/query.py`). With `no_cache=1`, `cache_source`
@@ -18,14 +18,15 @@ DocType and needs this platform-wide fix merged first.
    per-day counts for any filter on any field of any DocType, across every clinic: enough to test
    values (`first_name like 'X%'`), recover them by binary search with `>` filters, and enumerate
    names.
-2. **The result cache is shared by every user.** Without `no_cache`, `cache_source` caches a
-   chart's result under `chart-data:<chart name>` for the whole site. The desk always asks by
-   `chart_name` without `no_cache`, so the first user to open a chart fixes what everyone sees
-   until the cache is refreshed: a Clinic B member opening a dashboard sees counts computed for a
-   Clinic A member. A caller can also read any cached result by sending JSON that names the chart.
 
 The Count, Sum, Average and Group By branches use `frappe.get_list`, which applies permissions
-and every app's `permission_query_conditions`; they are safe once the cache is out of the way.
+and every app's `permission_query_conditions`.
+
+**Not a bug in v16.61.0 (checked after a first draft said otherwise):** `cache_source` reads a
+site-wide `chart-data:<chart name>` key, which would share one caller's result with every clinic,
+but `generate_and_cache_results` never writes it (despite its name) and nothing else in Frappe,
+ERPNext or Marley sets that key; they only delete it. The decorator does write `last_synced_on`
+to the chart on every view.
 
 ## The fix (`clinic_network/dashboards.py`, hooks part `dashboards`)
 
@@ -37,10 +38,11 @@ and every app's `permission_query_conditions`; they are safe once the cache is o
 - The heatmap runs the same query with `ignore_permissions=False`, so roles, user permissions,
   shares, field permlevels (the date field is a filter, so it is checked) and every app's
   `permission_query_conditions`, clinic scope among them, apply.
-- The cache is never read or written: every call computes the chart for its caller
-  (`inspect.unwrap(get)`: the function under both `whitelist`'s type check and `cache_source`;
-  `get.__wrapped__` alone would still be the caching layer). `no_cache` and `refresh` are accepted
-  and ignored. `last_synced_on` is no longer updated by this endpoint.
+- Other charts go to upstream's function without `cache_source` (`inspect.unwrap(get)`;
+  `get.__wrapped__` alone would still be `cache_source`, as `whitelist` adds its own wrapper), so
+  a `chart-data:` key is never read, whatever a later Frappe or another app puts there.
+  `no_cache` and `refresh` are accepted and ignored. Side effect: this endpoint no longer writes
+  `last_synced_on`, so a chart view is a pure read.
 
 `dispatch.ENDPOINTS` is unchanged: it classifies API routes, and this override adds none; the
 route `/api/method/<method>` resolves the override through `called_function` as before.
@@ -64,19 +66,25 @@ locks rows by fixed names inside a save.
 - `tests/test_dashboard_chart.py` (acting as clinic staff, two-clinic fixture): the heatmap
   counts nothing of the other clinic, by name or by a `like` probe; it counts the caller's own
   record; it refuses a DocType, or a child table's parent, the caller can't read; a Group By
-  chart counts only own rows; a saved chart's result is not served to the other clinic, by name
-  or as JSON naming it; requests run the override.
+  chart counts only own rows; a saved chart counts for each caller, and a planted
+  `chart-data:<name>` value is never returned (by name, or as JSON naming the chart); requests run
+  the override.
+- Before the fix (tests-only commit on CI): 68 failures and 3 errors. Clinic A staff got Clinic B's
+  per-day counts, and so did a Cancelled clinic's members, Guest and every clinic member on platform
+  billing records (`test_reads_follow_the_matrix`, `test_guest_reads_no_directory_or_clinic_doctype`,
+  `test_no_clinic_member_reaches_any_platform_billing_record`). The 3 errors were two Group By
+  charts in these tests missing `group_by_type` (fixed) and upstream crashing on chart JSON sent
+  without `no_cache`.
 - `tests/harness.py`: a `dashboard heatmap` path in `PATHS`, so every isolation test that walks
   every access path (other clinic, platform operator, two-clinic member, files) now covers it.
 
 ## Found, not fixed here (follow-ups)
 
-- **Custom chart sources share the same cache.** Marley's `dashboard_chart_source` modules
+- **Custom chart sources were not audited.** Marley's `dashboard_chart_source` modules
   (`insurance_claim_status`, `service_unit_type_wise_admission_status`,
   `department_wise_patient_appointments`, `ed_arrivals_by_triage_level`) and ERPNext's
   (`account_balance_timeline`, `stock_value_by_item_group`, `warehouse_wise_stock_value`) are their
-  own whitelisted `get` functions under `@cache_source`, so their results are shared site-wide in
-  the same way, and their bodies were not audited for raw SQL or `get_all`.
+  own whitelisted `get` functions; their bodies may use raw SQL or `get_all`.
 - **Dashboard Chart and Number Card records are shared by every clinic.** Anyone who reads a
   chart's DocType reads the chart, and its `filters_json` can name another clinic's records
   (a patient, a practitioner). Their classification is a separate decision.
@@ -86,9 +94,9 @@ locks rows by fixed names inside a save.
 
 ## Decisions for a person
 
-- Charts lose their cache (each view runs its query). The alternative, a cache keyed by clinic
-  and user, would need its own invalidation (upstream only deletes `chart-data:<name>`).
-- Whether to report both bugs upstream to Frappe (not done by this PR).
+- Skipping `cache_source` changes nothing a user sees today (it caches nothing) except that
+  `last_synced_on` stops updating. Keeping the decorator would mean trusting a site-wide key.
+- Whether to report the heatmap bug upstream to Frappe (not done by this PR).
 - A clinical app must not override the same method: Frappe calls only the last app's override, so
   it would silently replace this one. With this fix its `permission_query_conditions` already
   apply to the heatmap; if it still needs a DocType-level refusal, clinic_network needs a hook for

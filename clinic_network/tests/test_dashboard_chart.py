@@ -2,7 +2,7 @@
 
 Frappe's `frappe.desk.doctype.dashboard_chart.dashboard_chart.get` is whitelisted and takes the
 chart as caller-supplied JSON. Its Heatmap branch queried with `frappe.qb.get_query`, which skips
-permissions, and every saved chart's result was cached under the chart's name for all users.
+permissions.
 """
 
 import frappe
@@ -68,7 +68,12 @@ class TestDashboardChartIsolation(IntegrationTestCase):
 			heatmap("Clinic Account", [], 2026)
 
 	def test_unsaved_chart_needs_read_on_its_doctype(self):
-		chart = {"chart_type": "Group By", "document_type": "Clinic Account", "group_by_based_on": "status"}
+		chart = {
+			"chart_type": "Group By",
+			"document_type": "Clinic Account",
+			"group_by_based_on": "status",
+			"group_by_type": "Count",
+		}
 		with set_user(self.f.A.staff), self.assertRaises(frappe.PermissionError):
 			chart_endpoint()(chart=frappe.as_json(chart), no_cache=1)
 
@@ -78,26 +83,31 @@ class TestDashboardChartIsolation(IntegrationTestCase):
 			heatmap("Has Role", [], 2026, parent_document_type="Clinic Account")
 
 	def test_group_by_chart_counts_only_own_clinic(self):
-		chart = {"chart_type": "Group By", "document_type": "Patient", "group_by_based_on": "company"}
+		chart = {
+			"chart_type": "Group By",
+			"document_type": "Patient",
+			"group_by_based_on": "company",
+			"group_by_type": "Count",
+		}
 		filters = [["Patient", "name", "in", [self.f.A.patient, self.f.B.patient]]]
 		with set_user(self.f.A.staff):
 			data = chart_endpoint()(chart=frappe.as_json(chart), no_cache=1, filters=frappe.as_json(filters))
 		self.assertEqual(sum(data["datasets"][0]["values"]), 1)
 
-	def test_a_saved_charts_result_is_not_shared_with_another_clinic(self):
-		"""Upstream caches a saved chart's result under its name only (`chart-data:<name>`), so the
-		next user, of any clinic, got the result computed for the first one."""
+	def test_a_saved_chart_counts_for_each_caller_and_uses_no_shared_cache(self):
+		"""A chart is site-wide, its result per caller. A result kept under the chart's name alone
+		(`chart-data:<name>`, which upstream's cache_source reads) would be shared by every clinic."""
 		doc = self._saved_chart([["Patient", "name", "=", self.f.A.patient]])
+		frappe.cache.set_value(f"chart-data:{TEST_CHART}", frappe.as_json({"planted": 1}))
 		with set_user(self.f.A.staff):
 			mine = chart_endpoint()(chart_name=TEST_CHART)
 		with set_user(self.f.B.staff):
 			theirs = chart_endpoint()(chart_name=TEST_CHART)
-			# the same chart sent as JSON without no_cache: upstream reads the cache by its name
+			# the same chart sent as JSON without no_cache: upstream reads the cache by the chart's name
 			unsaved_by_name = chart_endpoint()(chart=frappe.as_json(doc.as_dict()))
 		self.assertEqual(sum(mine["datasets"][0]["values"]), 1)
 		self.assertIsNone(theirs)
 		self.assertIsNone(unsaved_by_name)
-		self.assertIsNone(frappe.cache.get_value(f"chart-data:{TEST_CHART}"), "no result is cached")
 
 	def test_a_saved_chart_of_an_unreadable_doctype_is_refused(self):
 		self._saved_chart([], document_type="Clinic Account", group_by_based_on="status")
@@ -116,6 +126,7 @@ class TestDashboardChartIsolation(IntegrationTestCase):
 				"chart_type": "Group By",
 				"document_type": "Patient",
 				"group_by_based_on": "company",
+				"group_by_type": "Count",
 				"type": "Bar",
 				"filters_json": frappe.as_json(filters),
 				"is_public": 1,

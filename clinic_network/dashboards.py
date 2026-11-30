@@ -1,17 +1,18 @@
 """Dashboard Chart data inside each clinic (spec 3.4; specs/024-heatmap-isolation).
 
 `frappe.desk.doctype.dashboard_chart.dashboard_chart.get` is whitelisted, takes the chart as
-caller-supplied JSON and checks no permission itself. Two of its paths ignored clinic scope:
-
-- the Heatmap branch counted rows with `frappe.qb.get_query`, which skips permissions by default:
-  any signed-in user got per-day counts for any filter on any DocType, across every clinic;
-- `cache_source` cached a chart's result under the chart's name alone (`chart-data:<name>`), so a
-  result computed for one clinic's user was served to the next user of any clinic, and a caller
-  could read it by sending JSON that names the chart.
+caller-supplied JSON and checks no permission itself. Its Heatmap branch counted rows with
+`frappe.qb.get_query`, which skips permissions by default: any signed-in user got per-day counts
+for any filter on any DocType, across every clinic.
 
 `get` replaces it (override_whitelisted_methods): it requires read on the chart's DocType (and on
-the parent DocType a child-table chart names), counts the heatmap with the permission-applying
-query, and never reads or writes the shared cache. The other branches already use frappe.get_list.
+the parent DocType a child-table chart names) and counts the heatmap with the permission-applying
+query. The other branches already use frappe.get_list.
+
+It calls upstream's function without `cache_source`. In v16.61.0 that decorator reads a site-wide
+`chart-data:<chart name>` key that nothing writes, then records `last_synced_on` on the chart on
+every view. A result kept under the chart's name alone would be shared by every clinic, so this
+endpoint never reads one, whatever a later Frappe or another app puts there.
 """
 
 import inspect
@@ -23,7 +24,7 @@ from frappe.desk.doctype.dashboard_chart import dashboard_chart as upstream
 from frappe.query_builder.functions import Date, UnixTimestamp
 from frappe.utils import cint, getdate, nowdate
 
-# upstream `get` without `whitelist`'s type check and `cache_source`, which shared results between users
+# upstream `get` without `whitelist`'s type check and `cache_source` (see above)
 _UNCACHED = inspect.unwrap(upstream.get)
 
 
