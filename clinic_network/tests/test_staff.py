@@ -131,6 +131,16 @@ def on_host(company: str | None, host: str | None = None):
 		frappe.local.clinic_company, frappe.local.request = previous
 
 
+def add_session(user: str) -> str:
+	"""A stored sign-in session of `user` (a Sessions row, as Frappe writes one at login)."""
+	sid = frappe.generate_hash(length=32)
+	table = frappe.qb.DocType("Sessions")
+	frappe.qb.into(table).columns(
+		table.user, table.sid, table.sessiondata, table.status, table.lastupdate
+	).insert(user, sid, "{}", "Active", now_datetime()).run()
+	return sid
+
+
 def clear_limits():
 	frappe.cache.delete_keys("rl:clinic_network.provisioning")
 	frappe.cache.delete_keys("clinic_network:staff_")
@@ -583,15 +593,36 @@ class TestChanges(StaffCase):
 
 	def test_deactivation_disables_the_user_and_ends_their_sessions(self):
 		user = self.make_member()
-		with patch("frappe.sessions.clear_sessions") as cleared, set_user(self.S.admin):
+		add_session(user)
+		with set_user(self.S.admin):
 			staff.deactivate(user)
 		self.assertFalse(frappe.db.get_value("User", user, "enabled"))
-		cleared.assert_any_call(user=user, force=True)
+		self.assertEqual(frappe.db.count("Sessions", {"user": user}), 0)
 		tenancy.clear_membership_cache()
 		self.assertEqual(tenancy.user_clinics(user), {self.S.company})  # still the clinic's former staff
 		with set_user(self.S.admin):
 			staff.deactivate(user)  # again: nothing to do
 		self.assertEqual(self.audit_reasons().count(f"Deactivated {user}"), 1)
+
+	def test_a_deactivation_that_fails_part_way_leaves_nothing_behind(self):
+		"""Frappe's clear_sessions commits once per session it deletes (delete_session), so a failure
+		after it would keep the account disabled and signed out with the rest rolled back. Sessions
+		end inside the deactivation's transaction instead (sessions.end_sessions; review after #23)."""
+		user = self.make_member()
+		add_session(user)
+		commits = []
+		frappe.db.savepoint("before_deactivate")
+		with (
+			patch.object(frappe.db, "commit", side_effect=lambda *a, **k: commits.append(k)),
+			patch.object(staff, "_audit", side_effect=RuntimeError("a step after the sessions fails")),
+			set_user(self.S.admin),
+			self.assertRaises(RuntimeError),
+		):
+			staff.deactivate(user)
+		self.assertEqual(commits, [])  # nothing of it was made permanent
+		frappe.db.rollback(save_point="before_deactivate")
+		self.assertTrue(frappe.db.get_value("User", user, "enabled"))
+		self.assertEqual(frappe.db.count("Sessions", {"user": user}), 1)
 
 	def test_a_disabled_member_is_refused_on_every_request(self):
 		user = self.make_member()
