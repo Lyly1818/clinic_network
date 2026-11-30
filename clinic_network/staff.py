@@ -772,29 +772,43 @@ def _audit(company: str, doctype: str, name: str, reason: str) -> None:
 
 
 def _limit_invites(company: str) -> None:
-	key = frappe.cache.make_key(f"clinic_network:staff_invites:{provisioning._hash(company)}")
-	frappe.cache.set(key, 0, ex=60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
-	if frappe.cache.incrby(key, 1) > INVITES_PER_HOUR:
+	key = _counter_key(f"staff_invites:{provisioning._hash(company)}")
+	if not _count([(key, INVITES_PER_HOUR)], 60 * 60):
 		frappe.throw(_("Too many invitations. Please try again later."), frappe.RateLimitExceededError)
 
 
 def _mail_allowed(company: str, email: str) -> bool:
 	"""MAILS_PER_ADDRESS per clinic and address (another clinic can't use up this clinic's), and
-	MAILS_PER_ADDRESS_SITE per address across clinics, per day. Each send counts itself first and is
-	decided on the counts that gives back (two sends at the same moment can't both pass the last
-	place); a refused send is taken off both again, so it uses up neither."""
-	keys = (
+	MAILS_PER_ADDRESS_SITE per address across clinics, per day. A refused send uses up neither."""
+	counters = [
 		(_counter_key(f"staff_mail:{provisioning._hash(company + chr(10) + email)}"), MAILS_PER_ADDRESS),
 		(_counter_key(f"staff_mail_site:{provisioning._hash(email)}"), MAILS_PER_ADDRESS_SITE),
-	)
-	over = False
-	for key, limit in keys:  # the keys come from make_key (site-prefixed)
-		frappe.cache.set(key, 0, ex=24 * 60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
-		over = frappe.cache.incrby(key, 1) > limit or over
-	if over:
-		for key, _limit in keys:
-			frappe.cache.decrby(key, 1)
-	return not over
+	]
+	return _count(counters, 24 * 60 * 60)
+
+
+# Counts one more on every counter, or on none if that would take any past its limit, and leaves an
+# expiry on each. One script, so Redis runs it whole: two requests can't both take a last place, and a
+# counter can't expire between two commands and come back without an expiry (it would then never
+# reset). Any Redis version (no EXPIRE NX).
+_COUNT_SCRIPT = """
+local over = false
+for i, key in ipairs(KEYS) do
+	if redis.call('INCR', key) > tonumber(ARGV[i + 1]) then over = true end
+end
+for _, key in ipairs(KEYS) do
+	if over then redis.call('DECR', key) end
+	if redis.call('TTL', key) < 0 then redis.call('EXPIRE', key, ARGV[1]) end
+end
+return over and 0 or 1
+"""
+
+
+def _count(counters: list[tuple[str, int]], seconds: int) -> bool:
+	"""True if each counter (key from _counter_key, limit) took one more within its limit."""
+	keys = [key for key, _limit in counters]
+	limits = [limit for _key, limit in counters]
+	return bool(frappe.cache.eval(_COUNT_SCRIPT, len(keys), *keys, seconds, *limits))
 
 
 def _counter_key(name: str) -> str:
