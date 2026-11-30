@@ -11,7 +11,6 @@ real rollback, and the audit log kept (decision D5).
 import hashlib
 import json
 import os
-import unittest
 from unittest.mock import patch
 
 import frappe
@@ -454,9 +453,9 @@ class TestPurge(IntegrationTestCase):
 
 class TestPurgeUserStepTransaction(IntegrationTestCase):
 	"""The users step commits only at its own checkpoints. Signing the primary contact out with
-	frappe.sessions.clear_sessions commits once per session (delete_session), so a purge could stop
-	with part of a batch committed. PR 22 adds clinic_network.sessions.end_sessions, which ends
-	sessions inside the transaction: switch the purge to it and remove expectedFailure."""
+	frappe.sessions.clear_sessions would commit once per session (delete_session), so a purge could
+	stop with part of a batch committed: it uses clinic_network.sessions.end_sessions, which ends
+	sessions inside the transaction."""
 
 	@classmethod
 	def setUpClass(cls):
@@ -471,7 +470,6 @@ class TestPurgeUserStepTransaction(IntegrationTestCase):
 		).insert(cls.u.admin, frappe.generate_hash(length=32), "{}", "Active", now_datetime()).run()
 		tenancy.clear_membership_cache()
 
-	@unittest.expectedFailure  # until the purge uses PR 22's sessions.end_sessions
 	def test_signing_out_the_primary_contact_doesnt_commit(self):
 		commits = []
 		with (
