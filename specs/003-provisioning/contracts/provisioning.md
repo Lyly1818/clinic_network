@@ -334,15 +334,21 @@ answers differently for missing, disabled and assigned users).
   Clinic Domain exists under it: the subdomains would turn into "own" domains (no activation or
   support access there, each asked for a verification record, then withdrawn). The check is in
   the DocType's `validate` only. `frappe.db.set_single_value`, `db.set_value`, `db_set`, a patch
-  and SQL all bypass it; that is what moving it uses.
+  and SQL all bypass it; that is what moving it uses. So do two ways open to a System Manager
+  without a shell: setting `flags.ignore_validate` on the document before `save()`, and the
+  desk's System Console.
 - **Moving the platform domain** (by hand, in a bench console, in one transaction; there is no
   command for it yet). `test_the_platform_domain_can_be_moved_by_hand_in_the_documented_order`
   follows these steps for one clinic:
-  1. Before anything: the wildcard DNS record and certificate for `*.<new domain>` are in place.
+  1. Before anything: the wildcard DNS record and certificate for `*.<new domain>` are in place,
+     and nginx (or the proxy in front of the site) answers for `*.<new domain>`.
   2. `frappe.db.set_single_value("Clinic Provisioning Settings", "platform_domain", "<new domain>")`.
   3. For each `<label>.<old domain>`: insert the Clinic Domain `<label>.<new domain>` (verified,
      TLS Active), delete the old one, then make the new one primary if the old one was. Never
      save an old subdomain in between: under the new setting a save takes it for the clinic's own
      domain and gives it a claim and a notice period.
-  4. Commit. Everyone signs in again on the new address (cookies belong to a host), and
-     activation links already sent point at the old host: send them again (`resend_activation`).
+  4. Commit. Everyone signs in again on the new address (cookies belong to a host). Links sent
+     before the move point at the old host, where they are refused: send activation links again
+     (`provisioning.resend_activation`, a Platform Admin), and have each clinic's admin send its
+     pending staff invites again (`staff.resend_invite`; `staff.accept` answers only on the
+     clinic's platform subdomain).
