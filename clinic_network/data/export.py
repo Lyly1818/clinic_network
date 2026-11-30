@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import zipfile
 
 import frappe
@@ -257,7 +258,7 @@ def sweep_folders() -> None:
 	root = frappe.get_site_path("private", "clinic_exports")
 	if not os.path.isdir(root):
 		return
-	cutoff = add_to_date(now_datetime(), hours=-STALE_HOURS).timestamp()
+	cutoff = time.time() - STALE_HOURS * 3600  # file times are epoch seconds, not the site's zone
 	accounts = frappe.get_all("Clinic Account", fields=["name", "purged_on"])
 	by_folder = {company_folder(a.name): a for a in accounts}
 	for entry in os.scandir(root):
@@ -285,7 +286,9 @@ def _newest(folder: str) -> float:
 	"""The latest modification time in a folder, itself included."""
 	times = [os.stat(folder, follow_symlinks=False).st_mtime]
 	for current, dirs, names in os.walk(folder):
-		times += [os.stat(os.path.join(current, n), follow_symlinks=False).st_mtime for n in dirs + names]
+		for n in dirs + names:
+			with contextlib.suppress(FileNotFoundError):  # removed meanwhile
+				times.append(os.stat(os.path.join(current, n), follow_symlinks=False).st_mtime)
 	return max(times)
 
 
