@@ -23,7 +23,7 @@ import frappe
 from frappe import _
 from frappe.utils import get_datetime, now_datetime
 
-from clinic_network import api, lifecycle, scope, tenancy
+from clinic_network import api, lifecycle, scope, sessions, tenancy
 from clinic_network.data import BATCH, batches, child_tables, clinic_doctypes, export, files, log_failure
 
 LOG = "Clinic Purge Log"
@@ -213,9 +213,8 @@ class _Purge:
 				# The Clinic Account (kept) links to it: disabled, in no clinic, signed out.
 				frappe.db.set_value("User", user, "enabled", 0)
 				self._delete("User Permission", {"user": user})
-				from frappe.sessions import clear_sessions
-
-				clear_sessions(user=user, force=True)
+				# in this batch's transaction: Frappe's clear_sessions commits after each session
+				sessions.end_sessions([user], reason="Clinic data purged")
 				handled += 1
 				continue
 			# The Contact Frappe made for the user (not stamped with a clinic): User.on_trash only

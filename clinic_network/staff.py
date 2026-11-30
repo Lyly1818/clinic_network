@@ -14,7 +14,6 @@ import json
 import secrets
 
 import frappe
-import frappe.sessions
 from frappe import _
 from frappe.permissions import AUTOMATIC_ROLES
 from frappe.utils import (
@@ -28,7 +27,7 @@ from frappe.utils import (
 	validate_email_address,
 )
 
-from clinic_network import api, audit, domains, lifecycle, provisioning, support_access, tenancy
+from clinic_network import api, audit, domains, lifecycle, provisioning, sessions, support_access, tenancy
 
 INVITE = "Clinic Staff Invite"
 PENDING, ACCEPTED, REVOKED, EXPIRED = "Pending", "Accepted", "Revoked", "Expired"
@@ -488,6 +487,9 @@ def deactivate(user: str) -> None:
 	admin = CLINIC_ADMIN in {r.role for r in doc.roles}
 	if admin:
 		_keep_an_admin(company, doc.name)
+	# before the save: in a request, User's validate signs a disabled user out through Frappe's
+	# clear_sessions (check_enable_disable), which commits once per session; it then finds none
+	_end_sessions(doc.name)
 	doc.enabled = 0
 	doc.reset_password_key = ""  # a reset link sent earlier can't set a password any more
 	doc.api_key = None  # API keys: Frappe refuses a disabled user's, and these are gone anyway
@@ -495,7 +497,6 @@ def deactivate(user: str) -> None:
 	# Reviewed: as in set_roles.
 	doc.save(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
 	_unshare_account(doc.name)
-	_end_sessions(doc.name)
 	_audit(company, "User", doc.name, f"Deactivated {doc.name}")
 	_revoke_sent_by(company, doc.name, f"its sender {doc.name} was deactivated")
 	if admin:
@@ -518,10 +519,12 @@ def _unshare_account(user: str) -> None:
 
 
 def _end_sessions(user: str) -> None:
-	"""Now, and again once the change commits: until then another connection can still load a
-	session from the database. Requests in between are refused by check_request."""
-	frappe.sessions.clear_sessions(user=user, force=True)
-	frappe.db.after_commit.add(lambda: frappe.sessions.clear_sessions(user=user, force=True))
+	"""Inside the deactivation's transaction (sessions.end_sessions: not Frappe's clear_sessions, which
+	commits after each session it deletes, so a later failure would roll back only part of the
+	deactivation). Called before the User is saved, so Frappe's own sign-out on disable finds no
+	session to delete. The cached sessions are dropped now and again after the commit; requests in
+	between are refused by check_request."""
+	sessions.end_sessions([user], reason="Deactivated by a clinic admin")
 
 
 # --- accepting: provisioning's activation link --------------------------------------------------
