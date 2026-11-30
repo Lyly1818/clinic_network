@@ -43,5 +43,7 @@ bench build
 bench --site test_site list-apps
 
 bench --site test_site set-config allow_tests true
+# Frappe refuses new Users past 60 an hour ("Throttled"); the test fixtures create more.
+bench --site test_site set-config --parse throttle_user_limit 100000
 # shellcheck disable=SC2086  # RUN_TESTS is a command plus its options
 bench --site test_site ${RUN_TESTS:-run-tests} --app "$app_under_test"
