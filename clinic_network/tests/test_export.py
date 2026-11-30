@@ -11,6 +11,7 @@ import contextlib
 import csv
 import io
 import json
+import math
 import os
 import shutil
 import time
@@ -556,6 +557,95 @@ class TestStaleExports(ExportTestCase):
 		with patch("clinic_network.data.export.os.stat", side_effect=stat):
 			newest = export._newest(folder)
 		self.assertEqual(newest, max(real_stat(p).st_mtime for p in (folder, kept)))
+
+	def test_a_folder_removed_during_the_sweeps_scan_counts_as_new(self):
+		# an unknown or purged clinic's folder removed between the sweep's listing and _newest
+		missing = os.path.join(frappe.get_site_path("private", "clinic_exports"), "fedcba9876543212")
+		self.assertFalse(os.path.exists(missing))
+		self.assertEqual(export._newest(missing), math.inf)
+
+	def test_a_clinic_folder_removed_during_the_sweeps_scan_is_skipped(self):
+		# a running purge removes the folder before it sets purged_on: the sweep still reads the
+		# clinic as not purged, and its folder is gone when the sweep looks inside
+		gone_folder, other = export.folder_path(self.f.A.company), export.folder_path(self.f.B.company)
+		for folder in (gone_folder, other):
+			os.makedirs(folder, exist_ok=True)
+		orphan = os.path.join(other, f"orphan-{frappe.generate_hash(length=8)}.zip")
+		with open(orphan, "wb") as f:
+			f.write(b"synthetic")
+		when = time.time() - 8 * 3600
+		os.utime(orphan, (when, when))
+		self.addCleanup(lambda: os.path.exists(orphan) and os.remove(orphan))
+		real_scandir = os.scandir
+		root = os.path.realpath(os.path.dirname(gone_folder))
+
+		class Listing(list):  # the sweep uses os.scandir as a context manager
+			def __enter__(self):
+				return self
+
+			def __exit__(self, *exc):
+				return False
+
+		def scandir(path="."):
+			if not isinstance(path, str):  # shutil.rmtree's file descriptor
+				return real_scandir(path)
+			if os.path.realpath(path) == os.path.realpath(gone_folder):
+				raise FileNotFoundError(path)  # removed after the root listing
+			if os.path.realpath(path) != root:
+				return real_scandir(path)
+			with real_scandir(path) as listed:
+				entries = list(listed)
+			gone = [e for e in entries if os.path.realpath(e.path) == os.path.realpath(gone_folder)]
+			return Listing(gone + [e for e in entries if e not in gone])  # the removed one first
+
+		with patch("clinic_network.data.export.os.scandir", side_effect=scandir):
+			export.sweep_folders()
+		self.assertFalse(os.path.exists(orphan))  # the sweep carried on to the next clinic
+
+	def test_a_zip_removed_during_the_sweeps_scan_is_skipped(self):
+		folder = export.folder_path(self.f.A.company)
+		os.makedirs(folder, exist_ok=True)
+		key = frappe.generate_hash(length=8)
+		gone, orphan = (os.path.join(folder, f"{n}-{key}.zip") for n in ("gone", "orphan"))
+		for path in (gone, orphan):
+			with open(path, "wb") as f:
+				f.write(b"synthetic")
+			when = time.time() - 8 * 3600
+			os.utime(path, (when, when))
+			self.addCleanup(lambda path=path: os.path.exists(path) and os.remove(path))
+		real_scandir = os.scandir
+
+		class Removed:
+			"""An entry another job removed after os.scandir listed it."""
+
+			def __init__(self, entry):
+				self.name, self.path = entry.name, entry.path
+
+			def is_file(self, follow_symlinks=True):
+				return True
+
+			def stat(self, follow_symlinks=True):
+				raise FileNotFoundError(self.path)
+
+		class Listing(list):  # os.walk uses os.scandir as a context manager
+			def __enter__(self):
+				return self
+
+			def __exit__(self, *exc):
+				return False
+
+		def scandir(path="."):
+			# shutil.rmtree passes a file descriptor (an int): every other folder gets the real listing
+			if not isinstance(path, str) or os.path.realpath(path) != os.path.realpath(folder):
+				return real_scandir(path)
+			with real_scandir(path) as listed:
+				entries = list(listed)
+			first = [Removed(e) for e in entries if e.path == gone]
+			return Listing(first + [e for e in entries if e.path != gone])  # the removed one first
+
+		with patch("clinic_network.data.export.os.scandir", side_effect=scandir):
+			export.sweep_folders()
+		self.assertFalse(os.path.exists(orphan))  # the sweep carried on past the removed ZIP
 
 	def test_daily_requeues_a_lost_cancellation_export_and_alerts_the_platform(self):
 		c = throwaway_clinic("Lost", "Stale Clinic Lost (Test)", "SCLT")
