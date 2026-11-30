@@ -57,6 +57,16 @@ SIGNING_HOOK = {
 }
 
 
+def delete_files(patient: str, file_name: str) -> None:
+	"""A test's files on the shared Clinic S patient. The lifecycle transitions commit, so a probe
+	file outlives its test's rollback; left behind, they reach Frappe's 50-attachment limit for the
+	patient and the next run's end-to-end set-up fails."""
+	filters = {"attached_to_doctype": "Patient", "attached_to_name": patient, "file_name": file_name}
+	for name in frappe.get_all("File", filters=filters, pluck="name"):
+		frappe.delete_doc("File", name)
+	frappe.db.commit()
+
+
 class SuspensionCase(IntegrationTestCase):
 	@classmethod
 	def setUpClass(cls):
@@ -237,6 +247,7 @@ class TestWrites(SuspensionCase):
 					}
 				).insert()
 
+		self.addCleanup(delete_files, self.s.patient, "probe.txt")
 		self.assert_write_path("file upload", action)
 
 	def test_comment(self):
@@ -998,6 +1009,7 @@ class TestEndToEnd(EndToEndCase):
 	@classmethod
 	def tearDownClass(cls):
 		put_in(cls.s.company, "Active")
+		delete_files(cls.s.patient, "e2e-s.txt")
 		frappe.db.commit()
 		super().tearDownClass()
 
