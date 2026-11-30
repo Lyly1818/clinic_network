@@ -124,6 +124,29 @@ def platform_label(domain: str) -> str | None:
 	return domain[: -len(base) - 1].rsplit(".", 1)[-1]
 
 
+def platform_subdomain(company: str) -> str | None:
+	"""The clinic's verified `<label>.<platform domain>` (its oldest), or None: no platform domain
+	set, or a clinic without one. A direct child only: the wildcard DNS record and certificate
+	cover nothing deeper, so a hand-created `x.<label>.<platform domain>` is not one.
+
+	The one rule for it: links that carry a secret go only there (`passwords.platform_subdomain`),
+	and it is what becomes primary when a clinic's own domain is withdrawn."""
+	base = platform_domain()
+	if not base:
+		return None
+	names = frappe.get_all(
+		"Clinic Domain",
+		filters={"company": company, "dns_verified": 1},
+		pluck="domain",
+		order_by="creation asc",
+	)
+	for domain in (normalise(name) for name in names):
+		label = platform_label(domain)
+		if label and domain == f"{label}.{base}":
+			return domain
+	return None
+
+
 def validate_clinic_domain(doc) -> None:
 	"""Clinic Domain validate: guards that hold for every user, Platform Admin included."""
 	validate_hostname(doc.domain)
@@ -683,7 +706,7 @@ def _withdraw(claim, unreachable: bool = False) -> None:
 		was_primary = bool(frappe.db.get_value("Clinic Domain", claim.domain, "is_primary"))
 		if only:
 			# the one from the first of its last days; a new one if there was no platform domain then
-			subdomain = _platform_subdomain(claim.company) or _assign_platform_subdomain(claim.company)
+			subdomain = platform_subdomain(claim.company) or _assign_platform_subdomain(claim.company)
 		_delete("Clinic Domain", claim.domain)
 		primary = subdomain or (was_primary and _primary_after_withdrawal(claim.company))
 		if primary:
@@ -779,19 +802,23 @@ def hold_mail(doc, method=None) -> None:
 	"""Email Queue.before_insert: no email at all goes to an address on a suspect domain, whatever
 	sends it (set-password and sign-in links, one-time codes, notifications, reports). If nobody is
 	left, the email is kept as an error instead of being sent to no one. If some are left, it goes
-	to them and its `error` field (shown on the email in the desk) names those it left out."""
-	suspect = suspect_domains()
+	to them. Either way its `error` field (shown on the email in the desk) says how many were left
+	out and on which domains: no addresses or display names, which the message's own headers
+	hold for whoever needs them."""
+	suspect = sorted(suspect_domains())
 	if not suspect or not doc.recipients:
 		return
 
-	def held(row) -> bool:
-		return any(on_domain(row.recipient, domain) for domain in suspect)
+	def held_on(row) -> str | None:
+		return next((domain for domain in suspect if on_domain(row.recipient, domain)), None)
 
-	dropped = [row.recipient for row in doc.recipients if held(row)]
-	if not dropped:
+	held = [domain for domain in (held_on(row) for row in doc.recipients) if domain]
+	if not held:
 		return
-	doc.set("recipients", [row for row in doc.recipients if not held(row)])
-	doc.error = "Not sent to {}: on a clinic domain that no longer verifies.".format(", ".join(dropped))
+	doc.set("recipients", [row for row in doc.recipients if not held_on(row)])
+	doc.error = "Not sent to {} {} on {}: no longer verified as a clinic's domain.".format(
+		len(held), "recipient" if len(held) == 1 else "recipients", ", ".join(sorted(set(held)))
+	)
 	if not doc.recipients:
 		doc.status = "Error"
 
@@ -912,17 +939,6 @@ def _assign_platform_subdomain(company: str) -> str | None:
 	return host
 
 
-def _platform_subdomain(company: str) -> str | None:
-	"""The clinic's verified platform subdomain (its oldest), or None."""
-	names = frappe.get_all(
-		"Clinic Domain",
-		filters={"company": company, "dns_verified": 1},
-		pluck="name",
-		order_by="creation asc",
-	)
-	return next((name for name in names if platform_label(name) is not None), None)
-
-
 def _scheme() -> str:
 	return settings().url_scheme or "https"
 
@@ -933,13 +949,17 @@ def _primary_after_withdrawal(company: str) -> str | None:
 
 	Only for that. Never use it to build a link that carries a secret: it can return a clinic's
 	own domain, whose DNS is in other hands."""
-	names = frappe.get_all(
+	subdomain = platform_subdomain(company)
+	if subdomain:
+		return subdomain
+	oldest = frappe.get_all(
 		"Clinic Domain",
 		filters={"company": company, "dns_verified": 1},
 		pluck="name",
 		order_by="creation asc",
+		limit=1,
 	)
-	return next((n for n in names if platform_label(n) is not None), names[0] if names else None)
+	return oldest[0] if oldest else None
 
 
 def _isolated(name: str, fn, *args) -> None:

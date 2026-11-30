@@ -8,6 +8,7 @@ save path and check that Clinic B's stored file survives.
 
 import io
 import os
+from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -150,6 +151,11 @@ class TestFileGuard(IntegrationTestCase):
 			name = attach("Patient", self.f.A.patient, f"photo-{key}.jpg", buffer.getvalue())
 			doc = frappe.get_doc("File", name)
 			old_hash, url = doc.content_hash, doc.file_url
+			# the optimize's rollback callback would write the original back after the upload's own
+			# callback deleted it: drop just that one
+			queue = frappe.db.after_rollback._functions
+			before = list(queue)
+			self.addCleanup(lambda: [queue.remove(fn) for fn in list(queue) if fn not in before])
 			doc.optimize_file()
 		row = frappe.db.get_value("File", name, ["content_hash", "file_url"], as_dict=True)
 		self.assertEqual(row.file_url, url)
@@ -192,6 +198,67 @@ class TestFileGuard(IntegrationTestCase):
 			frappe.db.get_value("File", self.b_file, ["is_private", "file_url"]), (1, self.b_url)
 		)
 		self.assertTrue(self.b_exists())
+
+	def test_clearing_the_hash_with_a_move_cant_make_bs_file_public(self):
+		# With an empty hash, the hash check had nothing to compare (None == None) and the toggle's
+		# shared-content check found no other row by hash: upstream moved B's private file to public.
+		setting = "only_allow_system_managers_to_upload_public_files"
+		if frappe.get_system_settings(setting):  # upstream's own refusal would hide the guard's
+			frappe.db.set_single_value("System Settings", setting, 0)
+			self.addCleanup(frappe.db.set_single_value, "System Settings", setting, 1)
+		self.assertFalse(frappe.get_system_settings(setting))
+		name = self.shared_with_b(on_patient=False)
+		public = frappe.get_site_path("public", "files", self.b_name)
+		self.addCleanup(lambda: os.path.exists(public) and os.remove(public))
+		with set_user(self.f.A.staff), self.assertRaises(frappe.ValidationError):
+			frappe.client.set_value("File", name, {"content_hash": "", "is_private": 0})
+		self.assertEqual(
+			frappe.db.get_value("File", self.b_file, ["is_private", "file_url"]), (1, self.b_url)
+		)
+		self.assertTrue(self.b_exists())
+		self.assertFalse(os.path.exists(public))
+
+	def test_a_hash_matching_the_new_folder_is_still_refused_with_a_move(self):
+		# The file is still in the old folder while the save runs, so the new hash can't be checked.
+		# Refused even where the hash would check out in the new folder: a legacy row whose file_url
+		# doesn't match is_private.
+		key = frappe.generate_hash(length=8)
+		with set_user(self.f.A.staff):
+			name = attach(None, None, f"move-{key}.txt", f"synthetic move {key}".encode())
+		row = frappe.db.get_value("File", name, ["content_hash", "file_url"], as_dict=True)
+		sent = "1" * 32
+		with (
+			set_user(self.f.A.staff),
+			patch.object(file_guard, "_stored_md5", return_value=sent),
+			self.assertRaises(frappe.ValidationError),
+		):
+			frappe.client.set_value("File", name, {"content_hash": sent, "is_private": 0})
+		self.assertEqual(
+			frappe.db.get_value("File", name, ["is_private", "file_url", "content_hash"]),
+			(1, row.file_url, row.content_hash),
+		)
+		self.assertTrue(os.path.exists(frappe.get_site_path(row.file_url.strip("/"))))  # not moved
+
+	def test_a_symlink_in_the_files_folder_isnt_the_rows_own(self):
+		# an operator's link to a file elsewhere: never hashed, never deleted as the row's file
+		key = frappe.generate_hash(length=8)
+		target = frappe.get_site_path("private", f"outside-{key}.txt")
+		with open(target, "wb") as f:
+			f.write(f"synthetic outside {key}".encode())
+		link = frappe.get_site_path("private", "files", f"link-{key}.txt")
+		os.symlink(os.path.realpath(target), link)
+		self.addCleanup(lambda: [os.remove(p) for p in (link, target) if os.path.lexists(p)])
+		name = self.own()
+		frappe.db.set_value(
+			"File",
+			name,
+			{"file_url": f"/private/files/link-{key}.txt", "content_hash": file_guard._md5(target)},
+			update_modified=False,
+		)  # planted
+		self.assertIsNone(file_guard._stored_path(frappe.get_doc("File", name)))
+		deleted(name, self.f.A.staff)
+		self.assertTrue(os.path.lexists(link))
+		self.assertTrue(os.path.exists(target))
 
 	def test_rows_changed_before_the_guard_are_harmless(self):
 		# as an update before this fix would have left them (db_set skips every check)

@@ -481,3 +481,6 @@ class TestPurgeUserStepTransaction(IntegrationTestCase):
 			purge._Purge(self.u.company, log)._users()
 		self.assertFalse(frappe.db.get_value("User", self.u.admin, "enabled"))  # the step ran
 		self.assertEqual(commits, [])
+		table = frappe.qb.DocType("Sessions")
+		signed_in = frappe.qb.from_(table).select(table.sid).where(table.user == self.u.admin).run()
+		self.assertEqual(signed_in, ())  # signed out all the same

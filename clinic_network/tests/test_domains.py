@@ -511,6 +511,53 @@ class TestRecheck(DomainCase):
 		(notice,) = [m for m in mail if self.admin_a in m["to"]]
 		self.assertIn(f"https://{subdomain}", notice["message"])
 
+	def test_a_name_deeper_under_the_platform_is_not_the_clinics_platform_subdomain(self):
+		# The wildcard record and certificate cover <label>.<platform> only. One rule everywhere:
+		# where links with a secret go, and what becomes primary at a withdrawal.
+		domain, claim = self.only_domain("only-nested")
+		company = self.f.A.company
+		nested, _claim, _mail = self.by_hand(
+			f"deep.nested-{frappe.generate_hash(length=6).lower()}.{PLATFORM_DOMAIN}"
+		)
+		self.assertIsNone(passwords.platform_subdomain(company))
+		self.assertIsNone(domains.platform_subdomain(company))
+		RECORDS.clear()
+		self.overdue(claim)
+		over = add_to_date(now_datetime(), days=-(domains.ONLY_DOMAIN_GRACE_DAYS + 1))
+		frappe.db.set_value(CLAIM, claim, "withdrawal_due_since", over)
+		domains.recheck_verified()
+		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
+		(subdomain,) = [name for name in self.verified_domains(company) if name != nested]
+		self.assertEqual(subdomain, f"{domains.platform_label(subdomain)}.{PLATFORM_DOMAIN}")
+		self.assertEqual(frappe.db.get_value("Clinic Domain", subdomain, "is_primary"), 1)
+		self.assertFalse(frappe.db.get_value("Clinic Domain", nested, "is_primary"))
+		self.assertEqual(domains.platform_subdomain(company), subdomain)
+		self.assertEqual(passwords.platform_subdomain(company), subdomain)
+
+	def test_the_platform_domain_can_be_moved_by_hand_in_the_documented_order(self):
+		# contracts/provisioning.md, "Moving the platform domain": the form refuses the change
+		# while clinics have subdomains, so the setting is written directly and each subdomain is
+		# replaced, never saved (a save would take the old one for the clinic's own domain).
+		self.undo_afterwards()
+		company, new_base = self.f.A.company, "moved-platform.test"
+		old = domains._assign_platform_subdomain(company)
+		domains._make_primary(frappe.get_doc("Clinic Domain", old))
+		label = domains.platform_label(old)
+		claims = frappe.db.count(CLAIM)
+		frappe.db.set_single_value(domains.SETTINGS, "platform_domain", new_base)
+		self.addCleanup(frappe.clear_document_cache, domains.SETTINGS, domains.SETTINGS)
+		self.assertEqual(domains.platform_domain(), new_base)
+		new = f"{label}.{new_base}"
+		moved = {"doctype": "Clinic Domain", "domain": new, "company": company, "dns_verified": 1}
+		frappe.get_doc({**moved, "tls_status": domains.TLS_ACTIVE}).insert()
+		frappe.delete_doc("Clinic Domain", old)
+		domains._make_primary(frappe.get_doc("Clinic Domain", new))
+		self.assertEqual(passwords.platform_subdomain(company), new)
+		self.assertEqual(tenancy.clinic_for_host(new), company)
+		self.assertIsNone(tenancy.clinic_for_host(old))
+		self.assertEqual(frappe.db.get_value("Clinic Domain", new, "is_primary"), 1)
+		self.assertEqual(frappe.db.count(CLAIM), claims)  # nobody is asked for a verification record
+
 	def test_without_a_platform_domain_the_last_days_start_with_no_other_address(self):
 		domain, claim = self.only_domain("only-alone")
 		RECORDS.clear()
@@ -774,8 +821,9 @@ class TestRecheck(DomainCase):
 		self.assertEqual(kept, [])
 		self.assertEqual(doc.status, "Error")  # nothing left to send
 
-	def test_an_email_that_loses_some_of_its_recipients_says_which(self):
-		# Otherwise nothing shows why someone never got an email that the others received.
+	def test_an_email_that_loses_some_of_its_recipients_says_how_many_and_on_which_domain(self):
+		# Otherwise nothing shows why someone never got an email that the others received. No
+		# addresses or display names in the note: a display name can be a patient's name.
 		self.undo_afterwards()
 		domain = self.verified("partial")
 		RECORDS.clear()
@@ -789,11 +837,16 @@ class TestRecheck(DomainCase):
 		doc = queued(f"reception@{domain}", "other@elsewhere.example", f"Dr X <x@mail.{domain}>")
 		self.assertEqual([row.recipient for row in doc.recipients], ["other@elsewhere.example"])
 		self.assertEqual(doc.status, "Not Sent")  # it still goes to the others
-		self.assertIn(f"reception@{domain}", doc.error)
-		self.assertIn(f"x@mail.{domain}", doc.error)
-		self.assertNotIn("other@elsewhere.example", doc.error)
+		self.assertIn("2 recipients", doc.error)
+		self.assertIn(domain, doc.error)
+		for private in ("reception@", "x@mail.", "Dr X", "other@elsewhere.example"):
+			self.assertNotIn(private, doc.error)
 		self.assertEqual(frappe.db.get_value("Email Queue", doc.name, "error"), doc.error)  # kept with it
 		self.assertFalse(queued("other@elsewhere.example").error)  # nobody left out: no note
+		doc = queued(f"reception@{domain}")  # nobody left: kept as an error, with the same kind of note
+		self.assertEqual(doc.status, "Error")
+		self.assertIn("1 recipient ", doc.error)
+		self.assertNotIn("reception@", doc.error)
 
 	def test_no_sign_in_link_by_email_for_a_suspect_domain(self):
 		# Frappe's "Login with email link": the key in the email signs its user in on any host
