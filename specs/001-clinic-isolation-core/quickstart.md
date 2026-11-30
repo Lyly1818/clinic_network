@@ -17,6 +17,13 @@ The site needs a master key for encryption tests (CI and the test fixture set a 
 bench --site test.localhost set-config clinic_master_key "$(python -c 'import os,base64;print(base64.b64encode(os.urandom(32)).decode())')"
 ```
 
+A full run creates more than 60 users in an hour, which trips Frappe's user-creation guard
+("Throttled"). Lift it on the test site, as CI's `bench.sh` does (`--parse` makes the value a number):
+
+```bash
+bench --site test.localhost set-config --parse throttle_user_limit 100000
+```
+
 ## Validation scenarios
 
 | Scenario (spec) | Command | Expected |

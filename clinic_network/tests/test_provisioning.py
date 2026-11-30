@@ -779,6 +779,26 @@ class TestProvisioning(ProvisioningCase):
 		)
 		self.assertIn("2 released", self.bulk_notices()[0])
 
+	def test_a_record_missing_while_releasing_is_a_failure_like_any_other(self):
+		# Only the signup itself being gone means there is nothing to release. Anything else that
+		# isn't found while it is released (a linked record, say) is something to look into.
+		with mailbox() as box:
+			bad = self.held(box, email=f"x-{unique_slug()}@missing.example")
+
+		def missing(doc):
+			raise frappe.DoesNotExistError("synthetic: a linked record is gone")
+
+		with (
+			mailbox(),
+			set_user(self.f.platform),
+			patch.object(provisioning, "_release", side_effect=missing),
+		):
+			bulk_release(email_domain="missing.example")
+		self.assertEqual(self.status(bad), "Held")
+		self.assertTrue(
+			frappe.db.exists("Error Log", {"reference_doctype": "Clinic Signup", "reference_name": bad})
+		)
+
 	def test_a_row_that_fails_queues_nothing_for_the_commit(self):
 		# Frappe's own rollback to a savepoint keeps what the row queued (an after-commit job, say):
 		# it would run at the chunk's commit for a release that was undone.
