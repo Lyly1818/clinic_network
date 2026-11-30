@@ -45,6 +45,14 @@ clinic's member or invite, a portal patient, or a name that doesn't exist is "no
    address, this clinic's own staff): no token is stored and the address gets a notice saying it
    already has an account and the clinic should invite another address. Either way the response
    and the listed invite are the same.
+   If the address is on a **held clinic domain** (`passwords.held_domain`: a clinic domain that
+   stopped verifying or was withdrawn, `domains.suspect_domains`; specs/003), nothing is sent, no
+   link and no notice: the domain may have changed hands, and its mail with it. No token is stored,
+   and a token stored before the hold is cleared (also past the cap in 5), so the link sent then
+   stays refused once the domain verifies again; the admin invites again to send a new one. The
+   response, the listed invite (`Pending`, a new expiry as for any send) and the audit row are the
+   same as for any other address, and the send is counted as in 5, so past the cap it looks like
+   any other address too.
 5. At most 3 invite emails (links or notices) per clinic and address per day, and 10 per address
    across clinics (so another clinic can't use up this clinic's). The cap is checked before the
    token changes: past it nothing is sent, the link already sent keeps working, and the response is
@@ -53,6 +61,7 @@ clinic's member or invite, a portal patient, or a name that doesn't exist is "no
    last place and a refused send uses up neither. The script also leaves an expiry on each counter,
    so a counter can't come back from an expiry without one and stop resetting. The hourly invite
    limit is counted the same way; refused attempts don't count towards it.
+   `resend_invite` sends the same way (3-5): a new link, the notice, or nothing.
 6. If the roles include Clinic Admin, the clinic's primary contact gets an in-app alert.
 
 ### `set_roles(user, roles)`
@@ -121,7 +130,8 @@ handed to `staff.accept(token)`:
   valid `activation_days` (Clinic Provisioning Settings, default 7), single use.
 - Refused, with "This link is invalid or has expired." and without burning the token: unknown,
   used, revoked, superseded or expired token; a request host that isn't the clinic's verified platform subdomain (`provisioning._on_platform_subdomain`: not another clinic's, the platform's, or the clinic's own domain); a
-  clinic that can't `write`; an email that has an account by now; a role no longer assignable; a
+  clinic that can't `write`; an email that has an account by now; an email on a held clinic
+  domain (`passwords.held_domain`, specs/003); a role no longer assignable; a
   sender who is no longer an active Clinic Admin of the clinic (deactivated, demoted or disabled,
   also outside this module). The token is compared again under the invite's row lock.
 - Locks, in the same order as `deactivate` and `set_roles`: the clinic's Clinic Account row first,

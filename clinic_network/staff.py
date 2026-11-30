@@ -721,21 +721,29 @@ def expire_invites() -> None:
 
 def _send(doc, company: str, host: str) -> None:
 	"""Store a new token (none for an address that has an account), save, and email the link or the
-	notice. The response and the stored invite look the same either way."""
+	notice. The response and the stored invite look the same either way.
+
+	An address on a held clinic domain (`passwords.held_domain`, specs/003) gets no token and no
+	mail at all: the domain may have changed hands, and its mail with it. Everything else is as for
+	any other address, the mail counters included, so the clinic admin can't tell it apart (not
+	even past the cap, where the expiry stays as it was)."""
 	days = cint(domains.settings().activation_days) or 7
+	held = bool(passwords.held_domain(doc.email))
 	sending = _mail_allowed(company, doc.email)  # first: nothing sent, nothing changes the link
 	token = None
 	if sending or doc.is_new():
-		token = None if (_has_account(doc.email) or not sending) else secrets.token_urlsafe(32)  # 256 bits
+		token = None if (held or _has_account(doc.email) or not sending) else secrets.token_urlsafe(32)
 		doc.update(
 			{
 				"token_hash": provisioning._hash(token) if token else None,
 				"expires_on": add_to_date(now_datetime(), days=days),
 			}
 		)
+	elif held:
+		doc.token_hash = None  # a link sent before the hold: accept refuses it, and it stays refused
 	doc.update({"status": PENDING, "invited_by": frappe.session.user})
 	_save(doc)
-	if not sending:
+	if not sending or held:
 		return
 	clinic = frappe.db.get_value("Clinic Account", {"company": company}, "clinic_name") or company
 	inviter = _inviter_name()

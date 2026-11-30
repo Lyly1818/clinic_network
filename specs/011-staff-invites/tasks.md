@@ -61,6 +61,10 @@ membership. Tests first, failing before the implementation.
 
 - [X] T030 The race test asserts both counters around a refused send (no patch of a call the code no longer makes); tests first, then: invite and mail counters counted in one Redis script that keeps an expiry on each
 
+## Phase 2g: Held clinic domains (after #19, specs/003)
+
+- [X] T032 Tests first, then: `invite` and `resend_invite` to an address on a held clinic domain (`passwords.held_domain`) store no token (a token stored before the hold is cleared, also past the mail cap) and send nothing, no link and no notice; the response, invite and audit row are as for any other address, and the send is counted on the mail counters like any other
+
 ## Phase 3: Checks
 
 - [X] T015 ruff, ruff format, import-linter, Semgrep (architecture and Frappe rules)

@@ -86,6 +86,10 @@ the endpoints as a non-admin, another clinic's admin, a platform user and a gues
 4. **Given** more invites than the per-clinic hourly limit, or invite emails to one address beyond
    the daily cap, **When** more are sent, **Then** the endpoint answers 429 (clinic) or sends
    nothing more (address) with the same response.
+5. **Given** an email on a clinic domain that stopped verifying or was withdrawn (specs/003: it may
+   have changed hands), **When** an admin invites it or sends the invite again, **Then** nothing
+   is sent to it (no link, no notice) and no token is kept, and the response, the listed invite
+   and the audit row are the same as for any other address.
 
 ---
 
