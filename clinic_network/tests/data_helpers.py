@@ -71,8 +71,10 @@ def zip_records(zf: zipfile.ZipFile) -> dict[str, list[dict]]:
 
 def throwaway_clinic(key: str, name: str, abbr: str, status: str = "Active") -> frappe._dict:
 	"""A clinic of its own (Company, Clinic Account, admin, staff, portal client, patient,
-	practitioner, vital signs, contact), for tests that change its status or delete it."""
+	practitioner, vital signs, contact), for tests that change its status or delete it. It starts
+	with no exports: a site where an earlier run committed this clinic's rows keeps them."""
 	company = make_company(name, abbr)
+	frappe.db.delete("Clinic Data Export", {"company": company})
 	if not frappe.db.exists("Clinic Account", company):
 		frappe.get_doc(
 			{"doctype": "Clinic Account", "clinic_name": name, "company": company, "status": status}

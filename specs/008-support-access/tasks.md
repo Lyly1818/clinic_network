@@ -85,6 +85,38 @@ description: "Task list for Support Access Grants (Wave 2, batch B3)"
   `run_method` and `zip` checked against the print/export filter; the permission hook tested on
   its own; `frappe.flags.read_only` kept to the end of the request (commented)
 
+## Phase 10: Sign-ins end in one transaction (review after merge)
+
+- [X] T028 Tests first: a failure after the sign-ins end, in `approve` and in `revoke`, leaves the
+  grant, sessions and API key as they were (failed on main: the approval and the Revoked status
+  were committed by `delete_session`); the cache is dropped again after the commit
+- [X] T029 `_end_sessions`: delete the Sessions rows in the transaction, drop the cache now and in
+  `after_commit`; used by `approve` and `_end_sign_ins`
+
+## Phase 11: Review of #22 (head d04814d)
+
+- [X] T030 R1: a support user who ends their own grant after ten minutes keeps no session (Frappe's
+  after-response session update re-cached it); test first
+- [X] T031 One helper, `clinic_network/sessions.py` (`end_sessions(users)`): rows in the
+  transaction, cache dropped now, after the commit and by user, the current request's session not
+  written back, the "logged out" Activity Log row; `api_secret` removed with the key; a failed
+  revocation leaves the old cookie working
+
+## Phase 12: Review of #22 (head 0273ffe)
+
+- [X] T032 R2: a cache outage doesn't stop a revocation (the scan's Redis errors are logged); the
+  approval's audit step registers before the session clear-out; test first
+- [X] T033 `hscan_iter` instead of `hgetall`, one `hdel`; the "logged out" row only for users who
+  had a session, with the caller's reason; main (8152764, #20 and #21) merged
+
+## Phase 13: Review of #22 (head fb10428)
+
+- [X] T034 R3: the sessions known by their rows leave the cache even when the scan fails (their own
+  `hdel` first, the scan after it, best effort); test first: with every scan failing, each ended
+  session is gone from the cache and a new grant doesn't revive the old cookie
+- [X] T035 the scan asks for 1,000 keys per round trip, once per call; main (8c0a856, #15, #17 and
+  #18) merged
+
 ## Phase 9: Fourth independent review (head 0f24118)
 
 - [X] T026 R-A: the print/export filter checks what Frappe will dispatch (its API URL map, the

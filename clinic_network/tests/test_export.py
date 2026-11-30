@@ -13,6 +13,7 @@ import io
 import json
 import os
 import shutil
+import time
 from unittest.mock import patch
 
 import frappe
@@ -495,7 +496,7 @@ class TestStaleExports(ExportTestCase):
 
 	def test_daily_sweep_removes_old_exports_nothing_points_at(self):
 		def aged(path, hours=8):
-			when = add_to_date(now_datetime(), hours=-hours).timestamp()
+			when = time.time() - hours * 3600
 			os.utime(path, (when, when))
 
 		c, name = self.closed_clinic("Sweep", "Cancelled")
@@ -526,6 +527,35 @@ class TestStaleExports(ExportTestCase):
 		self.assertFalse(os.path.exists(export.folder_path(purged.company)))
 		self.assertFalse(os.path.exists(unknown))
 		self.assertTrue(os.path.exists(stray))  # not a clinic folder's name
+
+	def test_the_sweeps_age_check_ignores_the_sites_time_zone(self):
+		# file times are epoch seconds; a site 14 hours ahead of the server must not make a fresh
+		# folder look stale
+		folder = os.path.join(frappe.get_site_path("private", "clinic_exports"), "fedcba9876543211")
+		os.makedirs(folder, exist_ok=True)
+		self.addCleanup(shutil.rmtree, folder, True)
+		with patch("frappe.utils.data.get_system_timezone", return_value="Pacific/Kiritimati"):
+			export.sweep_folders()
+		self.assertTrue(os.path.exists(folder))
+
+	def test_a_file_removed_during_the_sweeps_scan_is_skipped(self):
+		folder = os.path.join(frappe.get_site_path("private", "clinic_exports"), "fedcba9876543210")
+		os.makedirs(folder, exist_ok=True)
+		self.addCleanup(shutil.rmtree, folder, True)
+		kept, gone = os.path.join(folder, "kept.zip"), os.path.join(folder, "gone.zip")
+		for path in (kept, gone):
+			with open(path, "wb") as f:
+				f.write(b"synthetic")
+		real_stat = os.stat
+
+		def stat(path, *args, **kwargs):
+			if path == gone:  # another job removed it after os.walk listed it
+				raise FileNotFoundError(path)
+			return real_stat(path, *args, **kwargs)
+
+		with patch("clinic_network.data.export.os.stat", side_effect=stat):
+			newest = export._newest(folder)
+		self.assertEqual(newest, max(real_stat(p).st_mtime for p in (folder, kept)))
 
 	def test_daily_requeues_a_lost_cancellation_export_and_alerts_the_platform(self):
 		c = throwaway_clinic("Lost", "Stale Clinic Lost (Test)", "SCLT")

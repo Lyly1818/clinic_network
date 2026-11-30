@@ -84,8 +84,10 @@ def make_clinic_s() -> frappe._dict:
 
 
 def _reset(company: str, status: str = "Active"):
-	"""Test set-up only: replace the account with a fresh one (as test_lifecycle.new_account)."""
+	"""Test set-up only: replace the account with a fresh one (as test_lifecycle.new_account). The
+	exports a cancellation queued go too: modules that commit would otherwise keep them."""
 	frappe.db.delete("Clinic Lifecycle Event", {"company": company})
+	frappe.db.delete("Clinic Data Export", {"company": company})
 	frappe.db.delete("Clinic Account", {"company": company})
 	frappe.clear_document_cache("Clinic Account", company)
 	frappe.get_doc(

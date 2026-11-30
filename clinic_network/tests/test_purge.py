@@ -11,12 +11,13 @@ real rollback, and the audit log kept (decision D5).
 import hashlib
 import json
 import os
+import unittest
 from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import freeze_time
-from frappe.utils import add_to_date
+from frappe.utils import add_to_date, now_datetime
 from frappe.utils.global_search import sync_value
 from frappe.utils.password import set_encrypted_password
 
@@ -449,3 +450,36 @@ class TestPurge(IntegrationTestCase):
 		self.assertEqual([c.kwargs["company"] for c in jobs], [self.q.company])
 		self.assertEqual(jobs[0].kwargs["job_id"], f"clinic_purge::{self.q.company}")
 		self.assertTrue(jobs[0].kwargs["deduplicate"])
+
+
+class TestPurgeUserStepTransaction(IntegrationTestCase):
+	"""The users step commits only at its own checkpoints. Signing the primary contact out with
+	frappe.sessions.clear_sessions commits once per session (delete_session), so a purge could stop
+	with part of a batch committed. PR 22 adds clinic_network.sessions.end_sessions, which ends
+	sessions inside the transaction: switch the purge to it and remove expectedFailure."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		ensure_master_key()
+		cls.u = throwaway_clinic("U", "Purge Clinic U (Test)", "PCUT")
+		frappe.db.set_value("Clinic Account", cls.u.company, "primary_contact", cls.u.admin)
+		frappe.clear_document_cache("Clinic Account", cls.u.company)
+		sessions = frappe.qb.DocType("Sessions")
+		frappe.qb.into(sessions).columns(
+			sessions.user, sessions.sid, sessions.sessiondata, sessions.status, sessions.lastupdate
+		).insert(cls.u.admin, frappe.generate_hash(length=32), "{}", "Active", now_datetime()).run()
+		tenancy.clear_membership_cache()
+
+	@unittest.expectedFailure  # until the purge uses PR 22's sessions.end_sessions
+	def test_signing_out_the_primary_contact_doesnt_commit(self):
+		commits = []
+		with (
+			patch.object(purge, "_commit"),  # the step's own checkpoints
+			patch.object(frappe.db, "commit", side_effect=lambda *a, **k: commits.append(k)),
+			api.cross_clinic("synthetic: purge users step test"),
+		):
+			log = purge._open_log(self.u.company)
+			purge._Purge(self.u.company, log)._users()
+		self.assertFalse(frappe.db.get_value("User", self.u.admin, "enabled"))  # the step ran
+		self.assertEqual(commits, [])
