@@ -199,16 +199,34 @@ class TestFileGuard(IntegrationTestCase):
 		)
 		self.assertTrue(self.b_exists())
 
-	def test_a_content_hash_change_with_a_private_public_move_is_refused(self):
-		# the file is still in the old folder while the save runs: the new hash can't be checked
+	def test_clearing_the_hash_with_a_move_cant_make_bs_file_public(self):
+		# With an empty hash, the hash check had nothing to compare (None == None) and the toggle's
+		# shared-content check found no other row by hash: upstream moved B's private file to public.
+		setting = "only_allow_system_managers_to_upload_public_files"
+		if frappe.get_system_settings(setting):  # upstream's own refusal would hide the guard's
+			frappe.db.set_single_value("System Settings", setting, 0)
+			self.addCleanup(frappe.db.set_single_value, "System Settings", setting, 1)
+		self.assertFalse(frappe.get_system_settings(setting))
+		name = self.shared_with_b(on_patient=False)
+		public = frappe.get_site_path("public", "files", self.b_name)
+		self.addCleanup(lambda: os.path.exists(public) and os.remove(public))
+		with set_user(self.f.A.staff), self.assertRaises(frappe.ValidationError):
+			frappe.client.set_value("File", name, {"content_hash": "", "is_private": 0})
+		self.assertEqual(
+			frappe.db.get_value("File", self.b_file, ["is_private", "file_url"]), (1, self.b_url)
+		)
+		self.assertTrue(self.b_exists())
+		self.assertFalse(os.path.exists(public))
+
+	def test_a_hash_matching_the_new_folder_is_still_refused_with_a_move(self):
+		# The file is still in the old folder while the save runs, so the new hash can't be checked.
+		# Refused even where the hash would check out in the new folder: a legacy row whose file_url
+		# doesn't match is_private.
 		key = frappe.generate_hash(length=8)
 		with set_user(self.f.A.staff):
 			name = attach(None, None, f"move-{key}.txt", f"synthetic move {key}".encode())
 		row = frappe.db.get_value("File", name, ["content_hash", "file_url"], as_dict=True)
 		sent = "1" * 32
-		# Refused even where the hash would check out. Today the URL can't change, so after a move
-		# it never names a file in the new folder and any hash fails the check anyway; this refusal
-		# doesn't depend on that.
 		with (
 			set_user(self.f.A.staff),
 			patch.object(file_guard, "_stored_md5", return_value=sent),

@@ -34,7 +34,9 @@ touches another's data). Found while reviewing PR 15 (per-clinic export and purg
      place (`optimize_file`, which recomputes the hash and saves). Optimizing an image another
      row shares writes a new file under a new name, so its `file_url` changes and it stays
      refused. A hash change in the same save as a private/public move is refused: the file is
-     still in the old folder, so the new hash can't be checked.
+     still in the old folder, so the new hash can't be checked. Clearing the hash with the move
+     is refused too: with no hash, the toggle's shared-content check below finds no other row,
+     and upstream would move another clinic's file.
    - The private/public toggle is refused when another clinic's row has the same content.
      Upstream's move (`update_existing_file_docs`) rewrites every row with that hash, so A's
      toggle would make B's file public. Only a move that will happen counts: a file on a clinic
