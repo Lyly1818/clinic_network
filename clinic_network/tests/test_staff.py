@@ -13,6 +13,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import frappe
+from frappe.auth import LoginManager
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
 from frappe.utils import add_days, add_to_date, now_datetime
@@ -139,6 +140,15 @@ def add_session(user: str) -> str:
 		table.user, table.sid, table.sessiondata, table.status, table.lastupdate
 	).insert(user, sid, "{}", "Active", now_datetime()).run()
 	return sid
+
+
+@contextmanager
+def in_a_request():
+	"""`frappe.local.login_manager` set, as every request has one (HTTPRequest.set_session): User's
+	validate then signs a user out through it when they're disabled (check_enable_disable)."""
+	manager = LoginManager.__new__(LoginManager)  # no request to resume a session from
+	with patch.object(frappe.local, "login_manager", manager, create=True):
+		yield
 
 
 def clear_limits():
@@ -594,7 +604,7 @@ class TestChanges(StaffCase):
 	def test_deactivation_disables_the_user_and_ends_their_sessions(self):
 		user = self.make_member()
 		add_session(user)
-		with set_user(self.S.admin):
+		with in_a_request(), set_user(self.S.admin):
 			staff.deactivate(user)
 		self.assertFalse(frappe.db.get_value("User", user, "enabled"))
 		self.assertEqual(frappe.db.count("Sessions", {"user": user}), 0)
@@ -607,7 +617,9 @@ class TestChanges(StaffCase):
 	def test_a_deactivation_that_fails_part_way_leaves_nothing_behind(self):
 		"""Frappe's clear_sessions commits once per session it deletes (delete_session), so a failure
 		after it would keep the account disabled and signed out with the rest rolled back. Sessions
-		end inside the deactivation's transaction instead (sessions.end_sessions; review after #23)."""
+		end inside the deactivation's transaction instead (sessions.end_sessions; review after #23),
+		before the save: in a request, User's validate signs a disabled user out through
+		clear_sessions, which then finds none."""
 		user = self.make_member()
 		add_session(user)
 		commits = []
@@ -615,6 +627,7 @@ class TestChanges(StaffCase):
 		with (
 			patch.object(frappe.db, "commit", side_effect=lambda *a, **k: commits.append(k)),
 			patch.object(staff, "_audit", side_effect=RuntimeError("a step after the sessions fails")),
+			in_a_request(),
 			set_user(self.S.admin),
 			self.assertRaises(RuntimeError),
 		):
