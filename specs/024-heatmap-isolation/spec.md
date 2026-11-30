@@ -97,7 +97,8 @@ locks rows by fixed names inside a save.
 - Skipping `cache_source` changes nothing a user sees today (it caches nothing) except that
   `last_synced_on` stops updating. Keeping the decorator would mean trusting a site-wide key.
 - Whether to report the heatmap bug upstream to Frappe (not done by this PR).
-- A clinical app must not override the same method: Frappe calls only the last app's override, so
-  it would silently replace this one. With this fix its `permission_query_conditions` already
-  apply to the heatmap; if it still needs a DocType-level refusal, clinic_network needs a hook for
-  it (an `api` change, so an ADR).
+- A clinical app that overrides the same method must call through to this one: Frappe calls only
+  the last app's override. Its override can find this one as the entry listed before its own in
+  `override_whitelisted_methods[method]` (clinic_network installs first, as a required app). A
+  clinic_network hook for DocType-level chart refusals would remove that dependency on order (an
+  `api` change, so an ADR).
