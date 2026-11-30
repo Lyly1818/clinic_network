@@ -181,7 +181,12 @@ The cached sessions are dropped at once and again after the commit, by row and b
 can be cached with no row). The sessions known by their rows are dropped first, on their own; the
 scan for the others (one per call, 1,000 keys per round trip) is a separate best-effort step, so a
 scan that fails or times out never leaves a known session cached (Frappe trusts the cache first). A
-cache that can't be reached is logged, not raised: deleting the rows is what ends the sessions. When the support user ends their own grant, their request doesn't write
+cache that can't be reached is logged, not raised: deleting the rows is what ends the sessions. The
+same holds for any other failure in the cache step, in the transaction and after the commit (since
+specs/003's switch of domain withdrawals to this helper): `approve`, `revoke` and a staff
+deactivation commit and the failure is logged at `error` level, instead of failing the action. Such
+a failure would be a code bug, not an outage; the cost is a cached session that outlives its row
+until the after-commit pass or its expiry. When the support user ends their own grant, their request doesn't write
 its session back after the response, and its cookies are cleared. `approve` registers its audit
 step before the session clear-out, so the step's after-commit callback runs first.
 
