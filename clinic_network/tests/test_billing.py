@@ -15,7 +15,7 @@ from frappe.installer import update_site_config
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import freeze_time, set_user
 from frappe.tests.test_api import FrappeAPITestCase, make_request
-from frappe.utils import add_days, add_months, date_diff, get_test_client, getdate, today
+from frappe.utils import add_days, add_months, cint, date_diff, get_test_client, getdate, today
 
 from clinic_network import billing, lifecycle, tenancy, transaction
 from clinic_network.billing import gateway, portal, webhook
@@ -227,10 +227,38 @@ class TestWebhookSignature(BillingTestCase):
 		body, headers = TestGateway.signed(payload, SECRET)
 		self.refused(body.replace(b"payment.succeeded", b"payment.failed"), headers)
 
+	@contextmanager
+	def frozen_gateway_clock(self):
+		"""The gateway's clock held still between signing and checking, so a skew right at the
+		tolerance can't drift across it on a slow runner (+301 s was accepted on CI at adf43a5).
+		Only the gateway module's `time` is replaced; the rest of the request runs normally."""
+		now = int(time.time())
+		with patch.object(gateway, "time") as clock:
+			clock.time.return_value = now
+			yield now
+
+	def tolerance(self):
+		return cint(frappe.db.get_single_value("Clinic Billing Settings", "webhook_tolerance"))
+
 	def test_expired_or_future_timestamp_is_refused(self):
 		payload = event(PAYMENT_FAILED, self.one, invoice=self.invoice)
-		for skew in (-301, 301, -86400):
-			self.refused(*TestGateway.signed(payload, SECRET, int(time.time()) + skew))
+		tolerance = self.tolerance()
+		with self.frozen_gateway_clock() as now:
+			for skew in (-(tolerance + 1), tolerance + 1, -86400):
+				with self.subTest(skew=skew):
+					self.refused(*TestGateway.signed(payload, SECRET, now + skew))
+
+	def test_timestamp_at_the_edge_of_the_tolerance_is_accepted(self):
+		tolerance = self.tolerance()
+		with self.frozen_gateway_clock() as now:
+			for skew in (-tolerance, tolerance):
+				with self.subTest(skew=skew):
+					frappe.db.savepoint("billing_skew")
+					payload = event(PAYMENT_FAILED, self.one, invoice=self.invoice)
+					self.assertEqual(deliver(payload, timestamp=now + skew), "Applied")
+					self.assertEqual(status(self.one), lifecycle.PAST_DUE)
+					frappe.db.rollback(save_point="billing_skew")
+					frappe.clear_document_cache("Clinic Account", self.one)
 
 	def test_no_secret_configured_refuses_everything(self):
 		body, headers = TestGateway.signed(event(PAYMENT_FAILED, self.one, invoice=self.invoice), SECRET)
