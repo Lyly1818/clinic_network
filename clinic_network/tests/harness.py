@@ -62,6 +62,27 @@ def via_print(doctype, name):
 	return True
 
 
+CHART_GET = "frappe.desk.doctype.dashboard_chart.dashboard_chart.get"
+
+
+def chart_endpoint():
+	"""The function a request for the Dashboard Chart endpoint runs (after override_whitelisted_methods)."""
+	return frappe.get_attr(frappe.override_whitelisted_method(CHART_GET))
+
+
+def via_dashboard_heatmap(doctype, name):
+	"""An unsaved Heatmap chart (caller-supplied JSON, no cache) counting the record by name."""
+	created = frappe.db.get_value(doctype, name, "creation")
+	chart = {"chart_type": "Count", "type": "Heatmap", "document_type": doctype, "based_on": "creation"}
+	data = chart_endpoint()(
+		chart=frappe.as_json(chart),
+		no_cache=1,
+		filters=frappe.as_json([[doctype, "name", "=", name]]),
+		heatmap_year=created.year if created else None,
+	)
+	return bool(data and data.get("dataPoints"))
+
+
 def visible_names(user: str, doctype: str) -> list[str]:
 	"""Names `user` can list; a refused list counts as none."""
 	with set_user(user):
@@ -82,6 +103,7 @@ PATHS = {
 	"link search": via_link_search,
 	"report view": via_report_view,
 	"print": via_print,
+	"dashboard heatmap": via_dashboard_heatmap,
 }
 
 
