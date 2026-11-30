@@ -23,3 +23,7 @@ class ClinicDomain(Document):
 			{"company": self.company, "is_primary": 1, "name": ["!=", self.name]},
 		):
 			frappe.throw(_("{0} already has a primary domain.").format(self.company))
+
+	def on_update(self):
+		# a verified domain of the clinic's own that nobody claimed (created by hand) gets its claim
+		domains.ensure_claim(self)

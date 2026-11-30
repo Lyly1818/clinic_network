@@ -370,6 +370,10 @@ def approve(grant: str) -> str:
 		frappe.throw(_("This person's roles have changed since the request; ask for a new one."))
 	if not lifecycle.can(doc.company, "sign_in"):
 		frappe.throw(_("Nobody can sign in to this clinic in its current status."))
+	if not passwords.platform_subdomain(doc.company):
+		# A grant works only on the clinic's platform subdomain. Approved without one it would sit
+		# unusable, and start working unasked the day the clinic gets one (domains._withdraw).
+		frappe.throw(_("This clinic has no platform address where support access could be used."))
 	if _overdue_grants(doc.platform_user):
 		# an earlier grant ran out but the hourly job hasn't marked it yet: its sign-ins (sessions,
 		# API key) end before this one begins. The job marks it Expired, as the system, in its own

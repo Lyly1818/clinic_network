@@ -303,6 +303,15 @@ class TestOnlyOnThePlatformSubdomain(SupportAccessCase):
 		self.assertEqual(self.whoami(SUBDOMAIN["A"], headers=cookie).status_code, 200)
 		self.assertEqual(self.whoami(self.own["A"], headers=cookie).status_code, 403)
 
+	def test_a_grant_cannot_be_approved_for_a_clinic_without_a_platform_subdomain(self):
+		# It could not be used, and would start working unasked the day the clinic gets one (when
+		# its only domain is withdrawn and every member has just been signed out).
+		grant = self.request_grant(self.company["A"])
+		with patch("clinic_network.passwords.platform_subdomain", return_value=None):
+			self.approve(grant, "A", expect=417)
+		self.assertEqual(self.status_of(grant), "Pending")
+		self.approve(grant, "A")
+
 	def test_no_grant_works_without_a_platform_domain(self):
 		self.live_grant("A")
 		with patch("clinic_network.domains.platform_domain", return_value=""):

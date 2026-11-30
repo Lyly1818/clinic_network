@@ -15,6 +15,11 @@ class ClinicDomainClaim(Document):
 		# one claim per (clinic, domain)
 		self.name = claim_name(self.company, self.domain)
 
+	def on_trash(self):
+		from clinic_network import domains
+
+		domains.hold_on_removal(self)
+
 
 def claim_name(company: str, domain: str) -> str:
 	return hashlib.sha256(f"{company}\n{domain}".encode()).hexdigest()[:24]
