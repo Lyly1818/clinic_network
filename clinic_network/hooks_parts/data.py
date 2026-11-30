@@ -13,9 +13,6 @@ doc_events = {
 	"Clinic Lifecycle Event": {"after_insert": "clinic_network.data.on_lifecycle_event"},
 	"Clinic Purge Log": {"on_trash": "clinic_network.audit.refuse_delete"},
 	"Clinic Data Export": {"on_trash": "clinic_network.data.export.on_trash"},
-	# file_url and thumbnail_url can't be pointed at other files: upstream deletes what they name
-	# when the File goes, and the purge and export follow them (before upstream's own validate).
-	"File": {"before_validate": "clinic_network.data.files.validate"},
 }
 
 scheduler_events = {"daily": ["clinic_network.data.daily"]}

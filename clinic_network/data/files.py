@@ -7,14 +7,14 @@ result stays inside the site folder, so a File whose `file_url` or `thumbnail_ur
 lead the purge to delete, and the export to copy, a file that isn't the clinic's. Here a local
 URL counts only when it names a direct child of the site's `private/files` or `public/files`
 folder, resolved with `realpath`; and a stored file counts as used by another row only when that
-row names it by its canonical URL (all Frappe writes).
+row names it by its canonical URL (all Frappe writes). What a save or delete of a File may do to
+these URLs is guarded by `clinic_network.file_guard` (specs/013-file-delete-guard).
 """
 
 import hashlib
 import os
 
 import frappe
-from frappe import _
 from frappe.utils import get_url
 
 FOLDERS = (("/private/files/", ("private", "files")), ("/files/", ("public", "files")))
@@ -91,44 +91,3 @@ def content_hash(path: str) -> str:
 		for block in iter(lambda: f.read(1 << 20), b""):
 			digest.update(block)
 	return digest.hexdigest()
-
-
-def validate(doc, method=None) -> None:
-	"""doc_events File before_validate, ahead of upstream's own checks (a bad URL is a ValidationError,
-	not a crash). Upstream deletes a File's `file_url` and `thumbnail_url` from disk when the row is
-	deleted, by base name and without asking whether another row uses them, so neither may be
-	pointed at a file through a save:
-
-	- a `thumbnail_url` sent with a new row is dropped, remote or local (upstream makes thumbnails
-	  itself, with `db_set`; `create_attachment_copy` copies the source's, which the copy doesn't
-	  need), and any change to it on an existing row is refused: upstream deletes the thumbnail's
-	  last path segment from the files folder whatever its scheme;
-	- a change to an existing row's `file_url` is refused when either value is local (a change to a
-	  remote URL would leave the stored file without a row). Upstream's own changes (moving the file
-	  between the private and public folders) happen later, in validate, or with `db_set`;
-	- a local URL with a control character is refused."""
-	if doc.is_folder:
-		return
-	new = doc.is_new()
-	before = None if new else doc.get_doc_before_save()
-	if new:
-		doc.thumbnail_url = None
-	elif before and doc.get("thumbnail_url") and before.thumbnail_url != doc.thumbnail_url:
-		_refuse(doc, "thumbnail_url")  # (clearing it is fine)
-	url = doc.get("file_url")
-	if url and not url.startswith(REMOTE) and any(ord(c) < 32 or ord(c) == 127 for c in url):
-		_refuse(doc, "file_url")
-	if before and (before.file_url or None) != (url or None):
-		if not _remote(before.file_url) or not _remote(url):
-			_refuse(doc, "file_url")
-
-
-def _remote(url: str | None) -> bool:
-	return bool(url) and url.startswith(REMOTE)
-
-
-def _refuse(doc, field: str) -> None:
-	# Cleared first: on a refused insert, upstream's rollback deletes the row's file and thumbnail
-	# from disk, and would follow this value (`//<name>` to another clinic's file).
-	doc.set(field, None)
-	frappe.throw(_("A file's address must name one file in the files folder."), frappe.ValidationError)

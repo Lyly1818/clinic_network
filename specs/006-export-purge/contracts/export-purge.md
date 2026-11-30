@@ -173,9 +173,7 @@ doc_events = {
 	"Clinic Lifecycle Event": {"after_insert": "clinic_network.data.on_lifecycle_event"},
 	"Clinic Purge Log": {"on_trash": "clinic_network.audit.refuse_delete"},
 	"Clinic Data Export": {"on_trash": "clinic_network.data.export.on_trash"},
-	# before upstream's validate: a client's thumbnail_url is dropped on insert and refused on update
-	# (remote too); an existing row's file_url can't change unless both values are remote
-	"File": {"before_validate": "clinic_network.data.files.validate"},
+	# (File saves and deletes: clinic_network.file_guard, hooks part file_guard, specs/013)
 }
 scheduler_events = {"daily": ["clinic_network.data.daily"]}  # expiry, lost jobs, sweep, purge (each on its own)
 ```
