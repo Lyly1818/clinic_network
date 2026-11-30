@@ -28,7 +28,7 @@ from frappe.utils import (
 	validate_email_address,
 )
 
-from clinic_network import api, audit, domains, lifecycle, provisioning, support_access, tenancy
+from clinic_network import api, audit, domains, lifecycle, passwords, provisioning, support_access, tenancy
 
 INVITE = "Clinic Staff Invite"
 PENDING, ACCEPTED, REVOKED, EXPIRED = "Pending", "Accepted", "Revoked", "Expired"
@@ -545,6 +545,9 @@ def accept(token: str) -> str:
 		or not provisioning._on_platform_subdomain(doc)  # the only address the link is sent to
 		or not lifecycle.can(doc.company, "write")
 		or _has_account(doc.email)  # one account per clinic: never adopt an existing user
+		# a mailbox on a clinic domain that stopped verifying (specs/003): no set-password link, and
+		# the same answer as any refusal, not the hold's own
+		or passwords.held_domain(doc.email)
 		or not roles
 		or not set(roles) <= set(_assignable())
 		# the sender is still an active Clinic Admin of the clinic: a deactivated or demoted admin

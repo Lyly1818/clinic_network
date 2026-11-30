@@ -29,7 +29,7 @@ Desk (the endpoints and the job do). Autoname: hash.
 
 | Field | Default | Rule |
 | --- | --- | --- |
-| platform_domain | — | host name; subdomains are `<slug>.<platform_domain>` |
+| platform_domain | — | host name; subdomains are `<slug>.<platform_domain>`. Can't be changed or cleared while a Clinic Domain exists under it |
 | url_scheme | https | https or http (http only for local benches) |
 | signup_enabled | 0 | a person switches it on |
 | signup_countries | United States | one per line; not the UAE together with Italy or South Africa |

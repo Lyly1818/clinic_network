@@ -782,6 +782,8 @@ def activate(token: str) -> str:
 		or get_datetime(doc.activation_expires_on) < now_datetime()
 		or not _on_platform_subdomain(doc)
 		or not _awaits_activation(doc)
+		# its mailbox is on a clinic domain that stopped verifying: the same answer, nothing burned
+		or passwords.held_domain(doc.email)
 	):
 		_invalid_link()
 	doc.update({"activation_hash": None, "activation_expires_on": None, "activated_on": now_datetime()})

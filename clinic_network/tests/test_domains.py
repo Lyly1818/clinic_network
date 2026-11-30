@@ -6,13 +6,14 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import frappe
+import redis
 from frappe.sessions import hash_sid
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
 from frappe.utils import add_days, add_to_date, now_datetime
 from frappe.utils.password import check_password, get_decrypted_password, set_encrypted_password
 
-from clinic_network import domains, passwords, provisioning, tenancy
+from clinic_network import domains, lifecycle, passwords, provisioning, tenancy
 from clinic_network.tests.fixtures import grant_clinic, make_two_clinics, make_user
 from clinic_network.tests.provisioning_helpers import PLATFORM_DOMAIN, configure, confirmed_signup, mailbox
 
@@ -937,9 +938,18 @@ class TestRecheck(DomainCase):
 		self.assertTrue(frappe.db.get_value(CLAIM, claim, "last_checked_on"))  # it was looked at
 		self.assertIsNone(passwords.held_domain(exposed))
 		self.assertFalse(self.notices(self.f.platform, f"{domain} ("))  # no "stopped verifying"
-		frappe.delete_doc("Clinic Domain", domain, force=True)
-		frappe.delete_doc(CLAIM, claim, force=True)
-		self.assertFalse(frappe.db.exists(HOLD, domain))  # it never had a record to lose
+
+	def test_a_hand_created_domain_removed_during_its_notice_is_checked_like_any_other(self):
+		# Removed without ever having shown a record, it may be in other hands: a person looks.
+		self.undo_afterwards()
+		unproven, _claim, _mail = self.by_hand()
+		proven, _claim, _mail = self.by_hand()
+		self.publish(proven, self.f.A.company)
+		with set_user(self.admin_a):
+			domains.remove_domain(unproven)
+			domains.remove_domain(proven)
+		self.assertTrue(frappe.db.exists(HOLD, unproven))
+		self.assertFalse(frappe.db.exists(HOLD, proven))
 
 	def test_seeing_the_record_ends_the_notice_period(self):
 		self.undo_afterwards()
@@ -1011,6 +1021,112 @@ class TestRecheck(DomainCase):
 		self.assertEqual(after, before)  # a domain that has its claim is left alone
 		domains.recheck_verified()  # the first daily check after the patch starts nothing either
 		self.assertNotIn(domain, domains.suspect_domains())
+
+	def test_a_pending_claim_becomes_the_claim_of_a_domain_then_created_by_hand(self):
+		# The clinic added the domain and couldn't publish the record; support then created the
+		# Clinic Domain by hand. Left Pending, the claim expired and the domain was never checked.
+		self.undo_afterwards()
+		domain = own_domain("pending-first")
+		self.add(self.admin_a, domain)
+		self.add(self.admin_b, domain)
+		_domain, claim, mail = self.by_hand(domain)
+		status, check_from = frappe.db.get_value(CLAIM, claim, ["status", "check_from"])
+		self.assertEqual(status, "Verified")
+		days = (frappe.utils.get_datetime(check_from) - now_datetime()).total_seconds() / 86400
+		self.assertAlmostEqual(days, domains.HAND_SET_NOTICE_DAYS, delta=0.1)
+		self.assertTrue([m for m in mail if domain in m["subject"]])  # told which record to publish
+		self.assertEqual(frappe.db.count(CLAIM, {"domain": domain}), 1)  # the other clinic's is gone
+		self.assertFalse(frappe.db.exists(HOLD, domain))
+		# the hourly job neither expires it nor fails on it
+		frappe.db.set_value(CLAIM, claim, "creation", add_days(now_datetime(), -8), update_modified=False)
+		self.publish(domain, self.f.A.company)
+		with patch("frappe.enqueue"):
+			domains.verify_pending()
+		self.assertTrue(frappe.db.exists(CLAIM, claim))
+		self.assertFalse(frappe.db.exists("Error Log", {"reference_name": claim}))
+		domains.recheck_verified()  # and the daily check covers it
+		self.assertIsNone(frappe.db.get_value(CLAIM, claim, "check_from"))
+
+	def test_an_archived_clinics_domain_gets_no_claim_and_no_new_address(self):
+		# Archived (purged or about to be): nobody is left to publish a record or to be given an
+		# address.
+		domain, claim = self.only_domain("archived")
+		RECORDS.clear()
+		self.overdue(claim)
+		with patch.object(lifecycle, "status_of", return_value=lifecycle.ARCHIVED), domain_mail() as mail:
+			other, no_claim, _mail = self.by_hand()
+			self.assertIsNone(no_claim)
+			frappe.db.set_value("Clinic Domain", other, "dns_verified", 0)
+			domains.recheck_verified()
+		self.assertFalse(frappe.db.exists("Clinic Domain", domain))  # withdrawn, without more days
+		self.assertTrue(frappe.db.exists(HOLD, domain))
+		self.assertFalse(
+			frappe.get_all("Clinic Domain", filters={"company": self.f.A.company, "dns_verified": 1})
+		)
+		self.assertEqual(mail, [])
+		self.assertTrue(any("withdrawn" in subject for subject in self.notices(self.f.platform, domain)))
+
+	# --- the session cache is best effort: the deleted rows are what ends the sessions -------------
+
+	def run_after_commit(self, queued: int) -> None:
+		for callback in list(frappe.db.after_commit._functions)[queued:]:
+			callback()
+			frappe.db.after_commit._functions.remove(callback)
+
+	def test_a_cache_outage_neither_undoes_nor_stops_the_daily_check(self):
+		_domain, claim = self.only_domain("cache-down")
+		staff = self.session_of(self.f.A.staff)
+		RECORDS.clear()
+		self.overdue(claim)
+		queued = len(frappe.db.after_commit)
+		down = redis.exceptions.ConnectionError("synthetic outage")
+		with (
+			patch.object(frappe.cache, "hgetall", side_effect=down),
+			patch.object(frappe.cache, "hscan_iter", side_effect=down),
+			domain_mail(),
+		):
+			domains.recheck_verified()
+			# the domain's check was kept (its last days began), not rolled back and logged
+			self.assertTrue(frappe.db.get_value(CLAIM, claim, "withdrawal_due_since"))
+			self.assertFalse(frappe.db.exists("Error Log", {"reference_name": claim}))
+			self.run_after_commit(queued)  # and the commit's callbacks don't raise either
+		table = frappe.qb.DocType("Sessions")
+		self.assertFalse(frappe.qb.from_(table).select(table.sid).where(table.sid == staff).run())
+		# the sessions whose rows were deleted are dropped without the scan
+		self.assertIsNone(frappe.cache.hget("session", staff))
+
+	def test_one_unreadable_cache_entry_stops_nothing(self):
+		# e.g. a session cached by code that no longer imports: it can't be unpickled
+		self.undo_afterwards()
+		key, broken = frappe.cache.make_key("session"), hash_sid(frappe.generate_hash())
+		frappe.cache.execute_command("HSET", key, broken, b"not a pickle")
+		self.addCleanup(frappe.cache.execute_command, "HDEL", key, broken)
+		cached_only = hash_sid(frappe.generate_hash())
+		frappe.cache.hset("session", cached_only, {"user": self.f.A.staff})
+		domains._end_sessions([self.f.A.staff])
+		self.assertIsNone(frappe.cache.hget("session", cached_only))
+
+	def test_whatever_fails_in_the_cache_the_callback_after_the_commit_never_raises(self):
+		# Frappe runs these callbacks unguarded: one that raises stops the daily job after its
+		# commit and drops the callbacks queued behind it.
+		self.undo_afterwards()
+		queued = len(frappe.db.after_commit)
+		domains._end_sessions([self.f.A.staff])
+		with patch.object(frappe.cache, "hdel", side_effect=RuntimeError("synthetic")):
+			self.run_after_commit(queued)
+
+	def test_the_cache_is_scanned_once_however_many_members_the_clinic_has(self):
+		# each scan reads every session of every clinic on the site
+		self.undo_afterwards()
+		sessions = [self.session_of(user) for user in (self.f.A.staff, self.f.A.client, self.admin_a)]
+		queued = len(frappe.db.after_commit)
+		scan = patch.object(domains, "_cached_sessions_of", wraps=domains._cached_sessions_of)
+		with patch.object(domains, "MEMBER_CHUNK", 1), scan as scanned:
+			domains._end_access(self.f.A.company)
+			self.assertEqual(scanned.call_count, 1)
+			self.run_after_commit(queued)
+			self.assertEqual(scanned.call_count, 2)
+		self.assertFalse(any(self.has_session(sid) for sid in sessions))
 
 	def session_of(self, user) -> str:
 		"""A stored session of `user` (as frappe.sessions.Session.insert_session_record)."""

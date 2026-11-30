@@ -266,6 +266,10 @@ class TestActivationEndToEnd(EndToEndCase):
 		self.assert_refused(self.activate(host, token))  # no longer staff of this clinic
 		change("User Permission", permission, {"for_value": company})
 
+		# a mailbox on a clinic domain that stopped verifying: the same answer, not the hold's own
+		with patch("clinic_network.domains.suspect_domains", return_value={email.split("@")[1]}):
+			self.assert_refused(self.activate(host, token))
+
 		# none of the refusals burned the token: with everything restored, it works
 		self.assertEqual(self.activate(host, token).status_code, 200)
 

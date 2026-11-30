@@ -10,6 +10,7 @@ domain. Verified domains are re-checked daily. Resolution of hosts to clinics st
 import hashlib
 import hmac
 import ipaddress
+import pickle
 import re
 import time
 import unicodedata
@@ -17,6 +18,7 @@ from email.utils import parseaddr
 from functools import partial
 
 import frappe
+import redis
 from frappe import _
 from frappe.rate_limiter import rate_limit
 from frappe.utils import add_days, add_to_date, cint, get_datetime, now_datetime
@@ -42,6 +44,7 @@ RECHECK_GRACE_HOURS = 72  # ...spanning at least this long
 UNREACHABLE_DAYS = 14  # ...or when its DNS has given no answer at all for this long (lame delegation)
 ONLY_DOMAIN_GRACE_DAYS = 7  # a clinic's only verified domain is kept this much longer, then withdrawn too
 HAND_SET_NOTICE_DAYS = 14  # a domain created by hand is checked from this long after it got its claim
+MEMBER_CHUNK = 500  # members per statement when a clinic's access is ended
 # Names outside the platform that the control lookup tries (IANA's own; any one answering is enough)
 CONTROL_NAMES = ("example.com", "iana.org")
 
@@ -208,10 +211,12 @@ def verify_claim(claim) -> bool:
 			"tls_status": TLS_PENDING,
 		}
 	)
-	# The TXT record proves the clinic controls the domain; the name is unique, so the first wins.
-	domain.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	# The claim first: a verified domain whose claim is still Pending is taken for one created by
+	# hand (ensure_claim), with a notice period this clinic doesn't need.
 	claim.update({"status": CLAIM_VERIFIED, "failures": 0, "failing_since": None})
 	_save(claim)
+	# The TXT record proves the clinic controls the domain; the name is unique, so the first wins.
+	domain.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
 	for other in frappe.get_all(
 		CLAIM, filters={"domain": claim.domain, "name": ["!=", claim.name]}, pluck="name"
 	):
@@ -550,23 +555,41 @@ def _in_notice(claim) -> bool:
 
 def ensure_claim(domain) -> None:
 	"""Clinic Domain.on_update, and the backfill patch: a clinic's own verified domain that has no
-	claim (a Platform Admin created it by hand) gets a Verified one, so the daily check, the
-	suspect state, the mail hold and the withdrawal cover it like any claimed domain.
+	Verified claim (a Platform Admin created it by hand) gets one, so the daily check, the suspect
+	state, the mail hold and the withdrawal cover it like any claimed domain. A Pending claim of
+	that clinic (it added the domain and couldn't publish the record) becomes that claim: left
+	Pending it could never verify, since the domain is taken, and would expire.
 
 	Its clinic never published a verification record, so nothing counts against the domain for
 	HAND_SET_NOTICE_DAYS: no failure, no suspect state, no clock. The clinic's admins and the
-	Platform Admins are told which record to publish by then."""
+	Platform Admins are told which record to publish by then.
+
+	Not for an Archived clinic: nobody is left there to publish a record."""
 	from clinic_network.clinic_network.doctype.clinic_domain_claim.clinic_domain_claim import claim_name
 
 	if not domain.dns_verified or platform_label(domain.domain) is not None:
 		return
-	if frappe.db.exists(CLAIM, claim_name(domain.company, domain.domain)):
+	if lifecycle.status_of(domain.company) == lifecycle.ARCHIVED:
 		return
-	check_from = add_days(now_datetime(), HAND_SET_NOTICE_DAYS)
-	claim = {"doctype": CLAIM, "domain": domain.domain, "company": domain.company, "status": CLAIM_VERIFIED}
-	claim = frappe.get_doc({**claim, "check_from": check_from})
-	# Whoever created the domain (a Platform Admin, a patch) doesn't create claims themselves.
-	claim.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	name = claim_name(domain.company, domain.domain)
+	status = frappe.db.get_value(CLAIM, name, "status")
+	if status == CLAIM_VERIFIED:
+		return
+	notice = {"status": CLAIM_VERIFIED, "check_from": add_days(now_datetime(), HAND_SET_NOTICE_DAYS)}
+	if status:
+		claim = frappe.get_doc(CLAIM, name)
+		claim.update(notice)
+		_save(claim)
+	else:
+		claim = frappe.get_doc(
+			{"doctype": CLAIM, "domain": domain.domain, "company": domain.company, **notice}
+		)
+		# Whoever created the domain (a Platform Admin, a patch) doesn't create claims themselves.
+		claim.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	# as when a claim verifies: the domain is taken, the other clinics' pending claims can't succeed
+	pending = {"domain": domain.domain, "status": CLAIM_PENDING, "name": ["!=", claim.name]}
+	for other in frappe.get_all(CLAIM, filters=pending, pluck="name"):
+		_delete(CLAIM, other)
 	_ask_for_the_record(claim)
 
 
@@ -650,7 +673,10 @@ def _withdraw(claim, unreachable: bool = False) -> None:
 		filters={"company": claim.company, "dns_verified": 1, "name": ["!=", claim.domain]},
 		limit=1,
 	)
-	only = bool(held and not others)
+	# An Archived clinic (purged or about to be) gets no more days, no new address and no email:
+	# nobody is left there. Its domain is withdrawn like any second domain.
+	archived = lifecycle.status_of(claim.company) == lifecycle.ARCHIVED
+	only = bool(held and not others) and not archived
 	if only and not _last_days_over(claim, unreachable):
 		return
 	subdomain, was_primary = None, False
@@ -736,8 +762,10 @@ def hold_on_removal(claim) -> None:
 	withdrawal, the clinic admin's `remove_domain`, a deletion in the desk), a domain that no longer
 	verifies stays among suspect_domains(). Otherwise tidying up a dead domain would reopen Forgot
 	Password for its mailboxes. A domain that verifies at that moment gets no hold."""
-	if claim.status != CLAIM_VERIFIED or _in_notice(claim):
-		return  # (in its notice period a domain created by hand never had a record to lose)
+	if claim.status != CLAIM_VERIFIED:
+		return
+	# (also for a domain created by hand that is removed during its notice period: it never showed
+	# a record, so nothing says whose it is now)
 	if not _failing(claim):
 		try:
 			if _record_published(claim.company, claim.domain):
@@ -778,9 +806,9 @@ def _end_access(company: str) -> None:
 			frappe.get_all("Patient", filters={"company": company, "user_id": ["is", "set"]}, pluck="user_id")
 		)
 	members = sorted(members)
-	for start in range(0, len(members), 500):
-		chunk = members[start : start + 500]
-		_end_sessions(chunk)
+	_end_sessions(members)
+	for start in range(0, len(members), MEMBER_CHUNK):
+		chunk = members[start : start + MEMBER_CHUNK]
 		tokens = {"user": ["in", chunk], "status": "Active"}
 		frappe.db.set_value("OAuth Bearer Token", tokens, "status", "Revoked")
 		codes = {"user": ["in", chunk], "validity": "Valid"}
@@ -793,28 +821,63 @@ def _end_access(company: str) -> None:
 
 def _end_sessions(users: list[str]) -> None:
 	"""Not frappe.sessions.clear_sessions: its delete_session commits, which would make half a
-	withdrawal permanent (and end the caller's savepoint)."""
+	withdrawal permanent (and end the caller's savepoint).
+
+	The deleted rows are what ends the sessions: a session whose row is gone is never read back into
+	the cache. The cached copies are dropped as well, once for all `users`, so that it is immediate."""
+	if not users:
+		return
 	table = frappe.qb.DocType("Sessions")
-	stored = frappe.qb.from_(table).select(table.sid).where(table.user.isin(users)).run(pluck=True)
-	if stored:
-		frappe.qb.from_(table).delete().where(table.user.isin(users)).run()
+	stored = []
+	for start in range(0, len(users), MEMBER_CHUNK):
+		chunk = users[start : start + MEMBER_CHUNK]
+		sids = frappe.qb.from_(table).select(table.sid).where(table.user.isin(chunk)).run(pluck=True)
+		if sids:
+			frappe.qb.from_(table).delete().where(table.user.isin(chunk)).run()
+			stored += sids
 	# The cache, which Frappe trusts: now, and again after the commit. A request in flight still
 	# reads the row until the delete is committed, and then writes the session back into the cache,
 	# where it would live on. If the transaction is rolled back instead, the rows are still there,
 	# the callback is dropped (transaction.atomic) and the sessions are read from the database again.
-	_drop_cached_sessions(stored, users)
-	frappe.db.after_commit.add(partial(_drop_cached_sessions, stored, users))
+	drop = partial(_drop_cached_sessions, stored, users)
+	drop()
+	frappe.db.after_commit.add(drop)
 
 
 def _drop_cached_sessions(stored: list[str], users: list[str]) -> None:
-	"""The cache entries of the deleted rows, and every entry of these users: a session can be in
-	the cache only (its row already gone)."""
-	members, cached = set(users), set(stored)
-	for sid_hash, data in (frappe.cache.hgetall("session") or {}).items():
-		if isinstance(data, dict) and data.get("user") in members:
-			cached.add(sid_hash.decode() if isinstance(sid_hash, bytes) else sid_hash)
-	for sid_hash in cached:
-		frappe.cache.hdel("session", sid_hash)
+	"""The cache entries of the deleted rows, then every entry of these users (a session can be in
+	the cache only, its row already gone).
+
+	Best effort, and it never raises. Inside the transaction a failure would undo the domain's
+	check, day after day while the cache is down; after the commit Frappe runs callbacks unguarded,
+	so it would stop the job and drop the callbacks queued behind this one. Without the cache,
+	Frappe reads sessions from the database, where these are gone."""
+	try:
+		if stored:
+			# first and on their own: a scan that fails must not keep the sessions we know of
+			frappe.cache.hdel("session", stored)
+		cached = _cached_sessions_of(set(users))
+		if cached:
+			frappe.cache.hdel("session", cached)
+	except redis.exceptions.RedisError:
+		frappe.logger("clinic_network").warning("Session cache not cleared: no answer", exc_info=True)
+	except Exception:
+		frappe.logger("clinic_network").error("Session cache not cleared", exc_info=True)
+
+
+def _cached_sessions_of(users: set[str]) -> list[str]:
+	"""The session cache keys of `users`, by one scan of the site's cached sessions. HSCAN in
+	batches, not Frappe's `hgetall`: that one holds Redis for the whole hash and fails as a whole
+	on a single entry that can't be unpickled. Keys as str, as Frappe's in-process copy has them."""
+	keys = []
+	for key, raw in frappe.cache.hscan_iter(frappe.cache.make_key("session"), count=1000):
+		try:
+			data = pickle.loads(raw)
+		except Exception:
+			continue  # not ours to judge: an entry Frappe itself can't read is no session
+		if isinstance(data, dict) and data.get("user") in users:
+			keys.append(key.decode() if isinstance(key, bytes) else key)
+	return keys
 
 
 def _last_days_over(claim, unreachable: bool) -> bool:

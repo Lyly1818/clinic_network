@@ -183,12 +183,20 @@ clinic; pending claims expire after `domain_claim_days` (7).
   inserted the Clinic Domain directly) gets a Verified claim: `Clinic Domain.on_update`
   (`domains.ensure_claim`) for new ones, the patch `v2_0.claims_for_hand_created_domains` for
   existing ones. From then on the daily check, the suspect state, the mail hold, the withdrawal
-  and the end of sessions apply to it as to any claimed domain. Platform subdomains get no claim.
+  and the end of sessions apply to it as to any claimed domain. Platform subdomains get no claim,
+  nor do the domains of an Archived clinic (nobody is left there to publish a record).
+  - A **Pending claim** the clinic already has on that domain (it added the domain and could not
+    publish the record) becomes this Verified claim; other clinics' Pending claims on the domain
+    are removed, as when a claim verifies. Left Pending, it could never verify (the domain is
+    taken) and would expire, leaving the domain unchecked.
   - Its clinic was never asked for a verification record, so the claim starts with a **notice
     period** of 14 days (`domains.HAND_SET_NOTICE_DAYS`, `Clinic Domain Claim.check_from`). Until
     then a missing record or an unanswered lookup counts for nothing: no failure, no clock, and
     the domain is not suspect (no mail hold). Seeing the record ends the notice period at once.
-    Removing the domain during it creates no Clinic Reset Hold.
+    Removing the domain during it is checked like any removal: unless its record is published at
+    that moment, a Clinic Reset Hold is created and a Platform Admin looks.
+  - A Platform Admin who deletes a claim in the desk and saves the Clinic Domain again gives it a
+    new claim with a new notice period (a trusted role; runbook).
   - When the claim is made, the clinic's admins are told in the app, and by email, which TXT
     record to publish and by when. The email never goes to a mailbox on the domain itself or a
     subdomain of it: if the domain has already changed hands, its holder would receive the value,
@@ -226,7 +234,8 @@ clinic; pending claims expire after `domain_claim_days` (7).
     domain became suspect are not recalled.
   - On top of that, for such a user (`passwords.held_domain`) no set-password link is made:
     Forgot Password answers as always and sends nothing; a caller that needs the link (an
-    invitation's welcome email, `activate`) gets an error; `update_password` refuses a key issued
+    invitation's welcome email) gets an error; `activate`, and `staff.accept` behind it, answer
+    as for any invalid link and burn nothing; `update_password` refuses a key issued
     earlier; no activation mail is sent (`resend_activation` is refused, a build fails); and
     Frappe's "Login with email link" makes no key and refuses one issued earlier
     (`passwords.send_login_link`, `passwords.login_via_key`). The Platform Admins are told on the
@@ -242,7 +251,14 @@ clinic; pending claims expire after `domain_claim_days` (7).
     domain would work on any address of the clinic. Members sign in again; integrations need new
     keys. Sessions are deleted inside the transaction (Frappe's `clear_sessions` commits). Their
     cache entries, and every cache entry of those users (a session can be in the cache only), are
-    removed then and again after the commit, so a request in flight can't put one back. The withdrawal of a second, non-primary domain signs nobody out.
+    removed then and again after the commit, so a request in flight can't put one back. The
+    deleted rows are what ends the sessions; the cache is best effort and never raises: the known
+    sessions are dropped first, then one scan (`HSCAN`, each entry unpickled on its own) per
+    clinic finds the others, and a cache that is down or an entry that can't be read is logged and
+    skipped (Frappe then reads sessions from the database, where they are gone). The withdrawal
+    of a second, non-primary domain signs nobody out.
+  - The domain of an **Archived** clinic is withdrawn without the 7 more days, without a new
+    platform subdomain and without email: nobody is left there.
   - A support grant (specs/008) can't be approved for a clinic without a platform subdomain: it
     could not be used, and would start working unasked when a withdrawal gives the clinic one.
 - **Resolver errors**: `txt_records` turns every error other than a definite "no such name" or

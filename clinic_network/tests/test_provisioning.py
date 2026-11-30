@@ -7,6 +7,7 @@ existing slugs and Companies, replay tokens and leave half-made clinics behind.
 import hashlib
 import importlib
 import pkgutil
+from contextlib import nullcontext
 from itertools import combinations
 from unittest.mock import patch
 
@@ -15,7 +16,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
 from frappe.utils import add_to_date, now_datetime
 
-from clinic_network import api, crypto, lifecycle, provisioning, tenancy, transaction
+from clinic_network import api, crypto, domains, lifecycle, provisioning, tenancy, transaction
 from clinic_network.tests.fixtures import make_two_clinics
 from clinic_network.tests.provisioning_helpers import (
 	PLATFORM_DOMAIN,
@@ -233,11 +234,22 @@ class TestSignup(ProvisioningCase):
 		self.assertEqual(box.sent, [])
 
 	def test_signup_is_refused_when_off_or_unconfigured(self):
-		for values in ({"signup_enabled": 0}, {"platform_domain": ""}):
-			configure(**values)
-			with self.subTest(values=values), mailbox() as box, self.assertRaises(frappe.ValidationError):
+		configure(signup_enabled=0)
+		unconfigured = patch.object(domains, "platform_domain", return_value="")
+		for case in (nullcontext(), unconfigured):
+			with case, mailbox() as box, self.assertRaises(frappe.ValidationError):
 				guest_signup(**signup_values())
 			self.assertEqual(box.sent, [])
+			configure()
+
+	def test_the_platform_domain_cant_be_changed_under_the_clinics(self):
+		# Their subdomains would turn into "own" domains: no activation or support access there,
+		# and each asked for a verification record, then withdrawn.
+		self.assertTrue(frappe.db.exists("Clinic Domain", {"domain": ["like", f"%.{PLATFORM_DOMAIN}"]}))
+		for value in ("other-platform.test", ""):
+			with self.subTest(value=value), self.assertRaises(frappe.ValidationError):
+				configure(platform_domain=value)
+		configure(platform_domain=PLATFORM_DOMAIN.upper())  # the same domain, written differently
 
 	def test_unconfirmed_signups_expire_and_are_deleted_later(self):
 		with mailbox():
