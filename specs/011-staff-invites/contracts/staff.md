@@ -67,8 +67,11 @@ removing Clinic Admin alerts the primary contact.
 
 Sets `enabled = 0`, clears `reset_password_key` (a reset link sent earlier can't set a password)
 and the API key and secret, removes every share of the member's User document except Frappe's
-self-share, ends every session of the user (`frappe.sessions.clear_sessions(force=True)`, now and
-after commit) and revokes the pending invites they sent, each with an audit row. The User
+self-share, ends every session of the user and revokes the pending invites they sent, each with an
+audit row. Sessions end inside the deactivation's transaction (`clinic_network.sessions.end_sessions`:
+the Sessions rows are deleted and the cached sessions dropped now and again after the commit), not
+with Frappe's `clear_sessions`, which commits after each session it deletes: a failure later in the
+deactivation rolls all of it back, sessions included. The User
 Permission and roles stay (the account remains the clinic's former staff). Refused for oneself,
 for the clinic's primary contact, and for the clinic's last active Clinic Admin (under the Clinic
 Account lock, as in `set_roles`). Deactivating a Clinic Admin alerts the primary contact. Already
