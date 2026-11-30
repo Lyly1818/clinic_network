@@ -17,7 +17,8 @@ Frappe/ERPNext v16.61.0, Marley v16.9.0, Python 3.14, MariaDB 11.8. No new depen
 
 ## Constitution check
 
-- I Upstream untouched: no upstream edit; Frappe's own session clearing and set-password page.
+- I Upstream untouched: no upstream edit; Frappe's set-password page. Sessions end through
+  `clinic_network.sessions.end_sessions` (specs/022), inside the transaction.
 - II Isolated by default: the clinic always comes from `api.current_clinic()`; Clinic Staff Invite
   is `direct` (declared in `hooks_parts/staff.py`); another clinic's member or invite is "not
   found"; one Company User Permission per user (Wave 1's `validate_user_permission` still guards
@@ -52,8 +53,8 @@ Frappe/ERPNext v16.61.0, Marley v16.9.0, Python 3.14, MariaDB 11.8. No new depen
    A Custom DocPerm added later takes effect at the next invite or role change.
 4. **Deactivation = disabled user + sessions ended + a request check.** Frappe refuses a disabled
    user's sign-in, API key and OAuth token, and logs them out when they're disabled in a request.
-   `staff.deactivate` also clears sessions explicitly (outside a request there is no login
-   manager), and an `auth_hooks` check refuses any request of a disabled clinic member, which
+   `staff.deactivate` also ends sessions explicitly, inside its transaction (outside a request
+   there is no login manager), and an `auth_hooks` check refuses any request of a disabled clinic member, which
    closes the race with a session resumed while the change commits. The User Permission stays,
    so the person remains the clinic's former staff and the address can't become another
    clinic's member (spec 3.2: one account per clinic).

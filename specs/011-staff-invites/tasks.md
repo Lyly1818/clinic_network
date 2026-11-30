@@ -52,6 +52,15 @@ membership. Tests first, failing before the implementation.
 - [X] T027 [S5] Tests first, then: `accept` locks the Clinic Account row before the invite row (one lock order with `deactivate` and `set_roles`)
 - [X] T028 Nit, tests first, then: mail counters are incremented first and the cap decided on their new values; a refused send is undone
 
+## Phase 2e: Review after #23: deactivation commits part-way
+
+- [X] T029 Tests first, then: `deactivate` ends sessions with `sessions.end_sessions` (no commit part-way; a later failure rolls back the sessions too); the purge's sign-out of the primary contact likewise (`test_purge`'s expected failure becomes a test)
+- [X] T031 Tests first (with `frappe.local.login_manager` set, as in a request), then: sessions end before the User is saved, so Frappe's sign-out on disable finds none and commits nothing (CI at `009609e`)
+
+## Phase 2f: Review of #23 (`reviews/pr23-staff-invites-recheck-review.md`)
+
+- [X] T030 The race test asserts both counters around a refused send (no patch of a call the code no longer makes); tests first, then: invite and mail counters counted in one Redis script that keeps an expiry on each
+
 ## Phase 3: Checks
 
 - [X] T015 ruff, ruff format, import-linter, Semgrep (architecture and Frappe rules)

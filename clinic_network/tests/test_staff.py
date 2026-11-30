@@ -13,6 +13,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import frappe
+from frappe.auth import LoginManager
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
 from frappe.utils import add_days, add_to_date, now_datetime
@@ -129,6 +130,44 @@ def on_host(company: str | None, host: str | None = None):
 			yield
 	finally:
 		frappe.local.clinic_company, frappe.local.request = previous
+
+
+def add_session(user: str) -> str:
+	"""A stored sign-in session of `user` (a Sessions row, as Frappe writes one at login)."""
+	sid = frappe.generate_hash(length=32)
+	table = frappe.qb.DocType("Sessions")
+	frappe.qb.into(table).columns(
+		table.user, table.sid, table.sessiondata, table.status, table.lastupdate
+	).insert(user, sid, "{}", "Active", now_datetime()).run()
+	return sid
+
+
+@contextmanager
+def in_a_request():
+	"""`frappe.local.login_manager` set, as every request has one (HTTPRequest.set_session): User's
+	validate then signs a user out through it when they're disabled (check_enable_disable)."""
+	manager = LoginManager.__new__(LoginManager)  # no request to resume a session from
+	with patch.object(frappe.local, "login_manager", manager, create=True):
+		yield
+
+
+DAY, HOUR = 24 * 60 * 60, 60 * 60
+
+
+def mail_counters(company: str, email: str) -> tuple[str, str]:
+	"""The Redis keys of the per-clinic-and-address and the site-wide mail counters."""
+	return (
+		staff._counter_key(f"staff_mail:{provisioning._hash(company + chr(10) + email)}"),
+		staff._counter_key(f"staff_mail_site:{provisioning._hash(email)}"),
+	)
+
+
+def invite_counter(company: str) -> str:
+	return staff._counter_key(f"staff_invites:{provisioning._hash(company)}")
+
+
+def counter(key: str) -> int:
+	return int(frappe.cache.get(key) or 0)  # nosemgrep: frappe-cache-breaks-multitenancy
 
 
 def clear_limits():
@@ -432,18 +471,40 @@ class TestInvite(StaffCase):
 		self.accept(token)
 		self.assertTrue(frappe.db.exists("User", email))
 
-	def test_two_sends_at_the_same_moment_cant_pass_the_cap(self):
-		"""The cap is decided on the counter's value after this send counted itself: a send that read
-		the counter just before another one counted can't go one past (re-check nit)."""
+	def test_a_refused_send_is_taken_off_both_counters(self):
+		"""Each send counts itself on both counters and is decided on the counts that gives back; a
+		refused send is taken off both again (review of #23)."""
 		email = new_email()
 		for _ in range(staff.MAILS_PER_ADDRESS):
 			self.invite(email)
-		# what a second request would have read before the last send above counted itself
-		with patch.object(frappe.cache, "get", return_value=staff.MAILS_PER_ADDRESS - 1):
-			self.assertFalse(staff._mail_allowed(self.S.company, email))
-		# the refused send was undone: another clinic still has its whole per-address cap
-		self.invite(email, admin=self.T.admin)
-		self.assertEqual(len(self.box.to(email)), staff.MAILS_PER_ADDRESS + 1)
+		clinic, site = mail_counters(self.S.company, email)
+		self.assertEqual((counter(clinic), counter(site)), (staff.MAILS_PER_ADDRESS, staff.MAILS_PER_ADDRESS))
+		self.assertFalse(staff._mail_allowed(self.S.company, email))
+		self.assertEqual((counter(clinic), counter(site)), (staff.MAILS_PER_ADDRESS, staff.MAILS_PER_ADDRESS))
+		self.invite(email, admin=self.T.admin)  # another clinic still has its whole per-address cap
+		other, _site = mail_counters(self.T.company, email)
+		self.assertEqual((counter(other), counter(site)), (1, staff.MAILS_PER_ADDRESS + 1))
+
+	def test_a_counter_without_an_expiry_gets_one_back(self):
+		"""A counter that expired between two of its commands comes back without an expiry and would
+		never reset again: invites to the address (or from the clinic) stopped for good. Every count
+		leaves an expiry on its counter, also when the send is refused (review of #23)."""
+		email = new_email()
+		clinic, site = mail_counters(self.S.company, email)
+		invites = invite_counter(self.S.company)
+		for key in (clinic, site, invites):
+			frappe.cache.set(key, 0)  # nosemgrep: frappe-cache-breaks-multitenancy
+			self.assertEqual(frappe.cache.ttl(key), -1)  # no expiry
+		self.invite(email)
+		for key, ttl in ((clinic, DAY), (site, DAY), (invites, HOUR)):
+			self.assertTrue(0 < frappe.cache.ttl(key) <= ttl, key)
+		# refused: the expiry is still set, and the other counter isn't left below zero
+		frappe.cache.set(clinic, staff.MAILS_PER_ADDRESS)  # nosemgrep: frappe-cache-breaks-multitenancy
+		frappe.cache.delete(site)
+		self.assertFalse(staff._mail_allowed(self.S.company, email))
+		self.assertTrue(0 < frappe.cache.ttl(clinic) <= DAY)
+		self.assertEqual(counter(site), 0)
+		self.assertTrue(0 < frappe.cache.ttl(site) <= DAY)
 
 	def test_a_site_wide_ceiling_per_address(self):
 		email = new_email()
@@ -596,15 +657,39 @@ class TestChanges(StaffCase):
 
 	def test_deactivation_disables_the_user_and_ends_their_sessions(self):
 		user = self.make_member()
-		with patch("frappe.sessions.clear_sessions") as cleared, set_user(self.S.admin):
+		add_session(user)
+		with in_a_request(), set_user(self.S.admin):
 			staff.deactivate(user)
 		self.assertFalse(frappe.db.get_value("User", user, "enabled"))
-		cleared.assert_any_call(user=user, force=True)
+		self.assertEqual(frappe.db.count("Sessions", {"user": user}), 0)
 		tenancy.clear_membership_cache()
 		self.assertEqual(tenancy.user_clinics(user), {self.S.company})  # still the clinic's former staff
 		with set_user(self.S.admin):
 			staff.deactivate(user)  # again: nothing to do
 		self.assertEqual(self.audit_reasons().count(f"Deactivated {user}"), 1)
+
+	def test_a_deactivation_that_fails_part_way_leaves_nothing_behind(self):
+		"""Frappe's clear_sessions commits once per session it deletes (delete_session), so a failure
+		after it would keep the account disabled and signed out with the rest rolled back. Sessions
+		end inside the deactivation's transaction instead (sessions.end_sessions; review after #23),
+		before the save: in a request, User's validate signs a disabled user out through
+		clear_sessions, which then finds none."""
+		user = self.make_member()
+		add_session(user)
+		commits = []
+		frappe.db.savepoint("before_deactivate")
+		with (
+			patch.object(frappe.db, "commit", side_effect=lambda *a, **k: commits.append(k)),
+			patch.object(staff, "_audit", side_effect=RuntimeError("a step after the sessions fails")),
+			in_a_request(),
+			set_user(self.S.admin),
+			self.assertRaises(RuntimeError),
+		):
+			staff.deactivate(user)
+		self.assertEqual(commits, [])  # nothing of it was made permanent
+		frappe.db.rollback(save_point="before_deactivate")
+		self.assertTrue(frappe.db.get_value("User", user, "enabled"))
+		self.assertEqual(frappe.db.count("Sessions", {"user": user}), 1)
 
 	def test_a_disabled_member_is_refused_on_every_request(self):
 		user = self.make_member()

@@ -14,7 +14,6 @@ import json
 import secrets
 
 import frappe
-import frappe.sessions
 from frappe import _
 from frappe.permissions import AUTOMATIC_ROLES
 from frappe.utils import (
@@ -28,7 +27,17 @@ from frappe.utils import (
 	validate_email_address,
 )
 
-from clinic_network import api, audit, domains, lifecycle, passwords, provisioning, support_access, tenancy
+from clinic_network import (
+	api,
+	audit,
+	domains,
+	lifecycle,
+	passwords,
+	provisioning,
+	sessions,
+	support_access,
+	tenancy,
+)
 
 INVITE = "Clinic Staff Invite"
 PENDING, ACCEPTED, REVOKED, EXPIRED = "Pending", "Accepted", "Revoked", "Expired"
@@ -488,6 +497,9 @@ def deactivate(user: str) -> None:
 	admin = CLINIC_ADMIN in {r.role for r in doc.roles}
 	if admin:
 		_keep_an_admin(company, doc.name)
+	# before the save: in a request, User's validate signs a disabled user out through Frappe's
+	# clear_sessions (check_enable_disable), which commits once per session; it then finds none
+	_end_sessions(doc.name)
 	doc.enabled = 0
 	doc.reset_password_key = ""  # a reset link sent earlier can't set a password any more
 	doc.api_key = None  # API keys: Frappe refuses a disabled user's, and these are gone anyway
@@ -495,7 +507,6 @@ def deactivate(user: str) -> None:
 	# Reviewed: as in set_roles.
 	doc.save(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
 	_unshare_account(doc.name)
-	_end_sessions(doc.name)
 	_audit(company, "User", doc.name, f"Deactivated {doc.name}")
 	_revoke_sent_by(company, doc.name, f"its sender {doc.name} was deactivated")
 	if admin:
@@ -518,10 +529,12 @@ def _unshare_account(user: str) -> None:
 
 
 def _end_sessions(user: str) -> None:
-	"""Now, and again once the change commits: until then another connection can still load a
-	session from the database. Requests in between are refused by check_request."""
-	frappe.sessions.clear_sessions(user=user, force=True)
-	frappe.db.after_commit.add(lambda: frappe.sessions.clear_sessions(user=user, force=True))
+	"""Inside the deactivation's transaction (sessions.end_sessions: not Frappe's clear_sessions, which
+	commits after each session it deletes, so a later failure would roll back only part of the
+	deactivation). Called before the User is saved, so Frappe's own sign-out on disable finds no
+	session to delete. The cached sessions are dropped now and again after the commit; requests in
+	between are refused by check_request."""
+	sessions.end_sessions([user], reason="Deactivated by a clinic admin")
 
 
 # --- accepting: provisioning's activation link --------------------------------------------------
@@ -775,29 +788,43 @@ def _audit(company: str, doctype: str, name: str, reason: str) -> None:
 
 
 def _limit_invites(company: str) -> None:
-	key = frappe.cache.make_key(f"clinic_network:staff_invites:{provisioning._hash(company)}")
-	frappe.cache.set(key, 0, ex=60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
-	if frappe.cache.incrby(key, 1) > INVITES_PER_HOUR:
+	key = _counter_key(f"staff_invites:{provisioning._hash(company)}")
+	if not _count([(key, INVITES_PER_HOUR)], 60 * 60):
 		frappe.throw(_("Too many invitations. Please try again later."), frappe.RateLimitExceededError)
 
 
 def _mail_allowed(company: str, email: str) -> bool:
 	"""MAILS_PER_ADDRESS per clinic and address (another clinic can't use up this clinic's), and
-	MAILS_PER_ADDRESS_SITE per address across clinics, per day. Each send counts itself first and is
-	decided on the counts that gives back (two sends at the same moment can't both pass the last
-	place); a refused send is taken off both again, so it uses up neither."""
-	keys = (
+	MAILS_PER_ADDRESS_SITE per address across clinics, per day. A refused send uses up neither."""
+	counters = [
 		(_counter_key(f"staff_mail:{provisioning._hash(company + chr(10) + email)}"), MAILS_PER_ADDRESS),
 		(_counter_key(f"staff_mail_site:{provisioning._hash(email)}"), MAILS_PER_ADDRESS_SITE),
-	)
-	over = False
-	for key, limit in keys:  # the keys come from make_key (site-prefixed)
-		frappe.cache.set(key, 0, ex=24 * 60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
-		over = frappe.cache.incrby(key, 1) > limit or over
-	if over:
-		for key, _limit in keys:
-			frappe.cache.decrby(key, 1)
-	return not over
+	]
+	return _count(counters, 24 * 60 * 60)
+
+
+# Counts one more on every counter, or on none if that would take any past its limit, and leaves an
+# expiry on each. One script, so Redis runs it whole: two requests can't both take a last place, and a
+# counter can't expire between two commands and come back without an expiry (it would then never
+# reset). Any Redis version (no EXPIRE NX).
+_COUNT_SCRIPT = """
+local over = false
+for i, key in ipairs(KEYS) do
+	if redis.call('INCR', key) > tonumber(ARGV[i + 1]) then over = true end
+end
+for _, key in ipairs(KEYS) do
+	if over then redis.call('DECR', key) end
+	if redis.call('TTL', key) < 0 then redis.call('EXPIRE', key, ARGV[1]) end
+end
+return over and 0 or 1
+"""
+
+
+def _count(counters: list[tuple[str, int]], seconds: int) -> bool:
+	"""True if each counter (key from _counter_key, limit) took one more within its limit."""
+	keys = [key for key, _limit in counters]
+	limits = [limit for _key, limit in counters]
+	return bool(frappe.cache.eval(_COUNT_SCRIPT, len(keys), *keys, seconds, *limits))
 
 
 def _counter_key(name: str) -> str:
