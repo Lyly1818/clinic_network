@@ -10,20 +10,17 @@ domain. Verified domains are re-checked daily. Resolution of hosts to clinics st
 import hashlib
 import hmac
 import ipaddress
-import pickle
 import re
 import time
 import unicodedata
 from email.utils import parseaddr
-from functools import partial
 
 import frappe
-import redis
 from frappe import _
 from frappe.rate_limiter import rate_limit
 from frappe.utils import add_days, add_to_date, cint, get_datetime, now_datetime
 
-from clinic_network import api, crypto, lifecycle, tenancy, transaction
+from clinic_network import api, crypto, lifecycle, sessions, tenancy, transaction
 
 SETTINGS = "Clinic Provisioning Settings"
 CLAIM = "Clinic Domain Claim"
@@ -676,14 +673,17 @@ def _withdraw(claim, unreachable: bool = False) -> None:
 	# An Archived clinic (purged or about to be) gets no more days, no new address and no email:
 	# nobody is left there. Its domain is withdrawn like any second domain.
 	archived = lifecycle.status_of(claim.company) == lifecycle.ARCHIVED
-	only = bool(held and not others) and not archived
+	# Once its last days have begun the clinic has a second address, the platform subdomain it was
+	# given on the first of them: the days it was promised still run to their end.
+	only = bool(held and (not others or claim.withdrawal_due_since)) and not archived
 	if only and not _last_days_over(claim, unreachable):
 		return
 	subdomain, was_primary = None, False
 	if held:
 		was_primary = bool(frappe.db.get_value("Clinic Domain", claim.domain, "is_primary"))
 		if only:
-			subdomain = _assign_platform_subdomain(claim.company)
+			# the one from the first of its last days; a new one if there was no platform domain then
+			subdomain = _platform_subdomain(claim.company) or _assign_platform_subdomain(claim.company)
 		_delete("Clinic Domain", claim.domain)
 		primary = subdomain or (was_primary and _primary_after_withdrawal(claim.company))
 		if primary:
@@ -691,7 +691,7 @@ def _withdraw(claim, unreachable: bool = False) -> None:
 	_delete(CLAIM, claim.name)  # its on_trash keeps the domain's mail on hold (hold_on_removal)
 	if only or was_primary:
 		# The clinic's sessions were on this host. For an only domain: again (as on the first of
-		# its last days), before anyone is told the clinic's new address.
+		# its last days), for whatever was started on it since.
 		_end_access(claim.company)
 	if unreachable:
 		reason = _("{0} was removed from your clinic: its DNS no longer answers.")
@@ -778,17 +778,22 @@ def hold_on_removal(claim) -> None:
 def hold_mail(doc, method=None) -> None:
 	"""Email Queue.before_insert: no email at all goes to an address on a suspect domain, whatever
 	sends it (set-password and sign-in links, one-time codes, notifications, reports). If nobody is
-	left, the email is kept as an error instead of being sent to no one."""
+	left, the email is kept as an error instead of being sent to no one. If some are left, it goes
+	to them and its `error` field (shown on the email in the desk) names those it left out."""
 	suspect = suspect_domains()
 	if not suspect or not doc.recipients:
 		return
-	kept = [row for row in doc.recipients if not any(on_domain(row.recipient, domain) for domain in suspect)]
-	if len(kept) == len(doc.recipients):
+
+	def held(row) -> bool:
+		return any(on_domain(row.recipient, domain) for domain in suspect)
+
+	dropped = [row.recipient for row in doc.recipients if held(row)]
+	if not dropped:
 		return
-	doc.set("recipients", kept)
-	if not kept:
+	doc.set("recipients", [row for row in doc.recipients if not held(row)])
+	doc.error = "Not sent to {}: on a clinic domain that no longer verifies.".format(", ".join(dropped))
+	if not doc.recipients:
 		doc.status = "Error"
-		doc.error = "Not sent: every recipient's address is on a clinic domain that no longer verifies."
 
 
 def _end_access(company: str) -> None:
@@ -806,7 +811,9 @@ def _end_access(company: str) -> None:
 			frappe.get_all("Patient", filters={"company": company, "user_id": ["is", "set"]}, pluck="user_id")
 		)
 	members = sorted(members)
-	_end_sessions(members)
+	# One call for them all: the session cache is scanned once per call. Not Frappe's
+	# clear_sessions, which commits: half a withdrawal would be permanent.
+	sessions.end_sessions(members, reason="The clinic's domain no longer verifies")
 	for start in range(0, len(members), MEMBER_CHUNK):
 		chunk = members[start : start + MEMBER_CHUNK]
 		tokens = {"user": ["in", chunk], "status": "Active"}
@@ -819,73 +826,15 @@ def _end_access(company: str) -> None:
 			remove_encrypted_password("User", user, "api_secret")
 
 
-def _end_sessions(users: list[str]) -> None:
-	"""Not frappe.sessions.clear_sessions: its delete_session commits, which would make half a
-	withdrawal permanent (and end the caller's savepoint).
-
-	The deleted rows are what ends the sessions: a session whose row is gone is never read back into
-	the cache. The cached copies are dropped as well, once for all `users`, so that it is immediate."""
-	if not users:
-		return
-	table = frappe.qb.DocType("Sessions")
-	stored = []
-	for start in range(0, len(users), MEMBER_CHUNK):
-		chunk = users[start : start + MEMBER_CHUNK]
-		sids = frappe.qb.from_(table).select(table.sid).where(table.user.isin(chunk)).run(pluck=True)
-		if sids:
-			frappe.qb.from_(table).delete().where(table.user.isin(chunk)).run()
-			stored += sids
-	# The cache, which Frappe trusts: now, and again after the commit. A request in flight still
-	# reads the row until the delete is committed, and then writes the session back into the cache,
-	# where it would live on. If the transaction is rolled back instead, the rows are still there,
-	# the callback is dropped (transaction.atomic) and the sessions are read from the database again.
-	drop = partial(_drop_cached_sessions, stored, users)
-	drop()
-	frappe.db.after_commit.add(drop)
-
-
-def _drop_cached_sessions(stored: list[str], users: list[str]) -> None:
-	"""The cache entries of the deleted rows, then every entry of these users (a session can be in
-	the cache only, its row already gone).
-
-	Best effort, and it never raises. Inside the transaction a failure would undo the domain's
-	check, day after day while the cache is down; after the commit Frappe runs callbacks unguarded,
-	so it would stop the job and drop the callbacks queued behind this one. Without the cache,
-	Frappe reads sessions from the database, where these are gone."""
-	try:
-		if stored:
-			# first and on their own: a scan that fails must not keep the sessions we know of
-			frappe.cache.hdel("session", stored)
-		cached = _cached_sessions_of(set(users))
-		if cached:
-			frappe.cache.hdel("session", cached)
-	except redis.exceptions.RedisError:
-		frappe.logger("clinic_network").warning("Session cache not cleared: no answer", exc_info=True)
-	except Exception:
-		frappe.logger("clinic_network").error("Session cache not cleared", exc_info=True)
-
-
-def _cached_sessions_of(users: set[str]) -> list[str]:
-	"""The session cache keys of `users`, by one scan of the site's cached sessions. HSCAN in
-	batches, not Frappe's `hgetall`: that one holds Redis for the whole hash and fails as a whole
-	on a single entry that can't be unpickled. Keys as str, as Frappe's in-process copy has them."""
-	keys = []
-	for key, raw in frappe.cache.hscan_iter(frappe.cache.make_key("session"), count=1000):
-		try:
-			data = pickle.loads(raw)
-		except Exception:
-			continue  # not ours to judge: an entry Frappe itself can't read is no session
-		if isinstance(data, dict) and data.get("user") in users:
-			keys.append(key.decode() if isinstance(key, bytes) else key)
-	return keys
-
-
 def _last_days_over(claim, unreachable: bool) -> bool:
 	"""A clinic's only verified domain (a clinic set up by hand, with no platform subdomain) that is
 	due for withdrawal is kept ONLY_DOMAIN_GRACE_DAYS longer, so the clinic can publish its record
 	again; the counts are not started again. Not for ever: a lapsed domain can be registered by
-	someone else, who would then receive the clinic's logins. Returns whether those days are over;
-	on the first of them, tells the platform and the clinic."""
+	someone else, who would then receive the clinic's logins. Returns whether those days are over.
+
+	On the first of them everyone at the clinic is signed out, the clinic gets a platform subdomain
+	(somewhere to sign in again that isn't the domain in doubt, and where set-password links can
+	go), and the platform and the clinic are told."""
 	now = now_datetime()
 	if claim.withdrawal_due_since:
 		over = get_datetime(claim.withdrawal_due_since) <= add_days(now, -ONLY_DOMAIN_GRACE_DAYS)
@@ -895,6 +844,7 @@ def _last_days_over(claim, unreachable: bool) -> bool:
 	claim.withdrawal_due_since = now
 	_save(claim)
 	_end_access(claim.company)
+	subdomain = _assign_platform_subdomain(claim.company)  # None: no platform domain is configured
 	if unreachable:
 		notice = _(
 			"{0} can no longer be verified as your clinic's: its DNS no longer answers. Unless its"
@@ -907,6 +857,10 @@ def _last_days_over(claim, unreachable: bool) -> bool:
 		)
 	notice = notice.format(claim.domain, ONLY_DOMAIN_GRACE_DAYS)
 	notice += " " + _("To be safe, everyone at your clinic was signed out and API keys were removed.")
+	if subdomain:
+		notice += " " + _("Your clinic is also at {0} from now on: please sign in there.").format(
+			f"{_scheme()}://{subdomain}"
+		)
 	notify_clinic_admins(claim.company, notice)
 	record = _("The record to publish: a TXT record named {0} with the value {1}").format(
 		txt_name(claim.domain), verification_token(claim.company, claim.domain)
@@ -918,6 +872,8 @@ def _last_days_over(claim, unreachable: bool) -> bool:
 		" sessions, API keys and OAuth tokens were ended; unless its record is published again, the"
 		" domain is withdrawn in {2} days."
 	).format(claim.domain, claim.company, ONLY_DOMAIN_GRACE_DAYS)
+	if subdomain:
+		told += " " + _("The clinic was given {0} as a second address.").format(subdomain)
 	notify_platform_admins(told + _not_emailed(withheld, claim.domain), "Company", claim.company)
 	return False
 
@@ -954,6 +910,17 @@ def _assign_platform_subdomain(company: str) -> str | None:
 	# the scheduler, or a Platform Admin running the daily check by hand (who may create domains)
 	frappe.get_doc({**subdomain, "is_primary": 0, "dns_verified": 1}).insert()
 	return host
+
+
+def _platform_subdomain(company: str) -> str | None:
+	"""The clinic's verified platform subdomain (its oldest), or None."""
+	names = frappe.get_all(
+		"Clinic Domain",
+		filters={"company": company, "dns_verified": 1},
+		pluck="name",
+		order_by="creation asc",
+	)
+	return next((name for name in names if platform_label(name) is not None), None)
 
 
 def _scheme() -> str:

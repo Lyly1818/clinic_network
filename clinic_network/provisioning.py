@@ -437,15 +437,18 @@ def _release_if_held(name: str) -> int:
 	try:
 		# atomic(), not a bare savepoint: a row that fails also loses what it queued for the commit
 		with transaction.atomic("clinic_release"):
-			doc = frappe.get_doc(SIGNUP, name, for_update=True)
+			try:
+				doc = frappe.get_doc(SIGNUP, name, for_update=True)
+			except frappe.DoesNotExistError:
+				# Deleted since the request: nothing to release, and nothing to look into. Only
+				# for the signup itself: a record missing while it is released is a failure.
+				frappe.clear_messages()
+				return 0
 			if doc.status != HELD:
 				return 0
 			_release(doc)
 	except transaction.TransactionLost:
 		raise
-	except frappe.DoesNotExistError:
-		frappe.clear_messages()
-		return 0  # deleted since the request: nothing to release, and nothing to look into
 	except Exception:
 		frappe.clear_messages()
 		frappe.log_error(

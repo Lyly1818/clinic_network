@@ -13,7 +13,7 @@ from frappe.tests.classes.context_managers import set_user
 from frappe.utils import add_days, add_to_date, now_datetime
 from frappe.utils.password import check_password, get_decrypted_password, set_encrypted_password
 
-from clinic_network import domains, lifecycle, passwords, provisioning, tenancy
+from clinic_network import domains, lifecycle, passwords, provisioning, sessions, tenancy
 from clinic_network.tests.fixtures import grant_clinic, make_two_clinics, make_user
 from clinic_network.tests.provisioning_helpers import PLATFORM_DOMAIN, configure, confirmed_signup, mailbox
 
@@ -468,6 +468,60 @@ class TestRecheck(DomainCase):
 		self.assertIn(f"https://{subdomain}", notice["message"])  # where the clinic is now
 		self.assertTrue(any(subdomain in subject for subject in self.notices(self.f.platform, domain)))
 
+	def verified_domains(self, company):
+		return frappe.get_all("Clinic Domain", filters={"company": company, "dns_verified": 1}, pluck="name")
+
+	def test_an_only_domains_last_days_start_with_a_platform_address(self):
+		# Everyone is signed out on the first of the last days. With no other address they could
+		# only sign in again on the domain that may be in other hands by now.
+		domain, claim = self.only_domain("only-early")
+		company = self.f.A.company
+		self.assertIsNone(passwords.platform_subdomain(company))
+		RECORDS.clear()
+		self.overdue(claim)
+		with domain_mail() as mail:
+			domains.recheck_verified()
+		(subdomain,) = [name for name in self.verified_domains(company) if name != domain]
+		label = domains.platform_label(subdomain)
+		self.assertTrue(label and provisioning._SLUG.fullmatch(label), subdomain)
+		self.assertEqual(passwords.platform_subdomain(company), subdomain)  # links with a secret go there
+		self.assertEqual(tenancy.clinic_for_host(subdomain), company)
+		self.assertEqual(tenancy.clinic_for_host(domain), company)  # its own domain is kept for now
+		self.assertFalse(frappe.db.get_value("Clinic Domain", subdomain, "is_primary"))
+		# the clinic is told the address by email and in the app, and so is the platform
+		(notice,) = [m for m in mail if self.admin_a in m["to"]]
+		self.assertIn(f"https://{subdomain}", notice["message"])
+		self.assertTrue(any(subdomain in subject for subject in self.notices(self.admin_a, domain)))
+		self.assertTrue(any(subdomain in subject for subject in self.notices(self.f.platform, domain)))
+
+		# The clinic has two verified domains now, and still its 7 days: no second address either.
+		domains.recheck_verified()
+		almost = add_to_date(now_datetime(), days=-(domains.ONLY_DOMAIN_GRACE_DAYS - 1))
+		frappe.db.set_value(CLAIM, claim, "withdrawal_due_since", almost)
+		domains.recheck_verified()
+		self.assertEqual(sorted(self.verified_domains(company)), sorted([domain, subdomain]))
+
+		# the days are over: the same address is the clinic's only and primary one
+		over = add_to_date(now_datetime(), days=-(domains.ONLY_DOMAIN_GRACE_DAYS + 1))
+		frappe.db.set_value(CLAIM, claim, "withdrawal_due_since", over)
+		with domain_mail() as mail:
+			domains.recheck_verified()
+		self.assertEqual(self.verified_domains(company), [subdomain])
+		self.assertEqual(frappe.db.get_value("Clinic Domain", subdomain, "is_primary"), 1)
+		(notice,) = [m for m in mail if self.admin_a in m["to"]]
+		self.assertIn(f"https://{subdomain}", notice["message"])
+
+	def test_without_a_platform_domain_the_last_days_start_with_no_other_address(self):
+		domain, claim = self.only_domain("only-alone")
+		RECORDS.clear()
+		self.overdue(claim)
+		with patch.object(domains, "platform_domain", return_value=""), domain_mail() as mail:
+			domains.recheck_verified()
+		self.assertEqual(self.verified_domains(self.f.A.company), [domain])
+		self.assertTrue(frappe.db.get_value(CLAIM, claim, "withdrawal_due_since"))
+		(notice,) = [m for m in mail if self.admin_a in m["to"]]
+		self.assertNotIn("https://", notice["message"])
+
 	def test_an_only_domain_whose_dns_stays_unreachable_gets_the_same_grace_period(self):
 		domain, claim = self.only_domain("only-lame")
 		self.overdue(claim, unreachable=True)
@@ -498,6 +552,8 @@ class TestRecheck(DomainCase):
 		)
 		self.assertTrue(frappe.db.exists("Clinic Domain", domain))
 		self.assertIn(domain, domains.suspect_domains())  # its mail stays on hold: see the next test
+		# the platform address it was given on the first of those days stays, as a second address
+		self.assertEqual(len(self.verified_domains(self.f.A.company)), 2)
 
 	def test_an_only_domain_is_withdrawn_even_when_no_subdomain_can_be_given(self):
 		# No platform domain is configured: the clinic is left without an address (a Platform Admin
@@ -718,6 +774,27 @@ class TestRecheck(DomainCase):
 		self.assertEqual(kept, [])
 		self.assertEqual(doc.status, "Error")  # nothing left to send
 
+	def test_an_email_that_loses_some_of_its_recipients_says_which(self):
+		# Otherwise nothing shows why someone never got an email that the others received.
+		self.undo_afterwards()
+		domain = self.verified("partial")
+		RECORDS.clear()
+		domains.recheck_verified()
+
+		def queued(*recipients):
+			mail = {"doctype": "Email Queue", "sender": "noreply@platform.test", "message": "Synthetic"}
+			rows = [{"recipient": recipient} for recipient in recipients]
+			return frappe.get_doc({**mail, "recipients": rows}).insert(ignore_permissions=True)
+
+		doc = queued(f"reception@{domain}", "other@elsewhere.example", f"Dr X <x@mail.{domain}>")
+		self.assertEqual([row.recipient for row in doc.recipients], ["other@elsewhere.example"])
+		self.assertEqual(doc.status, "Not Sent")  # it still goes to the others
+		self.assertIn(f"reception@{domain}", doc.error)
+		self.assertIn(f"x@mail.{domain}", doc.error)
+		self.assertNotIn("other@elsewhere.example", doc.error)
+		self.assertEqual(frappe.db.get_value("Email Queue", doc.name, "error"), doc.error)  # kept with it
+		self.assertFalse(queued("other@elsewhere.example").error)  # nobody left out: no note
+
 	def test_no_sign_in_link_by_email_for_a_suspect_domain(self):
 		# Frappe's "Login with email link": the key in the email signs its user in on any host
 		# where they may sign in, with no password.
@@ -788,7 +865,7 @@ class TestRecheck(DomainCase):
 		self.undo_afterwards()
 		sid_hash = self.session_of(self.f.A.staff)
 		queued = len(frappe.db.after_commit)
-		domains._end_sessions([self.f.A.staff])
+		sessions.end_sessions([self.f.A.staff])
 		frappe.cache.hset("session", sid_hash, {"user": self.f.A.staff})  # the request in flight
 		after_commit = list(frappe.db.after_commit._functions)[queued:]
 		self.assertTrue(after_commit)
@@ -806,7 +883,7 @@ class TestRecheck(DomainCase):
 		frappe.cache.hset("session", other, {"user": self.f.B.staff})
 		self.addCleanup(frappe.cache.hdel, "session", other)
 		queued = len(frappe.db.after_commit)
-		domains._end_sessions([self.f.A.staff])
+		sessions.end_sessions([self.f.A.staff])
 		self.assertIsNone(frappe.cache.hget("session", cached_only))
 		self.assertIsNotNone(frappe.cache.hget("session", other))  # another clinic's user
 		frappe.cache.hset("session", cached_only, {"user": self.f.A.staff})  # written back meanwhile
@@ -1103,7 +1180,7 @@ class TestRecheck(DomainCase):
 		self.addCleanup(frappe.cache.execute_command, "HDEL", key, broken)
 		cached_only = hash_sid(frappe.generate_hash())
 		frappe.cache.hset("session", cached_only, {"user": self.f.A.staff})
-		domains._end_sessions([self.f.A.staff])
+		sessions.end_sessions([self.f.A.staff])
 		self.assertIsNone(frappe.cache.hget("session", cached_only))
 
 	def test_whatever_fails_in_the_cache_the_callback_after_the_commit_never_raises(self):
@@ -1111,22 +1188,47 @@ class TestRecheck(DomainCase):
 		# commit and drops the callbacks queued behind it.
 		self.undo_afterwards()
 		queued = len(frappe.db.after_commit)
-		domains._end_sessions([self.f.A.staff])
+		sessions.end_sessions([self.f.A.staff])
 		with patch.object(frappe.cache, "hdel", side_effect=RuntimeError("synthetic")):
 			self.run_after_commit(queued)
 
 	def test_the_cache_is_scanned_once_however_many_members_the_clinic_has(self):
 		# each scan reads every session of every clinic on the site
 		self.undo_afterwards()
-		sessions = [self.session_of(user) for user in (self.f.A.staff, self.f.A.client, self.admin_a)]
+		sids = [self.session_of(user) for user in (self.f.A.staff, self.f.A.client, self.admin_a)]
 		queued = len(frappe.db.after_commit)
-		scan = patch.object(domains, "_cached_sessions_of", wraps=domains._cached_sessions_of)
-		with patch.object(domains, "MEMBER_CHUNK", 1), scan as scanned:
+		scan = patch.object(sessions, "_cached_sessions_of", wraps=sessions._cached_sessions_of)
+		with patch.object(domains, "MEMBER_CHUNK", 1), patch.object(sessions, "CHUNK", 1), scan as scanned:
 			domains._end_access(self.f.A.company)
 			self.assertEqual(scanned.call_count, 1)
 			self.run_after_commit(queued)
 			self.assertEqual(scanned.call_count, 2)
-		self.assertFalse(any(self.has_session(sid) for sid in sessions))
+		self.assertFalse(any(self.has_session(sid) for sid in sids))
+
+	def test_sessions_are_deleted_a_chunk_of_users_at_a_time(self):
+		# a clinic can have thousands of members: not one statement (and one lock set) for them all
+		self.undo_afterwards()
+		users = [self.f.A.staff, self.f.A.client, self.admin_a, self.f.B.staff, self.admin_b]
+		sids = [self.session_of(user) for user in users]
+		with patch.object(sessions, "CHUNK", 2), patch.object(frappe.db, "sql", wraps=frappe.db.sql) as sql:
+			sessions.end_sessions(users)
+		deletes = [str(call.args[0]) for call in sql.call_args_list if call.args]
+		deletes = [query for query in deletes if query.lstrip().upper().startswith("DELETE")]
+		self.assertEqual(len([query for query in deletes if "Sessions" in query]), 3)  # 2 + 2 + 1 users
+		self.assertFalse(any(self.has_session(sid) for sid in sids))
+
+	def test_ending_a_clinics_access_stays_far_below_the_write_cap(self):
+		# Frappe refuses a transaction past MAX_WRITES_PER_TRANSACTION, which would fail the
+		# domain's check every day. Worst case here: every member has a session and an API key.
+		self.undo_afterwards()
+		members = [self.f.A.staff, self.f.A.client, self.admin_a]
+		for user in members:
+			self.session_of(user)
+			self.api_key_of(user)
+		before = frappe.db.transaction_writes
+		domains._end_access(self.f.A.company)
+		per_member = (frappe.db.transaction_writes - before) / len(members)
+		self.assertLess(per_member * 20_000, frappe.db.MAX_WRITES_PER_TRANSACTION, per_member)
 
 	def session_of(self, user) -> str:
 		"""A stored session of `user` (as frappe.sessions.Session.insert_session_record)."""
@@ -1163,7 +1265,15 @@ class TestRecheck(DomainCase):
 			self.api_key_of(user)
 		RECORDS.clear()
 		self.overdue(claim)
+		logged_out = {"operation": "Logout", "user": ["in", list(people)]}
+		earlier = frappe.get_all("Activity Log", filters=logged_out, pluck="name")
 		domains.recheck_verified()  # the first of the last days
+		# as when Frappe ends a session, each user it ended one for has a "logged out" row
+		rows = frappe.get_all("Activity Log", filters=logged_out, fields=["name", "user"])
+		self.assertEqual(
+			sorted(row.user for row in rows if row.name not in earlier),
+			sorted([self.f.A.staff, self.f.A.client]),
+		)
 		self.assertFalse(self.has_session(staff))
 		self.assertFalse(self.has_session(client))  # portal clients are members too
 		self.assertTrue(self.has_session(other))  # another clinic is untouched

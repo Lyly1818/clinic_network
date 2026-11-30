@@ -18,7 +18,8 @@ Internal to `clinic_network` (not part of `clinic_network.api`). Source spec: 3.
   only with an explicit `all=1` (no filter and no `all` is refused). It only queues
   `provisioning.release_held_job` (queue `long`), which releases them 50 per transaction. A signup
   that is no longer Held by then (retried, released, deleted), or whose release fails, is left alone
-  and counted; it never undoes the others. The caller gets a notification with both counts. Each
+  and counted; it never undoes the others. Only a failure is logged (Error Log): a signup that is
+  gone is not one, but a record missing while a signup is released is. The caller gets a notification with both counts. Each
   signup runs in `transaction.atomic()` (specs/002, D12), so a failed one also loses what it queued
   for the commit. A deadlock costs the chunk it happened in (logged; those signups stay Held) and
   the job goes on; if the transaction can't even be rolled back, the job ends. If the job is
@@ -205,15 +206,20 @@ clinic; pending claims expire after `domain_claim_days` (7).
 - **A clinic's only verified domain** (a clinic set up by hand, with no platform subdomain) that is
   due for withdrawal is kept 7 more days (`domains.ONLY_DOMAIN_GRACE_DAYS`,
   `Clinic Domain Claim.withdrawal_due_since`), not for ever: a lapsed domain can be registered by
-  someone else, who would then receive the clinic's logins. On the first of those days the Platform
-  Admins and the clinic's admins are told, the clinic by email too, with the record to publish. The
-  counts are not started again; only the record verifying again ends the 7 days. After them the
-  clinic gets a platform subdomain made from its name (same rules as a signup's address; a name
-  that is a reserved label or holds a brand name becomes `clinic-<random>`), which becomes its
-  primary domain, the domain is withdrawn, and the clinic's admins are emailed the new address.
-  With no platform domain configured the domain is withdrawn all the same and the Platform Admins
-  are told the clinic has no address. A lookup that fails (timeout) never withdraws a domain in
-  those days: only a definite "no record", or the 14 days without any answer.
+  someone else, who would then receive the clinic's logins. On the first of those days the clinic
+  gets a platform subdomain made from its name (same rules as a signup's address; a name that is a
+  reserved label or holds a brand name becomes `clinic-<random>`) as a second address: everyone
+  was just signed out (below), and this is where they can sign in again and where set-password
+  links can go, instead of the domain in doubt. The Platform Admins and the clinic's admins are
+  told, the clinic by email too, with the record to publish and the new address. The counts are
+  not started again; only the record verifying again ends the 7 days, and the clinic then keeps
+  both addresses. The 7 days run to their end although the clinic now has two verified domains.
+  After them the domain is withdrawn, that subdomain becomes the clinic's primary domain, and the
+  clinic's admins are emailed the address again. With no platform domain configured the clinic
+  gets no second address, the domain is withdrawn all the same (a subdomain is tried once more
+  then) and the Platform Admins are told the clinic has no address. A lookup that fails (timeout)
+  never withdraws a domain in those days: only a definite "no record", or the 14 days without any
+  answer.
 - **A domain that stops verifying may have changed hands, and its mail with it.** A
   set-password or sign-in link sent to a mailbox on it would work on any host where its user may
   sign in. So:
@@ -228,10 +234,12 @@ clinic; pending claims expire after `domain_claim_days` (7).
     addresses are changed or confirmed; nothing else lifts it. A domain that verifies when it is
     removed gets no hold.
   - **No email at all** goes to an address on a suspect domain or a subdomain of it, whatever
-    sends it: `Email Queue.before_insert` (`domains.hold_mail`) drops those recipients, and an
-    email left without any is kept as an error. This covers set-password and sign-in links,
-    one-time codes, notifications and reports, for users of any clinic. Emails queued before the
-    domain became suspect are not recalled.
+    sends it: `Email Queue.before_insert` (`domains.hold_mail`) drops those recipients and names
+    them in the email's `error` field, which the desk shows on the Email Queue record. An email
+    left without any recipient is kept as an error; one with recipients left goes to them (a
+    failed send later replaces the note with Frappe's own error). This covers set-password and
+    sign-in links, one-time codes, notifications and reports, for users of any clinic. Emails
+    queued before the domain became suspect are not recalled.
   - On top of that, for such a user (`passwords.held_domain`) no set-password link is made:
     Forgot Password answers as always and sends nothing; a caller that needs the link (an
     invitation's welcome email) gets an error; `activate`, and `staff.accept` behind it, answer
@@ -249,14 +257,20 @@ clinic; pending claims expire after `domain_claim_days` (7).
     their API keys are removed, their OAuth bearer tokens are revoked and their unused OAuth
     authorization codes invalidated: none is tied to a host, so one sent to whoever holds the
     domain would work on any address of the clinic. Members sign in again; integrations need new
-    keys. Sessions are deleted inside the transaction (Frappe's `clear_sessions` commits). Their
-    cache entries, and every cache entry of those users (a session can be in the cache only), are
-    removed then and again after the commit, so a request in flight can't put one back. The
-    deleted rows are what ends the sessions; the cache is best effort and never raises: the known
-    sessions are dropped first, then one scan (`HSCAN`, each entry unpickled on its own) per
-    clinic finds the others, and a cache that is down or an entry that can't be read is logged and
-    skipped (Frappe then reads sessions from the database, where they are gone). The withdrawal
-    of a second, non-primary domain signs nobody out.
+    keys. Sessions are ended by `clinic_network.sessions.end_sessions`, the one helper for it
+    (support access, staff deactivation and purge use it too), in one call for all the members:
+    the rows are deleted inside the transaction (Frappe's `clear_sessions` commits), 500 users
+    per statement, and each user who had a session gets Frappe's "logged out" Activity Log row.
+    Their cache entries, and every cache entry of those users (a session can be in the cache
+    only), are removed then and again after the commit, so a request in flight can't put one
+    back. The deleted rows are what ends the sessions; the cache is best effort and never raises,
+    whatever fails in it: the known sessions are dropped first, then one scan (`HSCAN`, each entry
+    unpickled on its own) per call finds the others, and a cache that is down or an entry that
+    can't be read is logged and skipped (Frappe then reads sessions from the database, where they
+    are gone). Ending a clinic's access costs at most about 5 writes per member (a member with a
+    session and an API key), against Frappe's cap of 200,000 writes per transaction: a clinic
+    would need some 40,000 such members to reach it. The withdrawal of a second, non-primary
+    domain signs nobody out.
   - The domain of an **Archived** clinic is withdrawn without the 7 more days, without a new
     platform subdomain and without email: nobody is left there.
   - A support grant (specs/008) can't be approved for a clinic without a platform subdomain: it
