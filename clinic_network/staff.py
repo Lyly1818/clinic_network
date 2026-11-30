@@ -732,6 +732,7 @@ def _send(doc, company: str, host: str) -> None:
 	sending = _mail_allowed(company, doc.email)  # first: nothing sent, nothing changes the link
 	token = None
 	if sending or doc.is_new():
+		# 256 bits
 		token = None if (held or _has_account(doc.email) or not sending) else secrets.token_urlsafe(32)
 		doc.update(
 			{
