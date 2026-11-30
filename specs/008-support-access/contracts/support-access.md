@@ -163,7 +163,7 @@ checks). Either way nothing is written. Reads work, including the desk's POST re
 ## Sign-ins end with the grant
 
 When an Approved grant ends (revoked, or expired by the hourly job), the support account's
-sessions are cleared (`frappe.sessions.clear_sessions(force=True)`) and its API key is removed, so
+sessions are ended and its API key is removed, so
 neither is valid again under a later grant; the platform issues a new key for the next one. An
 ending grant leaves them alone when the account already holds a later live grant.
 
@@ -172,6 +172,18 @@ grant ended survives that clear-out), and, when the account holds a grant that r
 marked yet, also removes its API key. It doesn't mark that grant: the hourly job does, logged as
 the system (`Administrator`) in that grant's own clinic's log, so one clinic's admin never appears
 in another clinic's log.
+
+All of this happens in the caller's transaction (`clinic_network.sessions.end_sessions`), never
+through `frappe.sessions.clear_sessions`, whose `delete_session` commits after each session: a
+failure later in `approve`, `revoke` or the expiry job rolls back the grant's change, its audit
+step, the session deletes and the key removal (`api_key` and the stored `api_secret`) together.
+The cached sessions are dropped at once and again after the commit, by row and by user (a session
+can be cached with no row). The sessions known by their rows are dropped first, on their own; the
+scan for the others (one per call, 1,000 keys per round trip) is a separate best-effort step, so a
+scan that fails or times out never leaves a known session cached (Frappe trusts the cache first). A
+cache that can't be reached is logged, not raised: deleting the rows is what ends the sessions. When the support user ends their own grant, their request doesn't write
+its session back after the response, and its cookies are cleared. `approve` registers its audit
+step before the session clear-out, so the step's after-commit callback runs first.
 
 ## Known limits
 
