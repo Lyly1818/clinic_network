@@ -270,7 +270,13 @@ def sweep_folders() -> None:
 			if _newest(entry.path) <= cutoff:
 				shutil.rmtree(entry.path, ignore_errors=True)
 			continue
-		for item in os.scandir(entry.path):
+		try:
+			with os.scandir(entry.path) as listing:
+				items = list(listing)
+		except FileNotFoundError:
+			# a running purge's remove_folder (it sets purged_on only when it ends)
+			continue
+		for item in items:
 			if not (item.is_file(follow_symlinks=False) and item.name.endswith(".zip")):
 				continue
 			try:
