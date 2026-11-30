@@ -14,7 +14,6 @@ import json
 import secrets
 
 import frappe
-import frappe.sessions
 from frappe import _
 from frappe.permissions import AUTOMATIC_ROLES
 from frappe.utils import (
@@ -28,7 +27,7 @@ from frappe.utils import (
 	validate_email_address,
 )
 
-from clinic_network import api, audit, domains, lifecycle, provisioning, support_access, tenancy
+from clinic_network import api, audit, domains, lifecycle, provisioning, sessions, support_access, tenancy
 
 INVITE = "Clinic Staff Invite"
 PENDING, ACCEPTED, REVOKED, EXPIRED = "Pending", "Accepted", "Revoked", "Expired"
@@ -518,10 +517,11 @@ def _unshare_account(user: str) -> None:
 
 
 def _end_sessions(user: str) -> None:
-	"""Now, and again once the change commits: until then another connection can still load a
-	session from the database. Requests in between are refused by check_request."""
-	frappe.sessions.clear_sessions(user=user, force=True)
-	frappe.db.after_commit.add(lambda: frappe.sessions.clear_sessions(user=user, force=True))
+	"""Inside the deactivation's transaction (sessions.end_sessions: not Frappe's clear_sessions, which
+	commits after each session it deletes, so a later failure would roll back only part of the
+	deactivation). The cached sessions are dropped now and again after the commit; requests in between
+	are refused by check_request."""
+	sessions.end_sessions([user], reason="Deactivated by a clinic admin")
 
 
 # --- accepting: provisioning's activation link --------------------------------------------------

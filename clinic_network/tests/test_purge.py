@@ -11,7 +11,6 @@ real rollback, and the audit log kept (decision D5).
 import hashlib
 import json
 import os
-import unittest
 from unittest.mock import patch
 
 import frappe
