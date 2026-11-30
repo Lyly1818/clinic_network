@@ -57,8 +57,11 @@ def before_validate(doc, method=None) -> None:
 		_refuse(doc, "thumbnail_url")
 	# upstream deletes the stored file when no other row has the row's content_hash. Its own
 	# rewrite in place (optimize_file) changes the hash to that of the bytes now at the row's URL.
+	# Never together with a private/public move: the file is still in the old folder.
 	content_hash = doc.get("content_hash") or None
-	if (before.content_hash or None) != content_hash and content_hash != _stored_md5(doc):
+	if (before.content_hash or None) != content_hash and (
+		bool(before.is_private) != bool(doc.is_private) or content_hash != _stored_md5(doc)
+	):
 		_refuse(doc, "content_hash")
 	# upstream's private/public move rewrites every row with the same content_hash
 	# (update_existing_file_docs): never another clinic's. scope.ClinicFileMixin keeps a clinic
@@ -112,10 +115,15 @@ def _name(url: str, prefix: str) -> str | None:
 
 def _stored_path(doc) -> str | None:
 	"""Where the row's file is stored, if file_url is the canonical URL of the row's folder
-	(`/private/files/<name>` when private, `/files/<name>` when public)."""
+	(`/private/files/<name>` when private, `/files/<name>` when public) and names a file directly
+	in it (not a symlink out of it)."""
 	private = bool(doc.is_private)
 	name = _name(doc.get("file_url") or "", "/private/files/" if private else "/files/")
-	return frappe.get_site_path("private" if private else "public", "files", name) if name else None
+	if not name:
+		return None
+	folder = os.path.realpath(frappe.get_site_path("private" if private else "public", "files"))
+	path = os.path.realpath(os.path.join(folder, name))
+	return path if os.path.dirname(path) == folder else None
 
 
 def _stored_md5(doc) -> str | None:

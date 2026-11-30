@@ -198,6 +198,38 @@ class TestFileGuard(IntegrationTestCase):
 		)
 		self.assertTrue(self.b_exists())
 
+	def test_a_content_hash_change_with_a_private_public_move_is_refused(self):
+		# the file is still in the old folder while the save runs: the new hash can't be checked
+		key = frappe.generate_hash(length=8)
+		with set_user(self.f.A.staff):
+			name = attach(None, None, f"move-{key}.txt", f"synthetic move {key}".encode())
+		row = frappe.db.get_value("File", name, ["content_hash", "file_url"], as_dict=True)
+		frappe.db.set_value("File", name, "content_hash", "0" * 32, update_modified=False)  # stale
+		with set_user(self.f.A.staff), self.assertRaises(frappe.ValidationError):
+			frappe.client.set_value("File", name, {"content_hash": row.content_hash, "is_private": 0})
+		self.assertEqual(frappe.db.get_value("File", name, ["is_private", "file_url"]), (1, row.file_url))
+
+	def test_a_symlink_in_the_files_folder_isnt_the_rows_own(self):
+		# an operator's link to a file elsewhere: never hashed, never deleted as the row's file
+		key = frappe.generate_hash(length=8)
+		target = frappe.get_site_path("private", f"outside-{key}.txt")
+		with open(target, "wb") as f:
+			f.write(f"synthetic outside {key}".encode())
+		link = frappe.get_site_path("private", "files", f"link-{key}.txt")
+		os.symlink(os.path.realpath(target), link)
+		self.addCleanup(lambda: [os.remove(p) for p in (link, target) if os.path.lexists(p)])
+		name = self.own()
+		frappe.db.set_value(
+			"File",
+			name,
+			{"file_url": f"/private/files/link-{key}.txt", "content_hash": file_guard._md5(target)},
+			update_modified=False,
+		)  # planted
+		self.assertIsNone(file_guard._stored_path(frappe.get_doc("File", name)))
+		deleted(name, self.f.A.staff)
+		self.assertTrue(os.path.lexists(link))
+		self.assertTrue(os.path.exists(target))
+
 	def test_rows_changed_before_the_guard_are_harmless(self):
 		# as an update before this fix would have left them (db_set skips every check)
 		planted = (

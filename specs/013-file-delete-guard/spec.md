@@ -33,7 +33,8 @@ touches another's data). Found while reviewing PR 15 (per-clinic export and purg
      was deleted, upstream would delete that content. The exception is upstream's own rewrite in
      place (`optimize_file`, which recomputes the hash and saves). Optimizing an image another
      row shares writes a new file under a new name, so its `file_url` changes and it stays
-     refused.
+     refused. A hash change in the same save as a private/public move is refused: the file is
+     still in the old folder, so the new hash can't be checked.
    - The private/public toggle is refused when another clinic's row has the same content.
      Upstream's move (`update_existing_file_docs`) rewrites every row with that hash, so A's
      toggle would make B's file public. Only a move that will happen counts: a file on a clinic
@@ -48,12 +49,16 @@ touches another's data). Found while reviewing PR 15 (per-clinic export and purg
    reads the same document. It clears any URL that isn't the row's own stored file, so upstream
    deletes nothing for it:
    - `file_url` is the row's own when it's the canonical URL of its folder (`/private/files/<name>`
-     when private, `/files/<name>` when public). When the row has a `content_hash`, the stored
-     content must also match it, because upstream deletes `file_url` only in that case.
+     when private, `/files/<name>` when public) and names a file directly in that folder (a
+     symlink out of it isn't the row's own, nor hashed). When the row has a `content_hash`, the
+     stored content must also match it, because upstream deletes `file_url` only in that case.
    - `thumbnail_url` is the row's own only when it's exactly `<the file's name without its
      extension>_small.<its extension>` in a files folder, as `File.make_thumbnail` names it with
      its default suffix. A file name without an extension gets the extension upstream detects. Any
-     other thumbnail is left on disk: at worst an orphan, never another file deleted.
+     other thumbnail is left on disk: at worst an orphan, never another file deleted. For a local
+     file upstream keeps the extension as written (`photo.JPG` gets `photo_small.JPG`); one it
+     takes from elsewhere (a web image's Content-Type) may not match, and that thumbnail stays on
+     disk, the safe direction.
    - This also makes rows changed before the fix harmless, so no patch is needed.
 
 ## Tests (`tests/test_file_guard.py`, acting as a Clinic A staff member)

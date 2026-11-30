@@ -9,6 +9,7 @@ import contextlib
 import csv
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -272,8 +273,11 @@ def sweep_folders() -> None:
 		for item in os.scandir(entry.path):
 			if not (item.is_file(follow_symlinks=False) and item.name.endswith(".zip")):
 				continue
-			if item.stat(follow_symlinks=False).st_mtime > cutoff:
-				continue
+			try:
+				if item.stat(follow_symlinks=False).st_mtime > cutoff:
+					continue
+			except FileNotFoundError:
+				continue  # removed after the scan listed it
 			row = frappe.db.get_value(
 				EXPORT, item.name[:-4], ["status", "company"], as_dict=True, for_update=True
 			)
@@ -283,8 +287,12 @@ def sweep_folders() -> None:
 
 
 def _newest(folder: str) -> float:
-	"""The latest modification time in a folder, itself included."""
-	times = [os.stat(folder, follow_symlinks=False).st_mtime]
+	"""The latest modification time in a folder, itself included. A folder removed meanwhile (a
+	purge's remove_folder) counts as new: there is nothing left to sweep."""
+	try:
+		times = [os.stat(folder, follow_symlinks=False).st_mtime]
+	except FileNotFoundError:
+		return math.inf
 	for current, dirs, names in os.walk(folder):
 		for n in dirs + names:
 			with contextlib.suppress(FileNotFoundError):  # removed meanwhile
