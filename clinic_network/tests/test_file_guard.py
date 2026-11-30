@@ -8,6 +8,7 @@ save path and check that Clinic B's stored file survives.
 
 import io
 import os
+from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -204,10 +205,21 @@ class TestFileGuard(IntegrationTestCase):
 		with set_user(self.f.A.staff):
 			name = attach(None, None, f"move-{key}.txt", f"synthetic move {key}".encode())
 		row = frappe.db.get_value("File", name, ["content_hash", "file_url"], as_dict=True)
-		frappe.db.set_value("File", name, "content_hash", "0" * 32, update_modified=False)  # stale
-		with set_user(self.f.A.staff), self.assertRaises(frappe.ValidationError):
-			frappe.client.set_value("File", name, {"content_hash": row.content_hash, "is_private": 0})
-		self.assertEqual(frappe.db.get_value("File", name, ["is_private", "file_url"]), (1, row.file_url))
+		sent = "1" * 32
+		# Refused even where the hash would check out. Today the URL can't change, so after a move
+		# it never names a file in the new folder and any hash fails the check anyway; this refusal
+		# doesn't depend on that.
+		with (
+			set_user(self.f.A.staff),
+			patch.object(file_guard, "_stored_md5", return_value=sent),
+			self.assertRaises(frappe.ValidationError),
+		):
+			frappe.client.set_value("File", name, {"content_hash": sent, "is_private": 0})
+		self.assertEqual(
+			frappe.db.get_value("File", name, ["is_private", "file_url", "content_hash"]),
+			(1, row.file_url, row.content_hash),
+		)
+		self.assertTrue(os.path.exists(frappe.get_site_path(row.file_url.strip("/"))))  # not moved
 
 	def test_a_symlink_in_the_files_folder_isnt_the_rows_own(self):
 		# an operator's link to a file elsewhere: never hashed, never deleted as the row's file

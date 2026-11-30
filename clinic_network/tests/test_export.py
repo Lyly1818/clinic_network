@@ -589,7 +589,7 @@ class TestStaleExports(ExportTestCase):
 			def stat(self, follow_symlinks=True):
 				raise FileNotFoundError(self.path)
 
-		class Listing(list):  # os.walk and shutil.rmtree use os.scandir as a context manager
+		class Listing(list):  # os.walk uses os.scandir as a context manager
 			def __enter__(self):
 				return self
 
@@ -597,10 +597,11 @@ class TestStaleExports(ExportTestCase):
 				return False
 
 		def scandir(path="."):
+			# shutil.rmtree passes a file descriptor (an int): every other folder gets the real listing
+			if not isinstance(path, str) or os.path.realpath(path) != os.path.realpath(folder):
+				return real_scandir(path)
 			with real_scandir(path) as listed:
 				entries = list(listed)
-			if os.path.realpath(path) != os.path.realpath(folder):
-				return Listing(entries)
 			first = [Removed(e) for e in entries if e.path == gone]
 			return Listing(first + [e for e in entries if e.path != gone])  # the removed one first
 
