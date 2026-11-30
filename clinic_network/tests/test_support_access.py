@@ -617,19 +617,26 @@ class TestSignInsEndInOneTransaction(SupportAccessCase):
 		frappe.cache.hdel("session", sid_hash)
 
 	def test_a_cache_outage_doesnt_stop_a_revocation(self):
-		"""The rows are what end the sessions; a cache that can't be reached is logged, not raised."""
+		"""The rows are what end the sessions; a scan of the cache that fails is logged, not raised,
+		and the sessions already known by their rows still leave the cache: Frappe trusts the cache
+		first, so a cached copy would keep the session alive into the next grant."""
 		import redis
 
 		grant = self.live_grant("A")
 		self.signed_in_twice()
+		table = frappe.qb.DocType("Sessions")
+		stored = frappe.qb.from_(table).select(table.sid).where(table.user == self.support).run(pluck=True)
 		cache_class = type(frappe.cache)
 		down = redis.exceptions.ConnectionError("synthetic outage")
-		with patch.object(cache_class, "hscan_iter", side_effect=down):
+		with patch.object(cache_class, "hscan_iter", side_effect=down):  # every scan fails, the next too
 			response = self.as_(self.admin["A"], "post", M + "revoke", self.own["A"], json={"grant": grant})
-		self.assertEqual(response.status_code, 200, response.data)
-		self.assertEqual(self.status_of(grant), "Revoked")
-		self.assertEqual(self.session_rows(), 0)
-		self.assertFalse(self.is_support(self.whoami(SUBDOMAIN["A"], headers=self.cookie)))
+			self.assertEqual(response.status_code, 200, response.data)
+			self.assertEqual(self.status_of(grant), "Revoked")
+			self.assertEqual(self.session_rows(), 0)
+			for sid_hash in stored:
+				self.assertIsNone(frappe.cache.hget("session", sid_hash))
+			self.live_grant("A")
+			self.assertFalse(self.is_support(self.whoami(SUBDOMAIN["A"], headers=self.cookie)))
 		ended = [r.reason for r in TestAudit.rows(self, grant, prefix="Support access ended")]
 		self.assertEqual(len(ended), 1, ended)
 

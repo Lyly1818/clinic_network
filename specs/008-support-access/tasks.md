@@ -109,6 +109,14 @@ description: "Task list for Support Access Grants (Wave 2, batch B3)"
 - [X] T033 `hscan_iter` instead of `hgetall`, one `hdel`; the "logged out" row only for users who
   had a session, with the caller's reason; main (8152764, #20 and #21) merged
 
+## Phase 13: Review of #22 (head fb10428)
+
+- [X] T034 R3: the sessions known by their rows leave the cache even when the scan fails (their own
+  `hdel` first, the scan after it, best effort); test first: with every scan failing, each ended
+  session is gone from the cache and a new grant doesn't revive the old cookie
+- [X] T035 the scan asks for 1,000 keys per round trip, once per call; main (8c0a856, #15, #17 and
+  #18) merged
+
 ## Phase 9: Fourth independent review (head 0f24118)
 
 - [X] T026 R-A: the print/export filter checks what Frappe will dispatch (its API URL map, the

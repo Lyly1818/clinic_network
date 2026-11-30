@@ -10,6 +10,7 @@ revocation whose API key survives, half a domain withdrawal).
 - drops their cached sessions now, again after the commit, and by user as well as by row: a session
   can be in the cache with no row (Frappe's after-response `Session.update` re-caches a session whose
   row is gone; see the next point), and the cache is what Frappe trusts first;
+- scans the session cache once per call: pass all the users at once (a clinic's members in one call);
 - when the current request's own user is among them, stops this request from writing its session
   back after the response (`frappe.local.session_obj`) and clears its cookies.
 """
@@ -21,6 +22,7 @@ import redis
 from frappe.core.doctype.activity_log.feed import logout_feed
 
 REASON = "Force Logged out by the user"
+SCAN_COUNT = 1000  # keys per round trip; Redis's default (10) means a round trip per 10 sessions
 
 
 def end_sessions(users: list[str] | tuple[str, ...], reason: str = REASON) -> None:
@@ -40,23 +42,35 @@ def end_sessions(users: list[str] | tuple[str, ...], reason: str = REASON) -> No
 	def drop_cached() -> None:
 		# The rows are gone, which is what ends the sessions (a missing row is never read back into
 		# the cache); dropping cached copies only makes it immediate. A cache outage must not undo
-		# the end, nor stop the other after-commit callbacks.
+		# the end, nor stop the other after-commit callbacks. The sessions known by their rows are
+		# dropped first, on their own: a scan that fails (an outage, or a timeout on a large hash)
+		# must not leave them in the cache, which Frappe trusts first.
+		_drop(stored)
 		try:
-			keys = set(stored) | set(_cached_sessions_of(users))
-			if keys:
-				frappe.cache.hdel("session", list(keys))
+			found = set(_cached_sessions_of(users)) - set(stored)
 		except redis.exceptions.RedisError:
-			frappe.logger("clinic_network").warning("Session cache not cleared", exc_info=True)
+			frappe.logger("clinic_network").warning("Session cache not scanned", exc_info=True)
+			return
+		_drop(found)
 
 	drop_cached()
 	frappe.db.after_commit.add(drop_cached)
+
+
+def _drop(keys) -> None:
+	if not keys:
+		return
+	try:
+		frappe.cache.hdel("session", list(keys))
+	except redis.exceptions.RedisError:
+		frappe.logger("clinic_network").warning("Session cache not cleared", exc_info=True)
 
 
 def _cached_sessions_of(users: set[str]) -> list[str]:
 	"""Session cache keys of `users`, found by scanning the cache (a session can be cached with no
 	row). Keys as str: Frappe's in-process copy of the hash is keyed by str."""
 	keys = []
-	for key, raw in frappe.cache.hscan_iter(frappe.cache.make_key("session")):
+	for key, raw in frappe.cache.hscan_iter(frappe.cache.make_key("session"), count=SCAN_COUNT):
 		try:
 			data = pickle.loads(raw)
 		except Exception:
