@@ -134,8 +134,10 @@ def account(company):
 
 
 def new_account(company, status=None):
-	"""A fresh Clinic Account for `company`. Test set-up only: removes the previous one directly."""
+	"""A fresh Clinic Account for `company`. Test set-up only: removes the previous one directly,
+	with the exports a cancellation queued (TestConcurrency commits them)."""
 	frappe.db.delete("Clinic Lifecycle Event", {"company": company})
+	frappe.db.delete("Clinic Data Export", {"company": company})
 	frappe.db.delete("Clinic Account", {"company": company})
 	frappe.clear_document_cache("Clinic Account", company)
 	tenancy.clear_membership_cache()
@@ -399,6 +401,7 @@ class TestConcurrency(IntegrationTestCase):
 		with self.primary_connection():
 			frappe.db.rollback()
 		frappe.db.delete("Clinic Lifecycle Event", {"company": self.company})
+		frappe.db.delete("Clinic Data Export", {"company": self.company})  # queued by a committed cancel
 		frappe.db.delete("Clinic Account", {"company": self.company})
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit -- undo the committed set-up
 		frappe.clear_document_cache("Clinic Account", self.company)
