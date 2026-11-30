@@ -28,10 +28,18 @@ description: "Task list for the child-row ownership guard (mental_health PR 9 re
 
 ## Phase 3: Checks
 
-- [ ] T012 Full app suite on the local bench (`-p lumen-cn-child-row-guard`), ruff, import-linter, Semgrep
-- [ ] T013 CI green (app suite and Marley regression)
-- [ ] T014 Hand-over note for mental_health (shared notes folder)
+- [X] T012 Full app suite on the local bench (`-p lumen-cn-child-row-guard`), ruff, import-linter, Semgrep (808 of 810; the 2 errors were Frappe's user-creation throttle after repeated local runs, not the guard)
+- [X] T013 CI green (app suite and Marley regression) on 4199aa8
+- [X] T014 Hand-over note for mental_health (shared notes folder, `025-child-row-guard.md`)
 
 ## Phase 4: CI finding (Marley regression on 393ca0b)
 
 - [X] T015 The first rule ("must be a stored row of this document") refused Marley's Fee Validity save after its own `frappe.db.delete` of a row (4 Marley tests). Narrowed to "not stored under another parent, parenttype or parentfield"; test for the delete-underneath pattern added
+
+## Phase 5: Review follow-up (PR 32 review, R1 and L1-L3)
+
+- [X] T016 [US1] Update after submit: a submitted Patient Encounter drops its diagnosis row and takes another submitted encounter's row with its stored values → refused; the row unchanged
+- [X] T017 [US1] Submit: a draft carrying Clinic B's row is submitted, directly and through `run_doc_method(method="submit", docs=...)` → refused; the row unchanged, the draft still a draft
+- [X] T018 [US1] Cancel: a submitted encounter carrying Clinic B's row is cancelled, directly and through `run_doc_method(method="cancel", docs=...)` → refused; the row unchanged, the encounter still submitted
+- [X] T019 Each of T016-T018 fails with only its own hook entry removed (local bench)
+- [X] T020 Corrected: not every child row name is a random hash (L1), why `ignore_validate` can't come from a request (L2), hooks that run after the guard (L3)
