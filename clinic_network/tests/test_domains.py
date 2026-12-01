@@ -56,6 +56,17 @@ def own_domain(label: str) -> str:
 	return f"{label}-{frappe.generate_hash(length=6).lower()}.example"
 
 
+@contextmanager
+def archived(company: str):
+	"""`company` is Archived (purged, or about to be); every other clinic is as it is."""
+	real = lifecycle.status_of
+	status = patch.object(
+		lifecycle, "status_of", side_effect=lambda c: lifecycle.ARCHIVED if c == company else real(c)
+	)
+	with status:
+		yield
+
+
 class DomainCase(IntegrationTestCase):
 	@classmethod
 	def setUpClass(cls):
@@ -232,6 +243,37 @@ class TestVerification(DomainCase):
 		self.assertEqual(frappe.db.get_value("Clinic Domain", domain, "dns_verified"), 1)
 		self.assertFalse(frappe.db.exists("Clinic Domain", other))
 		self.assertTrue(frappe.db.get_value(CLAIM, {"domain": other}, "last_checked_on"))
+
+	def test_a_pending_claim_of_an_archived_clinic_never_verifies(self):
+		# Archived is final (purged, or about to be). A claim that verified would give the clinic a
+		# host again, after the purge too. Nothing is looked up; the claim expires like any other.
+		a = self.f.A.company
+		domain = own_domain("archived-claim")
+		self.add(self.admin_a, domain)
+		self.publish(domain, a)
+		claim = frappe.db.get_value(CLAIM, {"domain": domain}, "name")
+		with (
+			archived(a),
+			patch("frappe.enqueue") as enqueue,
+			patch.object(domains, "txt_records", side_effect=fake_txt) as lookup,
+		):
+			self.assertFalse(domains.verify_claim(frappe.get_doc(CLAIM, claim)))
+			domains.verify_pending()  # the hourly job
+			lookup.assert_not_called()
+			self.assertFalse(frappe.db.exists("Clinic Domain", domain))
+			self.assertIsNone(tenancy.clinic_for_host(domain))
+			self.assertEqual(frappe.db.get_value(CLAIM, claim, "status"), "Pending")
+			enqueue.assert_not_called()  # no certificate request
+			self.assertFalse(frappe.db.exists("Error Log", {"reference_name": claim}))
+			frappe.db.set_value(CLAIM, claim, "creation", add_days(now_datetime(), -8), update_modified=False)
+			domains.verify_pending()
+		self.assertFalse(frappe.db.exists(CLAIM, claim))
+		# another clinic's claim on the same domain verifies as before
+		self.add(self.admin_b, domain)
+		self.publish(domain, self.f.B.company)
+		with archived(a):
+			self.check(self.admin_b, domain)
+		self.assertEqual(tenancy.clinic_for_host(domain), self.f.B.company)
 
 	def test_hourly_job_stops_at_its_time_budget(self):
 		self.add(self.admin_a, own_domain("budget"))
@@ -805,6 +847,25 @@ class TestRecheck(DomainCase):
 		self.assertTrue(any("on hold" in subject for subject in self.notices(self.f.platform, failing)))
 		RECORDS.update(saved)
 
+	def test_a_domain_that_leaves_without_a_claim_is_held_unless_it_verifies(self):
+		# domains.hold_unless_verifying: for a verified domain that leaves its clinic with no claim
+		# to delete (the purge of a clinic whose domain was verified by hand). The rule is
+		# hold_on_removal's: no hold only if the clinic's record is published at that moment.
+		a = self.f.A.company
+		published, missing, silent = own_domain("published"), own_domain("missing"), own_domain("silent")
+		self.publish(published, a)
+		self.publish(missing, self.f.B.company)  # another clinic's record proves nothing
+		for domain in (published, missing, missing):  # twice: one hold, one notice
+			domains.hold_unless_verifying(domain, a)
+		with patch.object(domains, "txt_records", side_effect=domains_unreachable):
+			domains.hold_unless_verifying(silent, a)  # no answer is no proof either
+		self.assertFalse(frappe.db.exists(HOLD, published))
+		for domain in (missing, silent):
+			self.assertEqual(frappe.db.get_value(HOLD, domain, "company"), a, domain)
+			self.assertEqual(len(self.notices(self.f.platform, domain)), 1, domain)
+		self.assertLessEqual({missing, silent}, domains.suspect_domains())
+		self.assertNotIn(published, domains.suspect_domains())
+
 	def test_deleting_a_failing_claim_in_the_desk_keeps_the_hold(self):
 		self.undo_afterwards()
 		domain = self.verified("desk")
@@ -1217,9 +1278,15 @@ class TestRecheck(DomainCase):
 		domain, claim = self.only_domain("archived")
 		RECORDS.clear()
 		self.overdue(claim)
+		# A second domain, verified and without a claim: a row from before Clinic Domain refused a
+		# new or newly verified one for an Archived clinic (validate_clinic_domain).
+		other = own_domain("by-hand")
+		unverified = {"doctype": "Clinic Domain", "domain": other, "company": self.f.A.company}
+		frappe.get_doc(unverified).insert()
+		frappe.db.set_value("Clinic Domain", other, "dns_verified", 1)
 		with patch.object(lifecycle, "status_of", return_value=lifecycle.ARCHIVED), domain_mail() as mail:
-			other, no_claim, _mail = self.by_hand()
-			self.assertIsNone(no_claim)
+			frappe.get_doc("Clinic Domain", other).save()  # a later save, or the backfill patch
+			self.assertFalse(frappe.db.exists(CLAIM, {"domain": other}))
 			frappe.db.set_value("Clinic Domain", other, "dns_verified", 0)
 			domains.recheck_verified()
 		self.assertFalse(frappe.db.exists("Clinic Domain", domain))  # withdrawn, without more days
@@ -1521,10 +1588,38 @@ class TestCertificates(DomainCase):
 
 
 class TestClinicDomainGuards(DomainCase):
-	def insert(self, domain, company=None):
+	def insert(self, domain, company=None, **values):
 		return frappe.get_doc(
-			{"doctype": "Clinic Domain", "domain": domain, "company": company or self.f.A.company}
+			{"doctype": "Clinic Domain", "domain": domain, "company": company or self.f.A.company, **values}
 		).insert()
+
+	def test_an_archived_clinic_gets_no_verified_domain_from_anyone(self):
+		# Archived is final (purged, or about to be): nothing gives the clinic a host again, a
+		# Platform Admin in the desk included. An unverified row resolves to nothing: the purge
+		# keeps the clinic's platform address that way, and a move of the platform domain inserts it.
+		a = self.f.A.company
+		kept = self.insert(own_domain("kept"))  # unverified, from before
+		label = f"late-{frappe.generate_hash(length=6).lower()}"
+		late = (own_domain("late"), f"{label}.{PLATFORM_DOMAIN}")
+		with archived(a), set_user(self.f.platform):
+			for domain in late:
+				with self.subTest(domain=domain), self.assertRaisesRegex(frappe.ValidationError, "archived"):
+					self.insert(domain, dns_verified=1)
+				self.assertFalse(frappe.db.exists("Clinic Domain", domain))
+			for name in (kept.name, self.insert(late[1]).name):  # the second: a moved platform address
+				doc = frappe.get_doc("Clinic Domain", name)
+				doc.dns_verified = 1
+				with self.subTest(verifies=name), self.assertRaisesRegex(frappe.ValidationError, "archived"):
+					doc.save()
+				doc.reload()
+				doc.tls_status = domains.TLS_FAILED
+				doc.save()  # any other change
+			theirs = self.insert(own_domain("another-clinic"), self.f.B.company, dns_verified=1)
+		tenancy.clear_domain_cache()
+		for host in (kept.name, late[1]):
+			self.assertIsNone(tenancy.clinic_for_host(host), host)
+		self.assertFalse(frappe.db.exists(CLAIM, {"company": a, "domain": ["in", [kept.name, *late]]}))
+		self.assertEqual(tenancy.clinic_for_host(theirs.name), self.f.B.company)
 
 	def test_company_cannot_change(self):
 		doc = self.insert(own_domain("move"))

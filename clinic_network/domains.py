@@ -164,6 +164,12 @@ def validate_clinic_domain(doc) -> None:
 	if not doc.is_new() and doc.has_value_changed("domain"):
 		# hosts resolve by this field: an edit would skip the checks above, made on insert
 		frappe.throw(_("A domain can't be renamed. Remove it and add the new one."))
+	# Archived is final (purged, or about to be): nothing gives the clinic a host again, so none of
+	# its domains is created verified or becomes verified. An unverified one resolves to nothing:
+	# the purge keeps its platform address that way, and a move of the platform domain inserts it.
+	gains_a_host = doc.dns_verified and (doc.is_new() or doc.has_value_changed("dns_verified"))
+	if gains_a_host and lifecycle.status_of(doc.company) == lifecycle.ARCHIVED:
+		frappe.throw(_("{0} is archived: it can't be given a verified domain.").format(doc.company))
 
 
 # --- verification tokens and DNS -------------------------------------------------------------------
@@ -210,9 +216,15 @@ def _record_published(company: str, domain: str) -> bool:
 
 def verify_claim(claim) -> bool:
 	"""Check a pending claim's TXT record. The first clinic to verify gets the Clinic Domain; the
-	other clinics' pending claims on it are removed."""
+	other clinics' pending claims on it are removed.
+
+	Never for an Archived clinic: Archived is final (purged, or about to be), and a claim that
+	verified would give the clinic a host again. Nothing is looked up; the claim expires like any
+	pending one (`verify_pending`)."""
 	if claim.status == CLAIM_VERIFIED:
 		return True
+	if lifecycle.status_of(claim.company) == lifecycle.ARCHIVED:
+		return False
 	claim.last_checked_on = now_datetime()
 	try:
 		published = _record_published(claim.company, claim.domain)
@@ -852,13 +864,23 @@ def hold_on_removal(claim) -> None:
 		return
 	# (also for a domain created by hand that is removed during its notice period: it never showed
 	# a record, so nothing says whose it is now)
-	if not _failing(claim):
-		try:
-			if _record_published(claim.company, claim.domain):
-				return
-		except DnsLookupFailed:
-			pass  # no answer is no proof either
-	_hold_set_password_links(claim.domain, claim.company)
+	if _failing(claim):
+		_hold_set_password_links(claim.domain, claim.company)
+	else:
+		hold_unless_verifying(claim.domain, claim.company)
+
+
+def hold_unless_verifying(domain: str, company: str) -> None:
+	"""A verified domain is leaving `company`: its mail goes on hold (a Clinic Reset Hold) unless
+	the clinic's verification record is published at this moment. For `hold_on_removal`, and for a
+	verified domain that has no claim to delete (the purge of a clinic whose domain was verified
+	by hand)."""
+	try:
+		if _record_published(company, domain):
+			return
+	except DnsLookupFailed:
+		pass  # no answer is no proof either
+	_hold_set_password_links(domain, company)
 
 
 def hold_mail(doc, method=None) -> None:

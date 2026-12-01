@@ -185,7 +185,12 @@ clinic; pending claims expire after `domain_claim_days` (7).
   (`domains.ensure_claim`) for new ones, the patch `v2_0.claims_for_hand_created_domains` for
   existing ones. From then on the daily check, the suspect state, the mail hold, the withdrawal
   and the end of sessions apply to it as to any claimed domain. Platform subdomains get no claim,
-  nor do the domains of an Archived clinic (nobody is left there to publish a record).
+  nor do the domains of an Archived clinic (nobody is left there to publish a record): the purge
+  removes that clinic's addresses (specs/006-export-purge, contract Purge step 7, decision D10).
+  Archived is final, so nothing gives such a clinic a host again: `domains.verify_claim` verifies
+  no claim of an Archived clinic (the claim expires), and `domains.validate_clinic_domain`
+  refuses, for every user, a Clinic Domain of an Archived clinic that is created verified or
+  becomes verified.
   - A **Pending claim** the clinic already has on that domain (it added the domain and could not
     publish the record) becomes this Verified claim; other clinics' Pending claims on the domain
     are removed, as when a claim verifies. Left Pending, it could never verify (the domain is
@@ -369,7 +374,10 @@ answers differently for missing, disabled and assigned users).
   3. For each `<label>.<old domain>`: insert the Clinic Domain `<label>.<new domain>` (verified,
      TLS Active), delete the old one, then make the new one primary if the old one was. Never
      save an old subdomain in between: under the new setting a save takes it for the clinic's own
-     domain and gives it a claim and a notice period.
+     domain and gives it a claim and a notice period. An Archived clinic's subdomain is
+     inserted unverified, whether the clinic is purged yet or not: a verified one is refused
+     (`domains.validate_clinic_domain`), and the purge would leave it unverified anyway, so its
+     label stays taken (specs/006 decision D10).
   4. Commit. Everyone signs in again on the new address (cookies belong to a host). Links sent
      before the move point at the old host, where they are refused: send activation links again
      (`provisioning.resend_activation`, a Platform Admin), and have each clinic's admin send its

@@ -127,6 +127,13 @@ unchanged and nothing of A remains.
    and finishes; nothing is deleted twice or missed.
 5. **Given** a purge run, **Then** a Clinic Purge Log (platform scope, not purged) records when it
    ran, its counts per DocType (no record names) and any failure.
+6. **Given** an Archived clinic A with a platform subdomain and domains of its own (one created by
+   hand, which has no claim and is never re-checked), **When** A is purged, **Then** none of those
+   hosts resolves to A, A has no domain claim left, and every other clinic's domains, claims and
+   mail holds are unchanged (D10).
+7. **Given** the Clinic Signup that made clinic A, **When** A is purged, **Then** the row is kept
+   with its address and the signer's name, email and postal address, its `request_ip` is empty,
+   and every other clinic's signup is unchanged (D11).
 
 ### Edge Cases
 
@@ -225,5 +232,42 @@ unchanged and nothing of A remains.
 - **D8 Early purge at the clinic's written request**: designed, not built (contract §"Early
   purge"). **Decided 2026-11-29**: not built for now; the 90-day window stands for every clinic
   and the lifecycle contract is unchanged.
+- **D10 Addresses at purge** (review N4-S3 of PR 19): the purge removes the clinic's addresses, as
+  its last step before the key (contract, Purge step 7). **Decided 2026-12-01: as proposed**, all
+  five points (each alternative was declined):
+  - *Clinic Domain Claim*: all deleted, through the controller, so a domain that no longer
+    verifies when its claim goes keeps its mail on hold (`domains.hold_on_removal`), as for any
+    other removal. It costs one TXT lookup per verified claim. Alternative: delete the rows
+    directly, with no lookup; that would lift the hold of a failing domain.
+  - *Clinic Reset Hold*: kept, the clinic's earlier ones too. A hold protects users of every
+    clinic whose mailbox is on the domain, and only a Platform Admin lifts one. Alternative:
+    delete the purged clinic's holds once no enabled user has an address on the domain.
+  - *Clinic Domain*: the clinic's own domains are deleted; a name under the platform domain is
+    kept, unverified, so it resolves to nothing and stays taken. A clinic that ever existed keeps
+    its address and name, as `provisioning.release` already says; a signup-made clinic's label
+    is held by its Clinic Signup anyway, this covers the clinics set up by hand. Alternative:
+    delete it too, which frees a hand-set clinic's label for a new signup.
+  - *Where in the purge*: last before the key. After the records, so a DNS lookup or a hold that
+    fails can't keep patient data past its date; before the key and the Purged event, so a clinic
+    recorded as purged has no address. Alternative: first, so the hosts stop resolving before any
+    record goes; a failing lookup would then stop the purge before it deleted anything.
+  - *Notice*: the Platform Admins get one in-app notice naming the own domains that were removed,
+    as at a withdrawal: each has an nginx entry and a certificate to remove by hand. Alternative:
+    no notice.
+
+  Nothing gives an Archived clinic a host again afterwards: `domains.verify_claim` verifies no
+  claim of an Archived clinic, and a Clinic Domain of an Archived clinic is neither created
+  verified nor becomes verified, for a Platform Admin either (`domains.validate_clinic_domain`).
+  An unverified one is accepted (it resolves to nothing): that is how the platform address is
+  kept, and how it moves if the platform domain moves (specs/003 contract).
+- **D11 Clinic Signup at purge** (decided 2026-12-01 as recommended; **a person confirms it
+  before PR 41 merges**: spec 7 says to confirm the specifics, retention among them, with a data
+  protection advisor): the signup that made the clinic is the platform's record. The purge keeps
+  the row and its `claimed_slug`, which holds the clinic's address (D10), and keeps the signer's
+  name, email and postal address, consistent with D3, which keeps the primary contact. It clears
+  only `request_ip`: the IP served the signup abuse checks and has no use after the purge. No
+  Version of the row holds the old value. Alternatives: keep the IP too; or also clear the
+  signer's name, email and address (the Clinic Account and the kept primary contact would still
+  name the person).
 - **D9 Patient export scope**: records the Patient only points to (its billing Customer, its
   practitioner) are not included. **Decided 2026-11-29**: leave the Customer out.
