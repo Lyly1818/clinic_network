@@ -3,16 +3,19 @@
 Frappe v16.61.0 treats a child row that arrives with a `name` as an existing row and updates it
 with `UPDATE tab<child> ... WHERE name=%s`, parent columns included, without checking that the row
 belongs to the document being saved. These tests send such rows as clinic staff, through the
-document API and the `frappe.client` endpoints, and check that the other record's row is unchanged.
-Written before clinic_network.child_rows existed: every refusal test fails without it.
+document API, the `frappe.client` endpoints and `run_doc_method`, on each event the guard hooks
+(save, submit, update after submit, cancel), and check that the other record's row is unchanged.
+Every refusal test fails without the guard, and each event's test fails without its own hook entry.
 """
 
 import json
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import frappe
 from frappe.client import insert as client_insert
 from frappe.client import save as client_save
+from frappe.handler import run_doc_method
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
 from frappe.utils import nowdate, nowtime
@@ -20,6 +23,8 @@ from frappe.utils import nowdate, nowtime
 from clinic_network.tests.fixtures import make_two_clinics
 
 PARENT_COLUMNS = ("parent", "parenttype", "parentfield")
+DIAGNOSIS_ROW = "Patient Encounter Diagnosis"
+REFUSAL = "is not part of this document"
 
 
 def refusal(fn):
@@ -36,6 +41,27 @@ def refusal(fn):
 def stored(doctype: str, name: str, *fields: str) -> dict | None:
 	"""The row as the database holds it (read without permissions: this is the test's view)."""
 	return frappe.db.get_value(doctype, name, [*PARENT_COLUMNS, *fields], as_dict=True)
+
+
+@contextmanager
+def posted():
+	"""A stand-in POST request: `frappe.handler.run_doc_method` checks the HTTP method."""
+	saved = getattr(frappe.local, "request", None), getattr(frappe.local, "response", None)
+	frappe.local.request = frappe._dict(path="/api/method/run_doc_method", method="POST")
+	frappe.local.response = frappe._dict(docs=[])
+	try:
+		yield
+	finally:
+		frappe.local.request, frappe.local.response = saved
+
+
+def run(doc, method: str, via: str):
+	"""`doc.<method>()`, or the same action as a form posts it: `run_doc_method` with the document,
+	rows included, as JSON from the request."""
+	if via == "document":
+		return getattr(doc, method)()
+	with posted():
+		return run_doc_method(method, docs=json.dumps(doc.as_dict(convert_dates_to_str=True), default=str))
 
 
 def ensure(doctype: str, name: str, values: dict) -> str:
@@ -206,6 +232,62 @@ class TestTakeoverRefused(ChildRowCase):
 			err = refusal(lambda: client_insert(json.dumps(row)))
 		self.assertIsNotNone(err, "frappe.client.insert took over Clinic B's row")
 		self.assertEqual(stored("Care Goal", victim, "goal"), before)
+
+	def assert_guard_refused(self, err, victim: str, before: dict, what: str):
+		self.assertIsNotNone(err, what)
+		self.assertTrue(issubclass(err[0], frappe.ValidationError), err)
+		self.assertIn(REFUSAL, err[1])
+		self.assertEqual(stored(DIAGNOSIS_ROW, victim, "diagnosis", "docstatus"), before)
+
+	def test_update_after_submit_is_refused(self):
+		# Frappe's own check (_validate_update_after_submit) compares only the table's length and each
+		# row with the stored row of the same name; the parent columns aren't fields. So a submitted
+		# record that drops its row and takes another record's row, values unchanged, passes it.
+		other = self.encounter(self.f.A, self.diagnoses[0], submit=True)
+		own = self.encounter(self.f.A, self.diagnoses[1], submit=True)
+		victim = other.diagnosis[0].name
+		before = stored(DIAGNOSIS_ROW, victim, "diagnosis", "docstatus")
+		with set_user(self.f.A.staff):
+			doc = frappe.get_doc("Patient Encounter", own.name)
+			row = frappe.get_doc("Patient Encounter", other.name).diagnosis[0].as_dict()
+			doc.remove(doc.diagnosis[0])
+			doc.append("diagnosis", row)
+			err = refusal(doc.save)
+		self.assert_guard_refused(
+			err, victim, before, "an update after submit took over another record's row"
+		)
+		self.assertEqual(before.parent, other.name)
+
+	def test_submit_is_refused(self):
+		for via in ("document", "run_doc_method"):
+			with self.subTest(via=via):
+				signed = self.encounter(self.f.B, self.diagnoses[0], submit=True)
+				victim = signed.diagnosis[0].name
+				before = stored(DIAGNOSIS_ROW, victim, "diagnosis", "docstatus")
+				draft = self.encounter(self.f.A, self.diagnoses[1])
+				with set_user(self.f.A.staff):
+					doc = frappe.get_doc("Patient Encounter", draft.name)
+					doc.append("diagnosis", {"name": victim, "diagnosis": self.diagnoses[0]})
+					err = refusal(lambda doc=doc, via=via: run(doc, "submit", via))
+				self.assert_guard_refused(err, victim, before, f"a submit ({via}) took over Clinic B's row")
+				self.assertEqual(before.parent, signed.name)
+				self.assertEqual(frappe.db.get_value("Patient Encounter", draft.name, "docstatus"), 0)
+
+	def test_cancel_is_refused(self):
+		for via in ("document", "run_doc_method"):
+			with self.subTest(via=via):
+				signed = self.encounter(self.f.B, self.diagnoses[0], submit=True)
+				victim = signed.diagnosis[0].name
+				before = stored(DIAGNOSIS_ROW, victim, "diagnosis", "docstatus")
+				own = self.encounter(self.f.A, self.diagnoses[1], submit=True)
+				with set_user(self.f.A.staff):
+					doc = frappe.get_doc("Patient Encounter", own.name)
+					doc.remove(doc.diagnosis[0])
+					doc.append("diagnosis", {"name": victim, "diagnosis": self.diagnoses[0]})
+					err = refusal(lambda doc=doc, via=via: run(doc, "cancel", via))
+				self.assert_guard_refused(err, victim, before, f"a cancel ({via}) took over Clinic B's row")
+				self.assertEqual(before.parent, signed.name)
+				self.assertEqual(frappe.db.get_value("Patient Encounter", own.name, "docstatus"), 1)
 
 
 class TestLegitimateSavesWork(ChildRowCase):

@@ -19,9 +19,17 @@ So a user who may write a draft of DocType X can save it (`savedocs`, `frappe.cl
 `frappe.client.insert` of a child row, `bulk_update`, ...) with a row whose `name` belongs to another
 record of the same child DocType: another clinic's record, or a submitted, signed one. Frappe
 overwrites that row's contents and moves it to the user's record. The other record loses the row
-below the ORM: no permission check, no `validate` of the other record, no version entry. Row names
-are 10-character random hashes, so in practice the attacker has read the row first (their own
-clinic, a shared record, a former caseload), but the integrity rule must not depend on that.
+below the ORM: no permission check, no `validate` of the other record, no version entry. Most row
+names are 10-character random hashes, so in practice the attacker has read the row first (their own
+clinic, a shared record, a former caseload), but the integrity rule must not depend on that. Not all
+of them are: 8 of the about 420 child DocTypes in the pinned apps have names a user can guess
+(`autoincrement`: Web Form List Column, Prospect Opportunity, CRM Note, Marley's Observation Sample
+Collection; `format:{####}`: Quality Goal Objective; `field:user`: Log Setting User; `account`:
+South Africa VAT Account, UAE VAT Account).
+
+Clinical apps' child DocTypes (mental_health's and later ones) keep Frappe's default hash naming. If
+one doesn't, the guard still refuses a takeover, but the existence answer below (US1, a row stored
+nowhere) becomes a probe of guessable names.
 
 ## User stories
 
@@ -58,6 +66,11 @@ the whole save is refused and nothing is written.
 - [ ] Moving a row between two table fields of one document is refused.
 - [ ] A row stored nowhere (deleted underneath, or invented) saves as before, and nothing is created.
 - [ ] Through `frappe.client.save` and `frappe.client.insert` (child row with a `name`): refused.
+- [ ] On each hooked event, not only save: a submitted record that swaps in another record's row
+      unchanged and saves (update after submit), a draft carrying a foreign row that is submitted, and
+      a submitted record carrying one that is cancelled (both directly and through
+      `frappe.handler.run_doc_method` with the document posted as `docs`) are refused, and each test
+      fails with only its own hook entry removed.
 - [ ] Normal saves (edit, add, delete rows), submit, update after submit, cancel and amend work.
 - [ ] Duplicate (`frappe.copy_doc`) and an `in_import` save of a record's own rows work.
 - [ ] Every refusal test fails with the guard removed (seen on the local bench; the tests-only
@@ -70,6 +83,15 @@ the whole save is refused and nothing is written.
 - Child DocTypes of child DocTypes: Frappe only nests tables for its own meta DocTypes (`DocType`,
   `Customize Form`), which are synced, not saved by clinic members, and `update_children` only walks
   the parent's own table fields. Not checked.
-- Saves with `flags.ignore_validate` skip every `before_*` hook, so they skip this guard. Only server
-  code sets it (module and fixture sync, which insert); no endpoint takes it from a request.
+- Saves with `flags.ignore_validate` skip every `before_*` hook, so they skip this guard. About 25
+  upstream call sites set it outside tests and patches, and some save existing documents (a standard
+  Notification, `flow_session`, a Request for Quotation's supplier `portal_users`, Serial and Batch
+  Bundle), but each loads the document from the database or appends rows without a name. A request
+  can't set it: `flags` is in `RESERVED_KEYWORDS` (`document.py:3644-3647`), so `Document.update()`
+  and `set()` drop it from a request body. That, not the list of call sites, is the guarantee.
+- Hooks that run after the guard: `run_method` runs the DocType's own `doc_events` first, then the
+  `"*"` ones in app order, then Server Scripts. So `"*"` `before_save` (or `before_submit`, ...) hooks
+  of apps installed after clinic_network, such as mental_health, and "Before Save" / "Before Submit"
+  Server Scripts run after the guard, and rows they add or rename aren't checked. Both are trusted
+  server code. DocType-specific hooks of any app run before the guard, so their rows are checked.
 - `db_update_all` and direct `db_update` calls: server code only, no hooks.
