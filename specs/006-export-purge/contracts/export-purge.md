@@ -155,8 +155,11 @@ rerun carries on; the whole run is one `api.cross_clinic("purge of a cancelled c
 7. The clinic's addresses (decision D10; review N4-S3 of PR 19), committed on their own. After
    this step no host resolves to the clinic (`tenancy.clinic_for_host`), and nothing gives it
    one again: `domains.verify_claim` verifies no claim of an Archived clinic, and
-   `domains.validate_clinic_domain` refuses, for every user, a Clinic Domain of an Archived clinic
-   that is created verified or becomes verified (an unverified one resolves to nothing).
+   `domains.validate_clinic_domain` refuses a Clinic Domain of an Archived clinic that is created
+   verified or becomes verified, and any new one that is not under the platform domain (after
+   this step nothing would remove it, and it would keep its domain from every other clinic). An
+   unverified address under the platform domain resolves to nothing. The check is the DocType's
+   `validate`: specs/003 contract lists the writes that get past it.
    - every `Clinic Domain Claim` of the clinic is deleted **through its controller**, Pending
      ones included (none could verify any more; they would only wait to expire). Deleting a
      Verified claim runs `domains.hold_on_removal`, as any other

@@ -189,8 +189,13 @@ clinic; pending claims expire after `domain_claim_days` (7).
   removes that clinic's addresses (specs/006-export-purge, contract Purge step 7, decision D10).
   Archived is final, so nothing gives such a clinic a host again: `domains.verify_claim` verifies
   no claim of an Archived clinic (the claim expires), and `domains.validate_clinic_domain`
-  refuses, for every user, a Clinic Domain of an Archived clinic that is created verified or
-  becomes verified.
+  refuses, for every user who saves through the document, a Clinic Domain of an Archived clinic
+  that is created verified or becomes verified, and any new one that is not under the platform
+  domain, unverified ones included: once the clinic is purged nothing would remove that row, and
+  a domain that has a Clinic Domain verifies for no other clinic. The check is in the DocType's
+  `validate` only, so the same writes get past it as past the platform domain lock (listed
+  below under "The platform domain can't be changed or cleared"): `db.set_value`, `db_set`, a
+  patch, SQL, `flags.ignore_validate` and the System Console.
   - A **Pending claim** the clinic already has on that domain (it added the domain and could not
     publish the record) becomes this Verified claim; other clinics' Pending claims on the domain
     are removed, as when a claim verifies. Left Pending, it could never verify (the domain is

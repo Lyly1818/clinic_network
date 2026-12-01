@@ -258,11 +258,14 @@ unchanged and nothing of A remains.
   Nothing gives an Archived clinic a host again afterwards: `domains.verify_claim` verifies no
   claim of an Archived clinic, and a Clinic Domain of an Archived clinic is neither created
   verified nor becomes verified, for a Platform Admin either (`domains.validate_clinic_domain`).
-  An unverified one is accepted (it resolves to nothing): that is how the platform address is
-  kept, and how it moves if the platform domain moves (specs/003 contract).
-- **D11 Clinic Signup at purge** (decided 2026-12-01 as recommended; **a person confirms it
-  before PR 41 merges**: spec 7 says to confirm the specifics, retention among them, with a data
-  protection advisor): the signup that made the clinic is the platform's record. The purge keeps
+  Nor does it get a new domain of its own, unverified either: once the clinic is purged nothing
+  would remove that row, and a domain that has a Clinic Domain verifies for no other clinic, so
+  its real owner would be locked out. An unverified address under the platform domain is
+  accepted (it resolves to nothing and no clinic can claim it): that is how the platform address
+  is kept, and how it moves if the platform domain moves (specs/003 contract).
+- **D11 Clinic Signup at purge** (decided 2026-12-01 as recommended; **confirmed by a person on
+  2026-12-01**, when PR 41 was merged. Spec 7 says to confirm the specifics, retention among
+  them, with a data protection advisor): the signup that made the clinic is the platform's record. The purge keeps
   the row and its `claimed_slug`, which holds the clinic's address (D10), and keeps the signer's
   name, email and postal address, consistent with D3, which keeps the primary contact. It clears
   only `request_ip`: the IP served the signup abuse checks and has no use after the purge. No
