@@ -53,26 +53,34 @@ def read_source(name: str):
 	return manifest, records, contents
 
 
-def write_source(name: str, manifest: dict, records: dict, contents: dict) -> str:
+def write_source(name: str, manifest: dict, records: dict, contents: dict, sign: bool = True) -> str:
+	"""A source in the inbox. A backup extract is signed again (as `extract` signs it), so a test
+	reaches the check it means; `sign=False` leaves a changed extract with its old signature."""
 	with zipfile.ZipFile(restore.inbox_path(name), "w") as zf:
 		zf.writestr("manifest.json", json.dumps(manifest, default=str))
 		for dt, rows in records.items():
 			zf.writestr(f"records/{dt}.json", json.dumps(rows, default=str))
 		for member, content in contents.items():
 			zf.writestr(member, content)
+	if sign and manifest.get("kind") == restore.EXTRACT:
+		restore._sign_extract(restore.inbox_path(name))
 	return name
 
 
-def rewrite(source: str, change) -> str:
+def rewrite(source: str, change, sign: bool = True) -> str:
 	"""A copy of `source` changed by change(manifest, records, contents), in the inbox."""
 	manifest, records, contents = read_source(source)
 	change(manifest, records, contents)
-	return write_source(f"changed-{frappe.generate_hash(length=8)}.zip", manifest, records, contents)
+	return write_source(f"changed-{frappe.generate_hash(length=8)}.zip", manifest, records, contents, sign)
 
 
 @contextmanager
 def drill_site():
-	with patch.dict(frappe.local.conf, {"restore_drill_site": 1}):
+	"""A drill's scratch site: the flag in the site's own config, and "drill" in its name."""
+	with (
+		patch.object(restore, "_own_site_config", return_value={"restore_drill_site": 1}),
+		patch.object(restore, "_site_name", return_value="restore-drill.localhost"),
+	):
 		yield
 
 
@@ -306,20 +314,59 @@ class TestRestoreFromClinicExport(RestoreCase):
 		self.assertEqual(open(own, "rb").read(), own_bytes)
 		self.assertEqual(restore.fingerprint(self.s.company), s_before)
 
-	def test_declared_encrypted_fields_are_encrypted(self):
+	def register(self, clinic, source: str) -> None:
+		"""A changed export recorded as one the platform made, to reach the checks after provenance."""
+		sha = restore._sha256(restore.inbox_path(source))
+		frappe.db.set_value(
+			"Clinic Data Export", {"company": clinic.company, "kind": "Clinic"}, "sha256", sha
+		)
+
+	def test_the_export_manifest_lists_the_fields_it_decrypted(self):
+		manifest, _records, _contents = read_source(self.b1_export(self.r))
+		self.assertEqual(manifest["decrypted_fields"].get("Patient"), ["patient_details"])
+		self.assertNotIn("Vital Signs", manifest["decrypted_fields"])
+
+	def test_review_h2_values_are_encrypted_again_with_no_ciphertext_left_in_the_site(self):
 		r = self.r
 		source = self.b1_export(r)
-		frappe.db.delete("Vital Signs", {"name": r.vitals})
-		hooks = {"clinic_encrypted_fields": {"Vital Signs": ["temperature"]}}
-		real = frappe.get_hooks
-		with patch.object(
-			frappe, "get_hooks", side_effect=lambda h=None, *a, **k: hooks.get(h) or real(h, *a, **k)
-		):
-			out = self.check(r, source)
-			self.assertEqual(out["report"]["encrypt"].get("Vital Signs.temperature"), 1)
-			restore.restore_now(out["log"])
-		value = frappe.db.get_value("Vital Signs", r.vitals, "temperature")
-		self.assertEqual(api.decrypt(value, r.company), "37")
+		frappe.db.delete("Patient", {"name": r.patient})
+		patient = frappe.qb.DocType("Patient")
+		frappe.qb.update(patient).set(patient.patient_details, None).where(
+			patient.patient_details.like(f"{crypto.PREFIX}%")
+		).run()  # the only clinic using the field
+		out = self.check(r, source)
+		self.assertEqual(out["status"], "Ready", out["report"])
+		restore.restore_now(out["log"])
+		value = frappe.db.get_value("Patient", r.patient, "patient_details")
+		self.assertTrue(value.startswith(crypto.PREFIX))
+		self.assertEqual(api.decrypt(value, r.company), secret("RX"))
+
+	def test_review_m1_ciphertext_typed_by_another_clinic_marks_no_field_encrypted(self):
+		r = self.r
+		frappe.db.set_value("Patient", self.s.patient, "occupation", f"{crypto.PREFIX}AAAA")
+		frappe.db.set_value("Patient", r.patient, "occupation", "Teacher")
+		source = self.b1_export(r)
+		frappe.db.delete("Patient", {"name": r.patient})
+		out = self.check(r, source)
+		self.assertEqual(out["status"], "Ready", out["report"])
+		self.assertNotIn("Patient.occupation", out["report"]["encrypt"])
+		restore.restore_now(out["log"])
+		self.assertEqual(frappe.db.get_value("Patient", r.patient, "occupation"), "Teacher")
+
+	def test_review_h2_an_export_without_its_decrypted_fields_is_refused(self):
+		source = rewrite(self.b1_export(self.r), lambda m, rec, c: m.pop("decrypted_fields"))
+		self.register(self.r, source)
+		self.assertRefused(self.check(self.r, source), "ExportWithoutFields")
+
+	def test_review_h2_ciphertext_in_a_decrypted_field_is_refused(self):
+		def change(m, rec, c):
+			for row in rec["Patient"]:
+				if row.get("patient_details"):
+					row["patient_details"] = f"{crypto.PREFIX}planted"
+
+		source = rewrite(self.b1_export(self.r), change)
+		self.register(self.r, source)
+		self.assertRefused(self.check(self.r, source), "PlantedCiphertext")
 
 	def test_an_export_changed_after_it_was_made_is_refused(self):
 		source = self.b1_export(self.r)
@@ -394,7 +441,7 @@ class TestRestoreRefusals(RestoreCase):
 				)
 			)
 
-		self.refused(rewrite(self.source, change), "OtherClinicUser")
+		self.refused(rewrite(self.source, change), "PortalUser")
 
 	def test_a_file_path_holding_another_clinics_content(self):
 		s_url = frappe.db.get_value("File", self.files["RY"]["own"], "file_url")
@@ -526,7 +573,254 @@ class TestRestoreProcedure(RestoreCase):
 		with self.assertRaises(frappe.PermissionError):
 			log.delete(ignore_permissions=True)
 
-	def test_drill_wipe_runs_only_on_a_drill_site(self):
+	def test_review_m6_drill_wipe_runs_only_on_a_drill_site(self):
 		with self.assertRaises(frappe.PermissionError):
 			restore.drill_wipe(self.r.company)
+		# `bench set-config -g`: the flag in the common config reaches frappe.conf of every site
+		with patch.dict(frappe.local.conf, {"restore_drill_site": 1}):
+			with self.assertRaises(frappe.PermissionError):
+				restore.drill_wipe(self.r.company)
+		# the flag in the site's own config, on a site whose name isn't a drill's
+		with patch.object(restore, "_own_site_config", return_value={"restore_drill_site": 1}):
+			with self.assertRaises(frappe.PermissionError):
+				restore.drill_wipe(self.r.company)
 		self.assertTrue(frappe.db.exists("Patient", self.r.patient))
+
+	def test_review_l2_a_clinic_member_or_support_user_with_a_platform_role_is_refused(self):
+		source = self.extract(self.r)
+		frappe.get_doc("User", self.r.staff).add_roles("Platform Admin")
+		with on_host(self.r.company, self.r.staff):
+			with self.assertRaises(frappe.PermissionError):
+				restore.request_dry_run(self.r.company, source)
+		# a support user under a grant to the clinic: the clinic's access class
+		with patch("clinic_network.tenancy._support_grant_clinic", return_value=self.r.company):
+			with on_host(self.r.company, self.f.platform):
+				with self.assertRaises(frappe.PermissionError):
+					restore.request_dry_run(self.r.company, source)
+
+
+class TestReviewFindings(RestoreCase):
+	"""Independent review of 2026-12-01 (spec.md, "Independent review"): each finding's reproduction.
+	Every refusal leaves the four clinics as they were."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.source = restore.extract(cls.r.company, f"class-rv-{frappe.generate_hash(length=6)}.zip")
+		cls.addClassCleanup(os.remove, restore.inbox_path(cls.source))
+
+	def refused(self, source: str, reason: str, **kwargs):
+		before = self.fingerprints()
+		out = restore.check_now(self.r.company, source, **kwargs)
+		self.assertRefused(out, reason)
+		self.nothing_inserted(before)
+		return out
+
+	def new_vitals(self, records, **values) -> str:
+		row = dict(records["Vital Signs"][0], name=f"restore-test-{frappe.generate_hash(length=8)}", **values)
+		records["Vital Signs"].append(row)
+		return row["name"]
+
+	# H1: names compared as the database compares them
+
+	def test_h1_a_case_variant_link_to_another_clinics_record(self):
+		variant = self.s.patient.swapcase()
+		self.refused(
+			rewrite(self.source, lambda m, rec, c: self.new_vitals(rec, patient=variant)), "LooseName"
+		)
+
+	def test_h1_a_trailing_space_link_to_another_clinics_record(self):
+		spaced = self.s.patient + " "
+		self.refused(
+			rewrite(self.source, lambda m, rec, c: self.new_vitals(rec, patient=spaced)), "LooseName"
+		)
+
+	def test_h1_a_case_variant_dynamic_link(self):
+		def change(m, rec, c):
+			contact = dict(rec["Contact"][0], name=f"restore-test-{frappe.generate_hash(length=8)}")
+			link = dict(
+				contact["links"][0], name=f"rt{frappe.generate_hash(length=8)}", parent=contact["name"]
+			)
+			link["link_name"] = self.s.patient.swapcase()
+			contact["links"] = [link]
+			rec["Contact"].append(contact)
+
+		self.refused(rewrite(self.source, change), "LooseName")
+
+	def test_h1_a_case_variant_attached_to_name(self):
+		def change(m, rec, c):
+			row = dict(rec["File"][0], name=f"restoretst{frappe.generate_hash(length=6)}")
+			row.update(attached_to_doctype="Patient", attached_to_name=self.s.patient.upper(), file_url=None)
+			row["is_folder"] = 0
+			row["file_url"] = "https://example.com/synthetic.txt"
+			rec["File"].append(row)
+
+		self.refused(rewrite(self.source, change), "LooseName")
+
+	def test_h1_a_case_variant_of_another_clinics_record_or_child_name(self):
+		self.refused(
+			rewrite(
+				self.source,
+				lambda m, rec, c: rec["Vital Signs"].append(
+					dict(rec["Vital Signs"][0], name=self.s.vitals.lower())
+				),
+			),
+			"Collision",
+		)
+		[s_link] = frappe.get_all(
+			"Dynamic Link", filters={"parenttype": "Contact", "parent": self.s.contact}, pluck="name"
+		)
+
+		def change(m, rec, c):
+			contact = dict(rec["Contact"][0], name=f"restore-test-{frappe.generate_hash(length=8)}")
+			contact["links"] = [dict(contact["links"][0], name=s_link.upper() + " ", parent=contact["name"])]
+			rec["Contact"].append(contact)
+
+		self.refused(rewrite(self.source, change), "Collision")
+
+	def test_h1_two_source_names_the_database_holds_as_one(self):
+		def change(m, rec, c):
+			name = f"restore-test-{frappe.generate_hash(length=8)}"
+			rec["Vital Signs"].append(dict(rec["Vital Signs"][0], name=name))
+			rec["Vital Signs"].append(dict(rec["Vital Signs"][0], name=name.upper()))
+
+		self.refused(rewrite(self.source, change), "Malformed")
+
+	# M2: portal and practitioner users
+
+	def test_m2_a_portal_user_holding_a_superuser_role(self):
+		user = "restore-sm@platform.test"
+		if not frappe.db.exists("User", user):
+			frappe.get_doc(
+				{
+					"doctype": "User",
+					"email": user,
+					"first_name": "Restore SM",
+					"roles": [{"role": "System Manager"}],
+				}
+			).insert()
+		self.refused(rewrite(self.source, self.patient_with_user(user)), "PortalUser")
+
+	def test_m2_a_portal_user_that_is_clinic_staff_or_missing_or_a_variant(self):
+		for user in (self.r.staff, "nobody-restore@clinic-rx.test", self.r.client.upper(), "Administrator"):
+			with self.subTest(user=user):
+				self.refused(rewrite(self.source, self.patient_with_user(user)), "PortalUser")
+
+	def patient_with_user(self, user):
+		def change(m, rec, c):
+			row = dict(rec["Patient"][0], name=f"restore-test-{frappe.generate_hash(length=8)}", user_id=user)
+			row["patient_details"] = None
+			rec["Patient"].append(row)
+
+		return change
+
+	def test_m2_a_practitioner_user_of_another_clinic(self):
+		def change(m, rec, c):
+			row = dict(
+				rec["Healthcare Practitioner"][0],
+				name=f"restore-test-{frappe.generate_hash(length=8)}",
+				user_id=self.s.staff,
+			)
+			rec["Healthcare Practitioner"].append(row)
+
+		self.refused(rewrite(self.source, change), "PractitionerUser")
+
+	# M3: files of clinic records stay private
+
+	def test_m3_a_public_file_of_a_clinic_record(self):
+		name = self.files["RX"]["own"]
+		base = os.path.basename(stored(name))
+
+		def change(m, rec, c):
+			for row in rec["File"]:
+				if row["name"] == name:
+					row.update(is_private=0, file_url=f"/files/{base}")
+
+		source = rewrite(self.source, change)
+		frappe.db.delete("File", {"name": name})
+		self.refused(source, "PublicFile")
+		self.assertFalse(
+			files.stored_path(f"/files/{base}") and os.path.exists(files.stored_path(f"/files/{base}"))
+		)
+
+	# M4: backup extracts are signed
+
+	def test_m4_a_changed_extract_or_a_relabelled_source_is_refused(self):
+		self.refused(rewrite(self.source, lambda m, rec, c: self.new_vitals(rec), sign=False), "BadSignature")
+		unsigned = rewrite(self.source, lambda m, rec, c: None, sign=False)
+		with zipfile.ZipFile(restore.inbox_path(unsigned), "a") as zf:
+			zf.writestr("records/Note.json", "[]")  # a member the signature doesn't list
+		self.refused(unsigned, "BadSignature")
+		with patch.object(crypto, "derived_key", return_value=b"x" * 32):  # another master key
+			self.refused(self.source, "BadSignature")
+
+	# L1: missing link targets
+
+	def test_l1_a_link_to_a_clinic_record_that_exists_nowhere(self):
+		source = rewrite(self.source, lambda m, rec, c: self.new_vitals(rec, patient="restore-test-nobody"))
+		self.refused(source, "MissingLink")
+		self.refused(source, "MissingLink", allow_missing_links=True)  # never waived
+
+	def test_l1_a_link_to_a_global_record_that_exists_nowhere(self):
+		def change(m, rec, c):
+			row = dict(
+				rec["Patient"][0], name=f"restore-test-{frappe.generate_hash(length=8)}", sex="Nobody Gender"
+			)
+			row.update(user_id=None, patient_details=None)
+			rec["Patient"].append(row)
+
+		source = rewrite(self.source, change)
+		out = self.refused(source, "MissingGlobalLink")
+		self.assertEqual(out["report"]["missing_links"].get("Patient.sex"), 1)
+		out = restore.check_now(self.r.company, source, allow_missing_links=True)
+		self.assertEqual(out["status"], "Ready", out["report"])
+		self.assertTrue(frappe.db.get_value(LOG, out["log"], "allow_missing_links"))
+
+	# L3: unstamped files only on clinic records of the source
+
+	def test_l3_an_unstamped_file_attached_to_a_non_clinic_record(self):
+		def change(m, rec, c):
+			rec["Item"] = [{"name": "restore-test-item", "company": self.r.company}]
+			row = dict(rec["File"][0], name=f"restoretst{frappe.generate_hash(length=6)}", company=None)
+			row.update(attached_to_doctype="Item", attached_to_name="restore-test-item")
+			row["file_url"] = "https://example.com/synthetic.txt"
+			rec["File"].append(row)
+
+		self.refused(rewrite(self.source, change), "MixedCompany")
+
+	# L4: size limits from the ZIP's own directory
+
+	def test_l4_too_many_or_too_large_members(self):
+		with patch.object(restore, "MAX_MEMBERS", 3):
+			self.refused(self.source, "TooLarge")
+		with patch.object(restore, "MAX_MEMBER_BYTES", 10):
+			self.refused(self.source, "TooLarge")
+		with patch.object(restore, "MAX_TOTAL_BYTES", 100):
+			self.refused(self.source, "TooLarge")
+
+	# L6: a naming series is never pushed far past its counter
+
+	def test_l6_a_name_far_beyond_its_series_counter(self):
+		match = re.fullmatch(r"(.*?)(\d+)", self.r.vitals)
+		series = frappe.qb.DocType("Series")
+		current = (
+			match
+			and frappe.qb.from_(series).select(series.current).where(series.name == match.group(1)).run()
+		)
+		if not current:
+			self.skipTest("Vital Signs isn't named by a naming series on this site")
+		far = f"{match.group(1)}{current[0][0] + restore.MAX_SERIES_JUMP + 1:0{len(match.group(2))}d}"
+
+		def change(m, rec, c):
+			rec["Vital Signs"].append(dict(rec["Vital Signs"][0], name=far))
+
+		self.refused(rewrite(self.source, change), "SeriesJump")
+
+	# L7: the drill proves the master key opens the clinic's key
+
+	def test_l7_key_check_proves_the_master_key(self):
+		self.assertTrue(restore.key_check(self.r.company)["unwraps"])
+		with patch.object(crypto, "_master_key", return_value=b"y" * 32):
+			crypto.tenancy.local_cache("clinic_data_keys").pop(self.r.company, None)
+			self.assertFalse(restore.key_check(self.r.company)["unwraps"])
+		crypto.tenancy.local_cache("clinic_data_keys").pop(self.r.company, None)
