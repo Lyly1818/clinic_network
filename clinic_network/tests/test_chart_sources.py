@@ -13,7 +13,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
 
 from clinic_network import tenancy
-from clinic_network.tests.fixtures import make_two_clinics
+from clinic_network.tests.fixtures import STAFF_ROLES, make_two_clinics
 
 MARLEY = "healthcare.healthcare.dashboard_chart_source.{0}.{0}.get"
 DEPARTMENT = "CN Chart Source Dept (Test)"
@@ -30,6 +30,40 @@ def marley(name: str):
 	return source(MARLEY.format(name))
 
 
+SOURCES = {
+	"department_wise_patient_appointments": "Department wise Patient Appointments",
+	"insurance_claim_status": "Insurance Claim Status",
+	"service_unit_type_wise_admission_status": "Service Unit Type wise Admission Status",
+}
+
+
+def chart_name(name: str) -> str:
+	return f"CN Chart Source {name} (Test)"
+
+
+def saved_chart(name: str) -> str:
+	"""A public Custom chart on Marley's source, as the desk calls it (by name, refresh=1)."""
+	chart = chart_name(name)
+	if not frappe.db.exists("Dashboard Chart", chart):
+		frappe.get_doc(
+			{
+				"doctype": "Dashboard Chart",
+				"chart_name": chart,
+				"chart_type": "Custom",
+				"source": SOURCES[name],
+				"type": "Bar",
+				"is_public": 1,
+				"filters_json": "{}",
+				"roles": [{"role": role} for role in STAFF_ROLES],  # how a chart is shown to staff
+			}
+		).insert()
+	return chart
+
+
+def count(name: str, filters: dict) -> dict:
+	return marley(name)(chart_name=chart_name(name), filters=frappe.as_json(filters), refresh=1)
+
+
 def _insert(doctype: str, name: str, values: dict):
 	# written directly: these rows only need to exist for the counts (no controller logic needed)
 	if not frappe.db.exists(doctype, name):
@@ -41,6 +75,8 @@ class TestChartSources(IntegrationTestCase):
 	def setUpClass(cls):
 		super().setUpClass()
 		cls.f = make_two_clinics()
+		for name in SOURCES:
+			saved_chart(name)
 		if not frappe.db.exists("Medical Department", DEPARTMENT):
 			frappe.get_doc({"doctype": "Medical Department", "department": DEPARTMENT}).insert()
 		b = cls.f.B
@@ -82,17 +118,17 @@ class TestChartSources(IntegrationTestCase):
 
 	def test_department_counts_only_the_callers_clinic(self):
 		with set_user(self.f.A.staff):
-			mine = self._department(marley("department_wise_patient_appointments")(filters={}))
+			mine = self._department(count("department_wise_patient_appointments", {}))
 		self.assertFalse(any(mine.values()), mine)
 		with set_user(self.f.B.staff):
-			theirs = self._department(marley("department_wise_patient_appointments")(filters={}))
+			theirs = self._department(count("department_wise_patient_appointments", {}))
 		self.assertEqual(theirs.get("Scheduled"), 1)
 
 	def test_department_patient_name_probe_finds_nothing(self):
 		"""The review's probe: another clinic's patient name as a filter, a fresh result each time."""
 		for filters in ({"patient_name": self.b_patient_name}, {"company": self.f.B.company}):
 			with self.subTest(filters=filters), set_user(self.f.A.staff):
-				data = marley("department_wise_patient_appointments")(filters=filters, refresh=1)
+				data = count("department_wise_patient_appointments", filters)
 				for dataset in data["datasets"]:
 					self.assertFalse(any(dataset["values"]), data)
 
@@ -105,12 +141,12 @@ class TestChartSources(IntegrationTestCase):
 			for company in (b, b.lower(), f"{b} ", b.upper()):
 				with self.subTest(source=name, company=company), set_user(self.f.A.staff):
 					try:
-						data = marley(name)(filters={"company": company})
+						data = count(name, {"company": company})
 					except frappe.PermissionError:
 						continue  # no read on the DocType: nothing counted either
 					self.assertNotIn(label, data["labels"])
 			with self.subTest(source=name, own=True), set_user("Administrator"):
-				self.assertIn(label, marley(name)(filters={"company": b})["labels"])
+				self.assertIn(label, count(name, {"company": b})["labels"])
 
 	def test_no_source_serves_the_shared_cache(self):
 		"""`cache_source` reads one key per chart name for the whole site (written by nothing today)."""
