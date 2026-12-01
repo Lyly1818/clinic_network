@@ -614,3 +614,38 @@ def export_page_context() -> dict:
 	if context["is_staff"] and methods and lifecycle.can(company, "export"):
 		context["download_url"] = f"/api/method/{methods[0]}"
 	return context
+
+
+# --- recurring jobs (wave 2 isolation review M2; specs/030-suspension-recurring) -------------------
+# Frappe's Auto Repeat and ERPNext's Subscription create documents from the scheduler, which runs as
+# Administrator (access class `all`), so none of the checks above restrict them: an Auto Repeat set
+# up while Active kept creating (and submitting, and emailing) Journal Entries, Service Requests and
+# Medication Requests after the clinic was Suspended, and a Subscription kept invoicing. A clinic
+# that can't `write` gets no new recurring documents; each schedule moves on as if the run had
+# happened (nothing is backfilled after reactivation) and nothing is disabled.
+
+
+def recurring_allowed(company: str | None) -> bool:
+	return lifecycle.can(company, "write") if company in tenancy.clinic_companies() else True
+
+
+class ClinicAutoRepeatMixin:
+	"""Auto Repeat (extend_doctype_class). Its clinic is the reference document's, else its own."""
+
+	def create_documents(self):
+		from clinic_network.scope import company_of
+
+		company = company_of(self.reference_doctype, self.reference_document) or self.get("company")
+		if not recurring_allowed(company):
+			return None
+		return super().create_documents()
+
+
+class ClinicSubscriptionMixin:
+	"""Subscription (extend_doctype_class): no invoices, period changes or status changes for a
+	clinic that can't `write`."""
+
+	def process(self, posting_date=None):
+		if not recurring_allowed(self.get("company")):
+			return False
+		return super().process(posting_date)

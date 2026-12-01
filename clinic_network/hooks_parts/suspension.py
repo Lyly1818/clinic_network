@@ -27,3 +27,10 @@ app_include_js = ["/assets/clinic_network/js/clinic_banner.js"]
 app_include_css = ["/assets/clinic_network/css/clinic_banner.css"]
 web_include_js = ["/assets/clinic_network/js/clinic_notice.js"]
 web_include_css = ["/assets/clinic_network/css/clinic_banner.css"]
+
+# Recurring documents from the scheduler (access class `all`): none for a clinic that can't `write`
+# (wave 2 isolation review M2; specs/030-suspension-recurring).
+extend_doctype_class = {
+	"Auto Repeat": "clinic_network.suspension.ClinicAutoRepeatMixin",
+	"Subscription": "clinic_network.suspension.ClinicSubscriptionMixin",
+}
