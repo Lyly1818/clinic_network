@@ -1,0 +1,145 @@
+{
+ "actions": [],
+ "creation": "2026-12-01 09:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "links": [],
+ "modified": "2026-12-01 09:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "owner": "Administrator",
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "in_create": 1,
+ "name": "Clinic Restore Log",
+ "autoname": "hash",
+ "field_order": [
+  "company",
+  "status",
+  "source_file",
+  "source_kind",
+  "source_sha256",
+  "column_break_1",
+  "requested_by",
+  "checked_on",
+  "restore_requested_by",
+  "restored_on",
+  "error",
+  "section_break_1",
+  "report",
+  "restored"
+ ],
+ "fields": [
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Clinic",
+   "read_only": 1,
+   "options": "Company",
+   "reqd": 1,
+   "search_index": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "label": "Status",
+   "read_only": 1,
+   "options": "Checking\nReady\nRefused\nQueued\nRestoring\nRestored\nFailed",
+   "reqd": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "source_file",
+   "fieldtype": "Data",
+   "label": "Source File",
+   "read_only": 1,
+   "description": "A file name in the site's restore inbox (private/clinic_restores)."
+  },
+  {
+   "fieldname": "source_kind",
+   "fieldtype": "Data",
+   "label": "Source Kind",
+   "read_only": 1
+  },
+  {
+   "fieldname": "source_sha256",
+   "fieldtype": "Data",
+   "label": "Source SHA-256",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break",
+   "label": ""
+  },
+  {
+   "fieldname": "requested_by",
+   "fieldtype": "Link",
+   "label": "Dry Run Requested By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "checked_on",
+   "fieldtype": "Datetime",
+   "label": "Checked On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "restore_requested_by",
+   "fieldtype": "Link",
+   "label": "Restore Requested By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "restored_on",
+   "fieldtype": "Datetime",
+   "label": "Restored On",
+   "read_only": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "error",
+   "fieldtype": "Small Text",
+   "label": "Error",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_break_1",
+   "fieldtype": "Section Break",
+   "label": "Report"
+  },
+  {
+   "fieldname": "report",
+   "fieldtype": "Code",
+   "label": "Dry Run Report",
+   "read_only": 1,
+   "options": "JSON",
+   "description": "Counts and reason codes only, never record names or values."
+  },
+  {
+   "fieldname": "restored",
+   "fieldtype": "Code",
+   "label": "Rows Restored per DocType",
+   "read_only": 1,
+   "options": "JSON"
+  }
+ ],
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "report": 1
+  },
+  {
+   "role": "Platform Admin",
+   "read": 1,
+   "report": 1
+  }
+ ]
+}

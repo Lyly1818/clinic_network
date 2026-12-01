@@ -82,8 +82,8 @@ class RestoreCase(IntegrationTestCase):
 		super().setUpClass()
 		ensure_master_key()
 		cls.f = make_two_clinics()
-		cls.r = throwaway_clinic("R", "Restore Clinic R (Test)", "RCRT")
-		cls.s = throwaway_clinic("S", "Restore Clinic S (Test)", "RCST")
+		cls.r = throwaway_clinic("RX", "Restore Clinic RX (Test)", "RCXT")
+		cls.s = throwaway_clinic("RY", "Restore Clinic RY (Test)", "RCYT")
 		cls.files = {}
 		for c in (cls.r, cls.s):
 			frappe.db.set_value(
@@ -121,8 +121,22 @@ class RestoreCase(IntegrationTestCase):
 			patcher = patch.object(restore, name, side_effect=fake)
 			patcher.start()
 			self.addCleanup(patcher.stop)
-		self.sources = []
 		self.addCleanup(self.remove_sources)
+		# Disk isn't rolled back: the stored files of the class's clinics are put back as they were.
+		kept = {}
+		for names in self.files.values():
+			for name in names.values():
+				path = stored(name)
+				with open(path, "rb") as f:
+					kept[path] = f.read()
+		self.addCleanup(self.put_back, kept)
+
+	@staticmethod
+	def put_back(kept: dict):
+		for path, content in kept.items():
+			if not os.path.isfile(path) or open(path, "rb").read() != content:
+				with open(path, "wb") as f:
+					f.write(content)
 
 	def fake_commit(self):
 		frappe.db.savepoint("restore_commit")
@@ -159,15 +173,15 @@ class TestRestoreFromBackupExtract(RestoreCase):
 	def test_round_trip_restores_the_clinic_and_leaves_every_other_byte_for_byte(self):
 		r = self.r
 		before = self.fingerprints()
-		own = stored(self.files["R"]["own"])
+		own = stored(self.files["RX"]["own"])
 		own_bytes = open(own, "rb").read()
 		source = self.extract(r)
 		with drill_site():
 			restore.drill_wipe(r.company)
 		self.assertFalse(frappe.db.exists("Patient", r.patient))
 		self.assertFalse(os.path.exists(own))  # only R used it
-		self.assertTrue(os.path.exists(stored(self.files["S"]["shared"])))  # S still uses the content
-		self.assertNotEqual(restore.fingerprint(r.company), before["R"])
+		self.assertTrue(os.path.exists(stored(self.files["RY"]["shared"])))  # S still uses the content
+		self.assertNotEqual(restore.fingerprint(r.company), before["RX"])
 		for c in (self.s, self.f.A, self.f.B):
 			self.assertEqual(restore.fingerprint(c.company), before[c.key], c.key)
 
@@ -181,7 +195,7 @@ class TestRestoreFromBackupExtract(RestoreCase):
 		self.assertEqual(self.fingerprints(), before)
 		value = frappe.db.get_value("Patient", r.patient, "patient_details")
 		self.assertTrue(value.startswith(crypto.PREFIX))
-		self.assertEqual(api.decrypt(value, r.company), secret("R"))
+		self.assertEqual(api.decrypt(value, r.company), secret("RX"))
 		self.assertEqual(open(own, "rb").read(), own_bytes)
 		self.assertFalse(os.path.exists(restore.staging_folder(out["log"])))
 
@@ -232,12 +246,12 @@ class TestRestoreFromBackupExtract(RestoreCase):
 		self.assertEqual(done["status"], "Failed")
 		self.assertEqual(frappe.db.get_value(LOG, out["log"], "error"), "RuntimeError")
 		self.assertFalse(frappe.db.exists("Patient", r.patient))
-		self.assertFalse(os.path.exists(stored_url_path(source, self.files["R"]["own"])))
+		self.assertFalse(os.path.exists(stored_url_path(source, self.files["RX"]["own"])))
 		self.assertFalse(os.path.exists(restore.staging_folder(out["log"])))
 
 	def test_files_staged_by_a_job_that_died_after_its_commit_are_put_in_place(self):
 		r = self.r
-		own = stored(self.files["R"]["own"])
+		own = stored(self.files["RX"]["own"])
 		source = self.extract(r)
 		with drill_site():
 			restore.drill_wipe(r.company)
@@ -272,12 +286,12 @@ class TestRestoreFromClinicExport(RestoreCase):
 
 	def test_a_clinic_export_restores_lost_records_and_encrypts_them_again(self):
 		r = self.r
-		own = stored(self.files["R"]["own"])
+		own = stored(self.files["RX"]["own"])
 		own_bytes = open(own, "rb").read()
 		source = self.b1_export(r)
 		# lost: the patient and its file (row and stored content)
 		frappe.db.delete("Patient", {"name": r.patient})
-		frappe.db.delete("File", {"name": self.files["R"]["own"]})
+		frappe.db.delete("File", {"name": self.files["RX"]["own"]})
 		os.remove(own)
 		s_before = restore.fingerprint(self.s.company)
 
@@ -288,7 +302,7 @@ class TestRestoreFromClinicExport(RestoreCase):
 
 		value = frappe.db.get_value("Patient", r.patient, "patient_details")
 		self.assertTrue(value.startswith(crypto.PREFIX))
-		self.assertEqual(api.decrypt(value, r.company), secret("R"))
+		self.assertEqual(api.decrypt(value, r.company), secret("RX"))
 		self.assertEqual(open(own, "rb").read(), own_bytes)
 		self.assertEqual(restore.fingerprint(self.s.company), s_before)
 
@@ -320,7 +334,8 @@ class TestRestoreRefusals(RestoreCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
-		cls.source = restore.extract(cls.r.company, f"test-r-{frappe.generate_hash(length=6)}.zip")
+		cls.source = restore.extract(cls.r.company, f"class-r-{frappe.generate_hash(length=6)}.zip")
+		cls.addClassCleanup(os.remove, restore.inbox_path(cls.source))
 
 	def refused(self, source: str, reason: str, clinic=None):
 		before = self.fingerprints()
@@ -382,7 +397,7 @@ class TestRestoreRefusals(RestoreCase):
 		self.refused(rewrite(self.source, change), "OtherClinicUser")
 
 	def test_a_file_path_holding_another_clinics_content(self):
-		s_url = frappe.db.get_value("File", self.files["S"]["own"], "file_url")
+		s_url = frappe.db.get_value("File", self.files["RY"]["own"], "file_url")
 
 		def change(m, rec, c):
 			row = dict(rec["File"][0], name=f"restoretst{frappe.generate_hash(length=6)}", file_url=s_url)
@@ -398,10 +413,24 @@ class TestRestoreRefusals(RestoreCase):
 			"Malformed",
 		)
 
+	def test_ciphertext_no_live_key_decrypts(self):
+		other = api.encrypt(secret("RY"), self.s.company)  # another clinic's key: as a lost master key
+
+		def change(m, rec, c):
+			for row in rec["Patient"]:
+				if row.get("patient_details"):
+					row["name"] = f"restore-test-{frappe.generate_hash(length=8)}"
+					row["patient_details"] = other
+					row["user_id"] = None
+
+		self.refused(rewrite(self.source, change), "KeyMismatch")
+
 	def test_an_unknown_source(self):
 		self.refused(rewrite(self.source, lambda m, rec, c: m.update(kind="Patient")), "UnknownSource")
 
 	def test_an_archived_clinic(self):
+		# the status is cached: rolled back with the test, the cache must go too
+		self.addCleanup(frappe.clear_document_cache, "Clinic Account", self.r.company)
 		with patch("frappe.enqueue"), no_commits():
 			purge_due = archive(self.r.company)
 		with freeze_time(purge_due):
@@ -486,7 +515,7 @@ class TestRestoreProcedure(RestoreCase):
 		log = frappe.get_doc(LOG, out["log"])
 		self.assertEqual(log.status, "Restored")
 		blob = json.dumps(log.as_dict(), default=str)
-		for needle in (self.r.patient, self.r.vitals, self.r.contact, secret("R"), "restore-own-R"):
+		for needle in (self.r.patient, self.r.vitals, self.r.contact, secret("RX"), "restore-own-RX"):
 			self.assertNotIn(needle, blob)
 		self.assertTrue(
 			frappe.db.exists(
