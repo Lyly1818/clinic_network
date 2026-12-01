@@ -616,6 +616,109 @@ class TestAcceptOnASuspectDomain(StaffCase):
 		self.assertTrue(frappe.db.exists("User", email))
 
 
+HELD = "held-clinic.example"  # a clinic domain that stopped verifying (domains.suspect_domains)
+REAL_SEND_MAIL = staff._send_mail  # StaffCase patches it; one test goes through the Email Queue
+
+
+@contextmanager
+def held():
+	with patch("clinic_network.domains.suspect_domains", return_value={HELD}):
+		yield
+
+
+def held_email(prefix: str = "invitee") -> str:
+	return f"{prefix}-{frappe.generate_hash(length=8).lower()}@{HELD}"
+
+
+class TestInviteToASuspectDomain(StaffCase):
+	"""specs/003: a mailbox on a clinic domain that stopped verifying may be in other hands. An
+	invite there stores no token and sends nothing (no link, no notice); the clinic admin sees the
+	same answer, invite and audit row as for any other address (no enumeration)."""
+
+	def assert_looks_ordinary(self, result, ordinary):
+		self.assertEqual(set(result), set(ordinary))
+		self.assertEqual(
+			{k: v for k, v in result.items() if k not in ("name", "email", "expires_on")},
+			{k: v for k, v in ordinary.items() if k not in ("name", "email", "expires_on")},
+		)
+		self.assertTrue(result["expires_on"])
+		gap = abs((result["expires_on"] - ordinary["expires_on"]).total_seconds())
+		self.assertLess(gap, 60)  # the same validity as an invite sent now
+
+	def test_an_invite_sends_nothing_and_stores_no_token(self):
+		with held():
+			ordinary = self.invite(new_email())  # another address of the clinic: unaffected
+		self.assertEqual(len(self.box.links_to(ordinary["email"])), 1)
+		account = make_user(held_email("account"), ["Physician"])  # would get the "has an account" notice
+		for label, email in (("no account", held_email()), ("an account", account)):
+			with self.subTest(address=label), held():
+				result = self.invite(email)
+				self.assertEqual(self.box.to(email), [])
+				self.assertFalse(frappe.db.get_value(INVITE, result["name"], "token_hash"))
+				self.assert_looks_ordinary(result, ordinary)
+				self.assertEqual(frappe.db.get_value(INVITE, result["name"], "status"), "Pending")
+				self.assertIn(f"Invited {masked(email)} as Physician", self.audit_reasons())
+				# counted like any other address: past the cap it then looks like any other too
+				self.assertEqual(tuple(map(counter, mail_counters(self.S.company, email))), (1, 1))
+		with set_user(self.S.admin):
+			listed = {row["email"]: row["status"] for row in staff.list_staff()["invites"]}
+		self.assertEqual(listed[account], "Pending")
+
+	def test_nothing_is_queued_for_the_mail_hold_to_catch(self):
+		"""domains.hold_mail (Email Queue before_insert) takes a held address off any queued email, but
+		keeps the email, its working link included, as an error in the platform's Email Queue."""
+		if not frappe.db.exists("Email Account", {"default_outgoing": 1}):  # as test_export's
+			frappe.get_doc(
+				{
+					"doctype": "Email Account",
+					"email_account_name": "Staff Invites (Test)",
+					"email_id": "invites@platform.test",
+					"enable_outgoing": 1,
+					"default_outgoing": 1,
+					"no_smtp_authentication": 1,
+					"smtp_server": "smtp.platform.test",
+				}
+			).insert()
+		with held(), patch.object(staff, "_send_mail", REAL_SEND_MAIL):
+			before = frappe.db.count("Email Queue")
+			self.invite(new_email())
+			self.assertEqual(frappe.db.count("Email Queue"), before + 1)  # an ordinary invite is queued
+			self.invite(held_email())
+			self.assertEqual(frappe.db.count("Email Queue"), before + 1)
+
+	def test_a_resend_sends_nothing_and_drops_the_link_sent_before_the_hold(self):
+		email = held_email()
+		name = self.invite(email)["name"]  # before the hold: an ordinary link
+		old = self.box.token_for(email)
+		ordinary = self.invite(new_email())
+		with set_user(self.S.admin):
+			ordinary = staff.resend_invite(ordinary["name"])
+		with held(), set_user(self.S.admin):
+			result = staff.resend_invite(name)
+		self.assertEqual(self.box.links_to(email), [(self.S.host, old)])  # nothing new
+		self.assertEqual(len(self.box.to(email)), 1)
+		self.assertFalse(frappe.db.get_value(INVITE, name, "token_hash"))
+		self.assert_looks_ordinary(result, ordinary)
+		self.assertIn(f"Invite to {masked(email)} sent again as Physician", self.audit_reasons())
+		self.assert_refused_link(old)  # also once the domain verifies again: the stored token is gone
+
+	def test_past_the_cap_the_link_sent_before_the_hold_is_dropped_too(self):
+		email = held_email()
+		for _ in range(staff.MAILS_PER_ADDRESS):
+			name = self.invite(email)["name"]
+		old = self.box.token_for(email)
+		expires = frappe.db.get_value(INVITE, name, "expires_on")
+		with held():
+			self.invite(email)
+			with set_user(self.S.admin):
+				staff.resend_invite(name)
+		self.assertEqual(len(self.box.to(email)), staff.MAILS_PER_ADDRESS)
+		self.assertFalse(frappe.db.get_value(INVITE, name, "token_hash"))
+		# as for any address past the cap (test_past_the_cap_the_link_already_sent_keeps_working)
+		self.assertEqual(frappe.db.get_value(INVITE, name, "expires_on"), expires)
+		self.assert_refused_link(old)
+
+
 class TestChanges(StaffCase):
 	def test_role_changes_keep_roles_outside_the_allowlist(self):
 		if not frappe.db.exists("Role", "Synthetic Clinical Role"):
