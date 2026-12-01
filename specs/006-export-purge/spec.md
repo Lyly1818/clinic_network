@@ -263,9 +263,9 @@ unchanged and nothing of A remains.
   its real owner would be locked out. An unverified address under the platform domain is
   accepted (it resolves to nothing and no clinic can claim it): that is how the platform address
   is kept, and how it moves if the platform domain moves (specs/003 contract).
-- **D11 Clinic Signup at purge** (decided 2026-12-01 as recommended; **a person confirms it
-  before PR 41 merges**: spec 7 says to confirm the specifics, retention among them, with a data
-  protection advisor): the signup that made the clinic is the platform's record. The purge keeps
+- **D11 Clinic Signup at purge** (decided 2026-12-01 as recommended; **confirmed by a person on
+  2026-12-01**, when PR 41 was merged. Spec 7 says to confirm the specifics, retention among
+  them, with a data protection advisor): the signup that made the clinic is the platform's record. The purge keeps
   the row and its `claimed_slug`, which holds the clinic's address (D10), and keeps the signer's
   name, email and postal address, consistent with D3, which keeps the primary contact. It clears
   only `request_ip`: the IP served the signup abuse checks and has no use after the purge. No
