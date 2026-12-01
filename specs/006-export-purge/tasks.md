@@ -46,6 +46,7 @@ description: "Task list for Per-clinic Export and Purge (Wave 2, batch B1)"
 - [X] T032 Test first, then `domains.validate_clinic_domain`: no Clinic Domain of an Archived clinic is created verified or becomes verified, for a Platform Admin either; an unverified one is accepted (the kept platform address, a move of the platform domain)
 - [X] T033 Test first, then `domains.hold_unless_verifying(domain, company)`; `hold_on_removal` and the purge's address step use it
 - [X] T034 Decision D11 (a person confirms before merge): test first, then the purge clears the `request_ip` of the clinic's Clinic Signup and keeps the rest of the row; contract table and Purge step 8, spec US4 scenario 7
+- [X] T035 Review of PR 41: test first, then `domains.validate_clinic_domain` refuses any new Clinic Domain of an Archived clinic that is not under the platform domain, unverified ones included (after the purge the row would keep its domain from every other clinic); the provisioning contract names the writes that get past the check
 
 ## Phase 5: Review fixes (PR 15, two independent reviews)
 
