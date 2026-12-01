@@ -752,11 +752,9 @@ def _report_failing(claim) -> None:
 
 def _withdraw(claim, unreachable: bool = False) -> None:
 	held = frappe.db.exists("Clinic Domain", {"name": claim.domain, "company": claim.company})
-	others = frappe.get_all(
-		"Clinic Domain",
-		filters={"company": claim.company, "dns_verified": 1, "name": ["!=", claim.domain]},
-		limit=1,
-	)
+	# Another address of the clinic: its platform subdomain, or another domain of its own. Not a
+	# name deeper under the platform (created by hand): the wildcard certificate doesn't cover it.
+	others = platform_subdomain(claim.company) or _own_domains(claim.company, besides=claim.domain)
 	# An Archived clinic (purged or about to be) gets no more days, no new address and no email:
 	# nobody is left there. Its domain is withdrawn like any second domain.
 	archived = lifecycle.status_of(claim.company) == lifecycle.ARCHIVED
@@ -1008,23 +1006,25 @@ def _scheme() -> str:
 	return settings().url_scheme or "https"
 
 
-def _primary_after_withdrawal(company: str) -> str | None:
-	"""Which domain becomes primary again when the clinic's own primary domain is withdrawn: its
-	platform subdomain, or (a clinic set up by hand) its oldest other verified domain.
-
-	Only for that. Never use it to build a link that carries a secret: it can return a clinic's
-	own domain, whose DNS is in other hands."""
-	subdomain = platform_subdomain(company)
-	if subdomain:
-		return subdomain
-	oldest = frappe.get_all(
+def _own_domains(company: str, besides: str | None = None) -> list[str]:
+	"""The clinic's verified domains that are not under the platform domain, oldest first."""
+	names = frappe.get_all(
 		"Clinic Domain",
 		filters={"company": company, "dns_verified": 1},
 		pluck="name",
 		order_by="creation asc",
-		limit=1,
 	)
-	return oldest[0] if oldest else None
+	return [name for name in names if name != besides and platform_label(name) is None]
+
+
+def _primary_after_withdrawal(company: str) -> str | None:
+	"""Which domain becomes primary again when the clinic's own primary domain is withdrawn: its
+	platform subdomain, or (a clinic set up by hand) its oldest other domain of its own. Never a
+	name deeper under the platform: the wildcard certificate doesn't cover it.
+
+	Only for that. Never use it to build a link that carries a secret: it can return a clinic's
+	own domain, whose DNS is in other hands."""
+	return platform_subdomain(company) or next(iter(_own_domains(company)), None)
 
 
 def _isolated(name: str, fn, *args) -> None:

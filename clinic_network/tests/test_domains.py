@@ -511,28 +511,62 @@ class TestRecheck(DomainCase):
 		(notice,) = [m for m in mail if self.admin_a in m["to"]]
 		self.assertIn(f"https://{subdomain}", notice["message"])
 
-	def test_a_name_deeper_under_the_platform_is_not_the_clinics_platform_subdomain(self):
-		# The wildcard record and certificate cover <label>.<platform> only. One rule everywhere:
-		# where links with a secret go, and what becomes primary at a withdrawal.
+	def nested_name(self) -> str:
+		"""A verified name deeper under the platform, created by hand for clinic A: the wildcard
+		record and certificate cover <label>.<platform> only, so it is no address that works."""
+		label = f"nested-{frappe.generate_hash(length=6).lower()}"
+		return self.by_hand(f"deep.{label}.{PLATFORM_DOMAIN}")[0]
+
+	def test_a_name_deeper_under_the_platform_is_neither_its_subdomain_nor_another_address(self):
+		# One rule everywhere: where links with a secret go, whether a failing domain is the
+		# clinic's only address, and what becomes primary at a withdrawal.
 		domain, claim = self.only_domain("only-nested")
 		company = self.f.A.company
-		nested, _claim, _mail = self.by_hand(
-			f"deep.nested-{frappe.generate_hash(length=6).lower()}.{PLATFORM_DOMAIN}"
-		)
+		nested = self.nested_name()
 		self.assertIsNone(passwords.platform_subdomain(company))
 		self.assertIsNone(domains.platform_subdomain(company))
 		RECORDS.clear()
 		self.overdue(claim)
+		with domain_mail() as mail:
+			domains.recheck_verified()
+		# the nested name is no other address: the clinic's domain is kept for its last 7 days...
+		self.assertTrue(frappe.db.exists("Clinic Domain", domain))
+		self.assertTrue(frappe.db.get_value(CLAIM, claim, "withdrawal_due_since"))
+		# ...and the clinic gets a real platform subdomain on the first of them, and is told
+		(subdomain,) = [name for name in self.verified_domains(company) if name not in (domain, nested)]
+		self.assertEqual(subdomain, f"{domains.platform_label(subdomain)}.{PLATFORM_DOMAIN}")
+		self.assertEqual(domains.platform_subdomain(company), subdomain)
+		self.assertEqual(passwords.platform_subdomain(company), subdomain)
+		(notice,) = [m for m in mail if self.admin_a in m["to"]]
+		self.assertIn(f"https://{subdomain}", notice["message"])
+
+		# the days are over: that subdomain is primary, never the nested name
 		over = add_to_date(now_datetime(), days=-(domains.ONLY_DOMAIN_GRACE_DAYS + 1))
 		frappe.db.set_value(CLAIM, claim, "withdrawal_due_since", over)
 		domains.recheck_verified()
 		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
-		(subdomain,) = [name for name in self.verified_domains(company) if name != nested]
-		self.assertEqual(subdomain, f"{domains.platform_label(subdomain)}.{PLATFORM_DOMAIN}")
+		self.assertEqual(sorted(self.verified_domains(company)), sorted([subdomain, nested]))
 		self.assertEqual(frappe.db.get_value("Clinic Domain", subdomain, "is_primary"), 1)
 		self.assertFalse(frappe.db.get_value("Clinic Domain", nested, "is_primary"))
-		self.assertEqual(domains.platform_subdomain(company), subdomain)
-		self.assertEqual(passwords.platform_subdomain(company), subdomain)
+
+	def test_a_nested_name_never_becomes_primary_when_a_primary_domain_is_withdrawn(self):
+		# The clinic has a second domain of its own, so the first is withdrawn at once and another
+		# becomes primary: the second own domain, although the nested name is older.
+		domain, claim = self.only_domain("first-own")
+		company = self.f.A.company
+		nested = self.nested_name()
+		second = self.verified("second-own")
+		domains._make_primary(frappe.get_doc("Clinic Domain", domain))
+		RECORDS.pop(domains.txt_name(domain))  # only the first one's record is gone
+		self.overdue(claim)
+		domains.recheck_verified()
+		self.assertFalse(frappe.db.exists("Clinic Domain", domain))
+		self.assertEqual(frappe.db.get_value("Clinic Domain", second, "is_primary"), 1)
+		self.assertFalse(frappe.db.get_value("Clinic Domain", nested, "is_primary"))
+		self.assertEqual(domains._primary_after_withdrawal(company), second)
+		# with nothing but the nested name left, nothing is offered as primary
+		frappe.db.set_value("Clinic Domain", second, "dns_verified", 0)
+		self.assertIsNone(domains._primary_after_withdrawal(company))
 
 	def test_the_platform_domain_can_be_moved_by_hand_in_the_documented_order(self):
 		# contracts/provisioning.md, "Moving the platform domain": the form refuses the change
