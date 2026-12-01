@@ -340,7 +340,7 @@ def _enqueue(signup: str) -> None:
 @frappe.whitelist(methods=["POST"])
 def retry(signup: str) -> None:
 	"""Platform Admin: provision a Held signup, or run a Failed one again from the start."""
-	frappe.only_for(domains.PLATFORM_ADMIN_ROLES)
+	tenancy.only_platform(domains.PLATFORM_ADMIN_ROLES)
 	doc = frappe.get_doc(SIGNUP, signup, for_update=True)
 	if doc.status not in (FAILED, HELD):
 		frappe.throw(_("Only a held or failed signup can be provisioned."))
@@ -363,7 +363,7 @@ def release_held(
 
 	Returns how many matched. They are released by a background job (there can be thousands), which
 	tells the caller the outcome in a notification."""
-	frappe.only_for(domains.PLATFORM_ADMIN_ROLES)
+	tenancy.only_platform(domains.PLATFORM_ADMIN_ROLES)
 	if not (since or until or ip or email_domain or cint(all)):
 		frappe.throw(_("Say which held signups to release, or pass all=1 to release every one."))
 	if ip:
@@ -462,7 +462,7 @@ def _release_if_held(name: str) -> int:
 def resend_activation(signup: str) -> None:
 	"""Platform Admin: email a new activation link (the old one stops working) to a clinic admin who
 	never set a password, for example after the link expired."""
-	frappe.only_for(domains.PLATFORM_ADMIN_ROLES)
+	tenancy.only_platform(domains.PLATFORM_ADMIN_ROLES)
 	doc = frappe.get_doc(SIGNUP, signup, for_update=True)
 	if doc.status != PROVISIONED or not _awaits_activation(doc):
 		frappe.throw(_("This signup's admin has no activation pending."))
@@ -474,7 +474,7 @@ def resend_activation(signup: str) -> None:
 def release(signup: str) -> None:
 	"""Platform Admin, after review: free a Held or Failed signup's slug and Company name. Never for
 	a clinic that ever existed (its address and name stay taken)."""
-	frappe.only_for(domains.PLATFORM_ADMIN_ROLES)
+	tenancy.only_platform(domains.PLATFORM_ADMIN_ROLES)
 	doc = frappe.get_doc(SIGNUP, signup, for_update=True)
 	if doc.status not in (FAILED, HELD):
 		frappe.throw(_("Only a held or failed signup can be released."))

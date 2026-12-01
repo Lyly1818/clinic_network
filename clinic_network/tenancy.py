@@ -10,6 +10,9 @@ from clinic_network import dispatch
 DOMAIN_CACHE_KEY = "clinic_network:domain_map"
 PLATFORM_ROLES = frozenset({"Platform Admin", "Platform Billing"})
 SUPERUSER_ROLES = frozenset({"System Manager", "Administrator"})
+SUPPORT_ROLE = "Platform Support"  # support access (spec 3.5; support_access.py)
+# Roles of the platform's own staff: a clinic member never holds one (wave 2 isolation review M1).
+PLATFORM_STAFF_ROLES = PLATFORM_ROLES | {SUPPORT_ROLE}
 # Roles clinic members may hold that clinic_network defines (rows still filtered to their clinic).
 CLINIC_ROLES = frozenset({"Clinic Auditor"})
 
@@ -247,6 +250,16 @@ def unrestricted(user: str | None) -> bool:
 	return access(user)[0] == ALL
 
 
+def only_platform(roles) -> None:
+	"""`frappe.only_for(roles)` for a platform action, and the caller must act as platform staff
+	(access class `platform` or `all`). A role alone isn't enough: a clinic member who was given a
+	platform role would pass only_for while every permission hook still treats them as their
+	clinic's, and the action reaches other clinics (wave 2 isolation review M1)."""
+	frappe.only_for(roles)
+	if access()[0] not in (PLATFORM, ALL):
+		frappe.throw(_("This action is for platform staff."), frappe.PermissionError)
+
+
 def check_agent_callback():
 	"""Frappe Flow's daemon calls back (as Guest, authenticated by a shared secret) to run each tool
 	of a run as the session's owner, so no request check sees those calls. Refuse the callback for
@@ -416,6 +429,8 @@ def validate_user_permission(doc, method=None):
 		)
 	if set(frappe.get_roles(doc.user)) & SUPERUSER_ROLES:
 		frappe.throw(_("A clinic member can't hold the System Manager role."))
+	if set(frappe.get_roles(doc.user)) & PLATFORM_STAFF_ROLES:
+		frappe.throw(_("A clinic member can't hold a platform role."))
 	if set(frappe.get_roles(doc.user)) & FLOW_ROLES:
 		frappe.throw(_("A clinic member can't hold the Flow User role."))
 
@@ -426,7 +441,8 @@ def validate_patient_portal_user(doc, method=None):
 	if not doc.get("user_id") or not doc.has_value_changed("user_id") or not clinic_companies():
 		return
 	user = doc.user_id
-	if user in ("Administrator", "Guest") or set(frappe.get_roles(user)) & (PLATFORM_ROLES | SUPERUSER_ROLES):
+	refused = PLATFORM_STAFF_ROLES | SUPERUSER_ROLES
+	if user in ("Administrator", "Guest") or set(frappe.get_roles(user)) & refused:
 		frappe.throw(_("{0} can't be a portal client.").format(user), frappe.PermissionError)
 	staff_of = set(
 		frappe.get_all("User Permission", filters={"user": user, "allow": "Company"}, pluck="for_value")
@@ -457,3 +473,5 @@ def validate_user_roles(doc, method=None):
 		return
 	if roles & SUPERUSER_ROLES and user_clinics(doc.name):
 		frappe.throw(_("A clinic member can't hold the System Manager role."))
+	if roles & PLATFORM_STAFF_ROLES and user_clinics(doc.name):
+		frappe.throw(_("A clinic member can't hold a platform role."))

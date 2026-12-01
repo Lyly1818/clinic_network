@@ -391,7 +391,7 @@ def remove_domain(domain: str) -> None:
 @frappe.whitelist(methods=["POST"])
 def set_tls_status(domain: str, status: str) -> None:
 	"""Platform Admin: record a certificate installed by hand (the default issuer's path)."""
-	frappe.only_for(PLATFORM_ADMIN_ROLES)
+	tenancy.only_platform(PLATFORM_ADMIN_ROLES)
 	if status not in TLS_STATUSES:
 		frappe.throw(_("Unknown TLS status."))
 	domain = normalise(domain)

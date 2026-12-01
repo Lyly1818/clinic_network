@@ -29,7 +29,7 @@ AUDIT_LOG = "Clinic Audit Log"
 CLINIC_ADMIN = domains.CLINIC_ADMIN
 # The role that marks a dedicated support account. Not a platform role: outside a grant its holder
 # has no access at all (access class `nobody`).
-SUPPORT_ROLE = "Platform Support"
+SUPPORT_ROLE = tenancy.SUPPORT_ROLE
 # The only roles a support account may hold besides the support role (an allow-list): the clinic's
 # working roles. Anything else (platform, superuser, Clinic Admin, Clinic Auditor, Website Manager,
 # Script Manager, ...) makes the account ineligible. The roles are recorded on the grant when it is

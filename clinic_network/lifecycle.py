@@ -13,7 +13,7 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, cint, formatdate, get_datetime, getdate, now_datetime, today
 
-from clinic_network import transaction
+from clinic_network import tenancy, transaction
 
 # --- states and transitions ------------------------------------------------------------------------
 
@@ -208,7 +208,7 @@ def change_status(company: str, status: str, reason: str, expected_from: str) ->
 	"""Desk: a platform admin changes a clinic's status by hand (allowed transitions only).
 	`expected_from` is the status the admin saw: if the clinic moved on since (it paid while the
 	admin was cancelling it), nothing changes and the admin is told to reload."""
-	frappe.only_for(("Platform Admin", "System Manager"))
+	tenancy.only_platform(("Platform Admin", "System Manager"))
 	_check_arguments(status, reason, "Platform Admin", expected_from)
 	current = _locked(company).status
 	if current != expected_from:
