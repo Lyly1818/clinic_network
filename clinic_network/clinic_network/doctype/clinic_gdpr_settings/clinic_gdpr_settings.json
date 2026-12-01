@@ -1,0 +1,127 @@
+{
+ "actions": [],
+ "creation": "2026-12-01 18:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "template_version",
+  "due_soon_days",
+  "section_1",
+  "template_help",
+  "controller",
+  "dpo_contact",
+  "purposes",
+  "data_subjects",
+  "personal_data",
+  "recipients",
+  "processors",
+  "transfers",
+  "retention",
+  "security_measures"
+ ],
+ "fields": [
+  {
+   "fieldname": "template_version",
+   "fieldtype": "Data",
+   "label": "Template Version",
+   "default": "1",
+   "description": "Recorded on each Processing Record made from this template."
+  },
+  {
+   "fieldname": "due_soon_days",
+   "fieldtype": "Int",
+   "label": "Remind Before Due (Days)",
+   "default": "7",
+   "non_negative": 1,
+   "description": "0 or empty: 7 days."
+  },
+  {
+   "fieldname": "section_1",
+   "fieldtype": "Section Break",
+   "label": "Processing Record template"
+  },
+  {
+   "fieldname": "template_help",
+   "fieldtype": "HTML",
+   "options": "<p>{clinic_name} is replaced by the clinic's name.</p>"
+  },
+  {
+   "fieldname": "controller",
+   "fieldtype": "Small Text",
+   "label": "Controller (Name and Contact)"
+  },
+  {
+   "fieldname": "dpo_contact",
+   "fieldtype": "Small Text",
+   "label": "Data Protection Officer"
+  },
+  {
+   "fieldname": "purposes",
+   "fieldtype": "Text",
+   "label": "Purposes of Processing"
+  },
+  {
+   "fieldname": "data_subjects",
+   "fieldtype": "Small Text",
+   "label": "Categories of Data Subjects"
+  },
+  {
+   "fieldname": "personal_data",
+   "fieldtype": "Text",
+   "label": "Categories of Personal Data"
+  },
+  {
+   "fieldname": "recipients",
+   "fieldtype": "Text",
+   "label": "Categories of Recipients"
+  },
+  {
+   "fieldname": "processors",
+   "fieldtype": "Text",
+   "label": "Processors"
+  },
+  {
+   "fieldname": "transfers",
+   "fieldtype": "Small Text",
+   "label": "Transfers to Third Countries"
+  },
+  {
+   "fieldname": "retention",
+   "fieldtype": "Small Text",
+   "label": "Retention Periods"
+  },
+  {
+   "fieldname": "security_measures",
+   "fieldtype": "Text",
+   "label": "Technical and Organisational Security Measures"
+  }
+ ],
+ "issingle": 1,
+ "links": [],
+ "modified": "2026-12-01 18:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Clinic GDPR Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "Platform Admin",
+   "read": 1,
+   "write": 1,
+   "create": 0,
+   "report": 0,
+   "print": 0
+  },
+  {
+   "role": "System Manager",
+   "read": 1,
+   "write": 1,
+   "create": 0,
+   "report": 0
+  }
+ ],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

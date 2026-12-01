@@ -1,0 +1,137 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-01 18:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "company",
+  "template_version",
+  "last_reviewed_on",
+  "section_1",
+  "controller",
+  "dpo_contact",
+  "purposes",
+  "data_subjects",
+  "personal_data",
+  "recipients",
+  "processors",
+  "transfers",
+  "retention",
+  "security_measures"
+ ],
+ "fields": [
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Clinic",
+   "options": "Company",
+   "reqd": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "search_index": 1,
+   "set_only_once": 1,
+   "read_only": 1,
+   "no_copy": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "template_version",
+   "fieldtype": "Data",
+   "label": "Template Version",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "last_reviewed_on",
+   "fieldtype": "Date",
+   "label": "Last Reviewed On"
+  },
+  {
+   "fieldname": "section_1",
+   "fieldtype": "Section Break",
+   "label": "Record of processing activities (GDPR Art. 30)"
+  },
+  {
+   "fieldname": "controller",
+   "fieldtype": "Small Text",
+   "label": "Controller (Name and Contact)"
+  },
+  {
+   "fieldname": "dpo_contact",
+   "fieldtype": "Small Text",
+   "label": "Data Protection Officer"
+  },
+  {
+   "fieldname": "purposes",
+   "fieldtype": "Text",
+   "label": "Purposes of Processing"
+  },
+  {
+   "fieldname": "data_subjects",
+   "fieldtype": "Small Text",
+   "label": "Categories of Data Subjects"
+  },
+  {
+   "fieldname": "personal_data",
+   "fieldtype": "Text",
+   "label": "Categories of Personal Data"
+  },
+  {
+   "fieldname": "recipients",
+   "fieldtype": "Text",
+   "label": "Categories of Recipients"
+  },
+  {
+   "fieldname": "processors",
+   "fieldtype": "Text",
+   "label": "Processors"
+  },
+  {
+   "fieldname": "transfers",
+   "fieldtype": "Small Text",
+   "label": "Transfers to Third Countries"
+  },
+  {
+   "fieldname": "retention",
+   "fieldtype": "Small Text",
+   "label": "Retention Periods"
+  },
+  {
+   "fieldname": "security_measures",
+   "fieldtype": "Text",
+   "label": "Technical and Organisational Security Measures"
+  }
+ ],
+ "links": [],
+ "modified": "2026-12-01 18:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Processing Record",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "Clinic Admin",
+   "read": 1,
+   "write": 1,
+   "report": 1,
+   "print": 1,
+   "export": 1
+  },
+  {
+   "role": "Clinic Auditor",
+   "read": 1,
+   "report": 1,
+   "print": 1
+  },
+  {
+   "role": "System Manager",
+   "read": 1,
+   "report": 1
+  }
+ ],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

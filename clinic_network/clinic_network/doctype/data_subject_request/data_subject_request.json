@@ -1,0 +1,234 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-01 18:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "requester",
+  "requester_email",
+  "patient",
+  "right",
+  "details",
+  "column_break_1",
+  "company",
+  "status",
+  "received_on",
+  "due_on",
+  "handled_by",
+  "completed_on",
+  "response_section",
+  "response",
+  "export_section",
+  "export",
+  "disclosed_on",
+  "erasure_section",
+  "erasure_reviewed_on",
+  "erased_on",
+  "erasure_review",
+  "due_soon_reminded",
+  "overdue_reminded_on"
+ ],
+ "fields": [
+  {
+   "fieldname": "requester",
+   "fieldtype": "Data",
+   "label": "Requester",
+   "reqd": 1,
+   "in_list_view": 1,
+   "description": "Who made the request (the data subject, or the person acting for them)."
+  },
+  {
+   "fieldname": "requester_email",
+   "fieldtype": "Data",
+   "label": "Requester Email",
+   "options": "Email"
+  },
+  {
+   "fieldname": "patient",
+   "fieldtype": "Link",
+   "label": "Patient",
+   "options": "Patient",
+   "in_standard_filter": 1,
+   "search_index": 1,
+   "description": "The clinic's record of the data subject, once identified."
+  },
+  {
+   "fieldname": "right",
+   "fieldtype": "Select",
+   "label": "Right",
+   "options": "Access\nRectification\nErasure\nRestriction\nPortability\nObjection",
+   "reqd": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "details",
+   "fieldtype": "Small Text",
+   "label": "Details"
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Clinic",
+   "options": "Company",
+   "reqd": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "search_index": 1,
+   "set_only_once": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "label": "Status",
+   "options": "Open\nIn Progress\nCompleted\nRefused",
+   "default": "Open",
+   "reqd": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "received_on",
+   "fieldtype": "Date",
+   "label": "Received On",
+   "reqd": 1,
+   "default": "Today"
+  },
+  {
+   "fieldname": "due_on",
+   "fieldtype": "Date",
+   "label": "Due On",
+   "read_only": 1,
+   "in_list_view": 1,
+   "no_copy": 1,
+   "description": "Received on + 30 days (GDPR Art. 12(3))."
+  },
+  {
+   "fieldname": "handled_by",
+   "fieldtype": "Link",
+   "label": "Handled By",
+   "options": "User"
+  },
+  {
+   "fieldname": "completed_on",
+   "fieldtype": "Date",
+   "label": "Completed On",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "response_section",
+   "fieldtype": "Section Break",
+   "label": "Response"
+  },
+  {
+   "fieldname": "response",
+   "fieldtype": "Text",
+   "label": "Response",
+   "description": "What was done, or why the request was refused. Required to close it."
+  },
+  {
+   "fieldname": "export_section",
+   "fieldtype": "Section Break",
+   "label": "Access and portability"
+  },
+  {
+   "fieldname": "export",
+   "fieldtype": "Link",
+   "label": "Export",
+   "options": "Clinic Data Export",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "disclosed_on",
+   "fieldtype": "Datetime",
+   "label": "Disclosed On",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "erasure_section",
+   "fieldtype": "Section Break",
+   "label": "Erasure"
+  },
+  {
+   "fieldname": "erasure_reviewed_on",
+   "fieldtype": "Datetime",
+   "label": "Erasure Reviewed On",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "erased_on",
+   "fieldtype": "Datetime",
+   "label": "Erased On",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "erasure_review",
+   "fieldtype": "Long Text",
+   "label": "Erasure Review",
+   "read_only": 1,
+   "no_copy": 1,
+   "description": "Per DocType: what was kept and why (Retention Rule), and what may be erased."
+  },
+  {
+   "fieldname": "due_soon_reminded",
+   "fieldtype": "Check",
+   "label": "Due Soon Reminder Sent",
+   "hidden": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "overdue_reminded_on",
+   "fieldtype": "Date",
+   "label": "Overdue Reminder Sent On",
+   "hidden": 1,
+   "read_only": 1,
+   "no_copy": 1
+  }
+ ],
+ "links": [],
+ "modified": "2026-12-01 18:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Data Subject Request",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "Clinic Admin",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "report": 1,
+   "print": 1,
+   "export": 1
+  },
+  {
+   "role": "Clinic Auditor",
+   "read": 1,
+   "report": 1,
+   "print": 1
+  },
+  {
+   "role": "System Manager",
+   "read": 1,
+   "report": 1
+  }
+ ],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "requester",
+ "track_changes": 1
+}

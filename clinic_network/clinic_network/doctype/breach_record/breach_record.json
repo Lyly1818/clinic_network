@@ -1,0 +1,197 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-01 18:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "source",
+  "incident",
+  "detected_on",
+  "aware_on",
+  "clinic_notified_on",
+  "description",
+  "data_affected",
+  "people_affected",
+  "people_description",
+  "column_break_1",
+  "company",
+  "status",
+  "authority_deadline",
+  "authority_notification",
+  "authority_notified_on",
+  "authority_reference",
+  "not_required_reason",
+  "people_notified_on",
+  "actions_section",
+  "actions"
+ ],
+ "fields": [
+  {
+   "fieldname": "source",
+   "fieldtype": "Select",
+   "label": "Source",
+   "options": "Clinic\nPlatform",
+   "default": "Clinic",
+   "read_only": 1,
+   "in_list_view": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "incident",
+   "fieldtype": "Data",
+   "label": "Platform Incident",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "detected_on",
+   "fieldtype": "Datetime",
+   "label": "Detected On",
+   "reqd": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "aware_on",
+   "fieldtype": "Datetime",
+   "label": "Clinic Aware On",
+   "no_copy": 1,
+   "description": "When the clinic became aware of the breach. The 72 hours run from here."
+  },
+  {
+   "fieldname": "clinic_notified_on",
+   "fieldtype": "Datetime",
+   "label": "Notified By Platform On",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "description",
+   "fieldtype": "Text",
+   "label": "Description",
+   "reqd": 1
+  },
+  {
+   "fieldname": "data_affected",
+   "fieldtype": "Small Text",
+   "label": "Data Affected"
+  },
+  {
+   "fieldname": "people_affected",
+   "fieldtype": "Int",
+   "label": "People Affected"
+  },
+  {
+   "fieldname": "people_description",
+   "fieldtype": "Small Text",
+   "label": "People Affected (Description)"
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Clinic",
+   "options": "Company",
+   "reqd": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "search_index": 1,
+   "set_only_once": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "label": "Status",
+   "options": "Open\nClosed",
+   "default": "Open",
+   "reqd": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "authority_deadline",
+   "fieldtype": "Datetime",
+   "label": "Authority Deadline",
+   "read_only": 1,
+   "in_list_view": 1,
+   "no_copy": 1,
+   "description": "72 hours after the clinic became aware (GDPR Art. 33), where notification is required."
+  },
+  {
+   "fieldname": "authority_notification",
+   "fieldtype": "Select",
+   "label": "Authority Notification",
+   "options": "To be assessed\nRequired\nNot required",
+   "default": "To be assessed",
+   "reqd": 1
+  },
+  {
+   "fieldname": "authority_notified_on",
+   "fieldtype": "Datetime",
+   "label": "Authority Notified On"
+  },
+  {
+   "fieldname": "authority_reference",
+   "fieldtype": "Data",
+   "label": "Authority Reference"
+  },
+  {
+   "fieldname": "not_required_reason",
+   "fieldtype": "Small Text",
+   "label": "Why Notification Isn't Required"
+  },
+  {
+   "fieldname": "people_notified_on",
+   "fieldtype": "Datetime",
+   "label": "People Notified On"
+  },
+  {
+   "fieldname": "actions_section",
+   "fieldtype": "Section Break",
+   "label": "Actions"
+  },
+  {
+   "fieldname": "actions",
+   "fieldtype": "Text",
+   "label": "Actions Taken"
+  }
+ ],
+ "links": [],
+ "modified": "2026-12-01 18:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Breach Record",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "Clinic Admin",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "report": 1,
+   "print": 1,
+   "export": 1
+  },
+  {
+   "role": "Clinic Auditor",
+   "read": 1,
+   "report": 1,
+   "print": 1
+  },
+  {
+   "role": "System Manager",
+   "read": 1,
+   "report": 1
+  }
+ ],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "detected_on",
+ "track_changes": 1
+}
