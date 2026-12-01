@@ -6,6 +6,7 @@ Frappe stores once), users, versions, shares, deleted-document copies and sealed
 Review fixes (PR 15) added: planted file paths, global search and password rows, a record name
 reused by the other clinic, the users' own framework rows, a crash inside a record batch with a
 real rollback, and the audit log kept (decision D5).
+The clinic's addresses (review N4-S3 of PR 19): after the purge none of its hosts resolves to it.
 """
 
 import hashlib
@@ -20,7 +21,7 @@ from frappe.utils import add_to_date, now_datetime
 from frappe.utils.global_search import sync_value
 from frappe.utils.password import set_encrypted_password
 
-from clinic_network import api, audit, data, lifecycle, tenancy
+from clinic_network import api, audit, data, domains, lifecycle, provisioning, tenancy
 from clinic_network.data import export, purge
 from clinic_network.tests.data_helpers import (
 	archive,
@@ -31,10 +32,13 @@ from clinic_network.tests.data_helpers import (
 	throwaway_clinic,
 )
 from clinic_network.tests.fixtures import ensure_master_key, make_two_clinics
+from clinic_network.tests.provisioning_helpers import PLATFORM_DOMAIN, configure
 
 SHARED = b"synthetic content stored once for both clinics"
 FRAMEWORK_TABLES = ("__global_search", "__Auth")
 USER_ROWS = (("Activity Log", "user"), ("Notification Log", "for_user"))
+CLAIM = "Clinic Domain Claim"
+HOLD = "Clinic Reset Hold"
 
 
 def file_path(name: str) -> str:
@@ -83,6 +87,8 @@ def snapshot(company: str) -> str:
 	]
 	out["account"] = data.rows("Clinic Account", {"name": company})
 	out["domains"] = data.rows("Clinic Domain", {"company": company})
+	out["claims"] = data.rows(CLAIM, {"company": company})
+	out["holds"] = data.rows(HOLD, {"company": company})
 	out["seals"] = data.rows("Clinic Audit Seal", {"company": company})
 	out["audit"] = data.rows("Clinic Audit Log", {"company": company})
 	out["deleted"] = [
@@ -93,7 +99,50 @@ def snapshot(company: str) -> str:
 	return json.dumps(out, default=str, sort_keys=True)
 
 
-class TestPurge(IntegrationTestCase):
+class PurgeCase(IntegrationTestCase):
+	def setUp(self):
+		commits = no_commits()
+		commits.start()
+		self.addCleanup(commits.stop)
+		# The purge commits per batch and rolls back a failed one. Tests can't commit: a savepoint
+		# stands in for each commit, and a rollback goes back to the latest one, as it would.
+		self.crashes, self.record_commits, self.in_records = [], 0, False
+		for name, fake in (("_commit", self.fake_commit), ("_rollback", self.fake_rollback)):
+			patcher = patch.object(purge, name, side_effect=fake)
+			patcher.start()
+			self.addCleanup(patcher.stop)
+		real_doctype = purge._Purge._doctype
+
+		def tracking(purger, doctype):
+			self.in_records = True  # past the users step
+			return real_doctype(purger, doctype)
+
+		patcher = patch.object(purge._Purge, "_doctype", tracking)
+		patcher.start()
+		self.addCleanup(patcher.stop)
+		# DNS: a purge test never asks a real resolver; `records` is what the fake one answers.
+		self.records: dict[str, list[str]] = {}
+		patcher = patch.object(
+			domains, "txt_records", side_effect=lambda name: list(self.records.get(name, []))
+		)
+		patcher.start()
+		self.addCleanup(patcher.stop)
+
+	def fake_commit(self):
+		if self.in_records:
+			self.record_commits += 1
+		for crash in list(self.crashes):
+			if crash():  # a worker killed while committing: this batch is lost
+				self.crashes.remove(crash)
+				raise RuntimeError("synthetic: worker killed")
+		frappe.db.savepoint("purge_test")
+
+	def fake_rollback(self):
+		frappe.db.rollback(save_point="purge_test")
+		self.in_records = False
+
+
+class TestPurge(PurgeCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
@@ -150,40 +199,6 @@ class TestPurge(IntegrationTestCase):
 			}
 		).insert()
 		tenancy.clear_membership_cache()
-
-	def setUp(self):
-		commits = no_commits()
-		commits.start()
-		self.addCleanup(commits.stop)
-		# The purge commits per batch and rolls back a failed one. Tests can't commit: a savepoint
-		# stands in for each commit, and a rollback goes back to the latest one, as it would.
-		self.crashes, self.record_commits, self.in_records = [], 0, False
-		for name, fake in (("_commit", self.fake_commit), ("_rollback", self.fake_rollback)):
-			patcher = patch.object(purge, name, side_effect=fake)
-			patcher.start()
-			self.addCleanup(patcher.stop)
-		real_doctype = purge._Purge._doctype
-
-		def tracking(purger, doctype):
-			self.in_records = True  # past the users step
-			return real_doctype(purger, doctype)
-
-		patcher = patch.object(purge._Purge, "_doctype", tracking)
-		patcher.start()
-		self.addCleanup(patcher.stop)
-
-	def fake_commit(self):
-		if self.in_records:
-			self.record_commits += 1
-		for crash in list(self.crashes):
-			if crash():  # a worker killed while committing: this batch is lost
-				self.crashes.remove(crash)
-				raise RuntimeError("synthetic: worker killed")
-		frappe.db.savepoint("purge_test")
-
-	def fake_rollback(self):
-		frappe.db.rollback(save_point="purge_test")
-		self.in_records = False
 
 	def test_a_purge_is_refused_unless_the_lifecycle_allows_it(self):
 		def counts():
@@ -449,6 +464,131 @@ class TestPurge(IntegrationTestCase):
 		self.assertEqual([c.kwargs["company"] for c in jobs], [self.q.company])
 		self.assertEqual(jobs[0].kwargs["job_id"], f"clinic_purge::{self.q.company}")
 		self.assertTrue(jobs[0].kwargs["deduplicate"])
+
+
+class TestPurgeRemovesAddresses(PurgeCase):
+	"""After the purge no host resolves to the clinic (review N4-S3 of PR 19; contract, Purge step 7).
+	Before, its Clinic Domains stayed: a host still pointed at the platform kept resolving to the
+	purged clinic, and a domain a Platform Admin had created by hand for the Archived clinic had no
+	claim, so the daily check never saw it either."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		ensure_master_key()
+		cls.f = make_two_clinics()
+		provisioning.ensure_setup()
+		cls.d = throwaway_clinic("D", "Purge Clinic D (Test)", "PCDT")
+		tenancy.clear_membership_cache()
+
+	def setUp(self):
+		super().setUp()
+		configure()  # the platform domain
+
+	def address(self, company: str, domain: str, **values) -> str:
+		"""A verified Clinic Domain inserted directly, as provisioning or a Platform Admin does."""
+		doc = {"doctype": "Clinic Domain", "domain": domain, "company": company, "dns_verified": 1}
+		frappe.get_doc({**doc, "is_primary": 0, "tls_status": domains.TLS_ACTIVE, **values}).insert()
+		return domain
+
+	def claim(self, company: str, domain: str, status: str, published: bool = False) -> str:
+		frappe.get_doc({"doctype": CLAIM, "company": company, "domain": domain, "status": status}).insert()
+		if published:
+			self.records[domains.txt_name(domain)] = [domains.verification_token(company, domain)]
+		return domain
+
+	def claimed(self, company: str, domain: str, published: bool = False) -> str:
+		"""A domain of the clinic's own that it claimed and verified (the claim first, as when a
+		claim verifies: the domain then isn't taken for one created by hand)."""
+		self.claim(company, domain, domains.CLAIM_VERIFIED, published)
+		return self.address(company, domain)
+
+	def hold(self, company: str, domain: str) -> str:
+		"""The mail hold a withdrawal leaves (domains._hold_set_password_links)."""
+		hold = {"doctype": HOLD, "domain": domain, "company": company, "withdrawn_on": now_datetime()}
+		frappe.get_doc(hold).insert(ignore_permissions=True)
+		return domain
+
+	def test_a_purged_clinics_hosts_resolve_to_nothing_and_other_clinics_keep_theirs(self):
+		d, neighbour = self.d.company, self.f.A.company
+		tag = frappe.generate_hash(length=6).lower()
+		# another clinic with the same kinds of rows: all of them must stay
+		theirs = [
+			self.address(neighbour, f"neighbour-{tag}.{PLATFORM_DOMAIN}"),
+			self.claimed(neighbour, f"neighbour-{tag}.example"),
+		]
+		self.claim(neighbour, f"neighbour-pending-{tag}.example", domains.CLAIM_PENDING)
+		self.hold(neighbour, f"neighbour-withdrawn-{tag}.example")
+
+		subdomain = self.address(d, f"purged-{tag}.{PLATFORM_DOMAIN}", is_primary=1)
+		kept_up = self.claimed(d, f"kept-up-{tag}.example", published=True)  # its record is still there
+		lapsed = self.claimed(d, f"lapsed-{tag}.example")  # its record went after the last daily check
+		pending = self.claim(d, f"pending-{tag}.example", domains.CLAIM_PENDING)
+		withdrawn = self.hold(d, f"withdrawn-{tag}.example")  # withdrawn earlier, while it was failing
+		with patch("frappe.enqueue"):
+			purge_due = archive(d)
+		# Created by hand for the Archived clinic: it gets no claim (domains.ensure_claim), so the
+		# daily check never looks at it and never withdraws it.
+		by_hand = self.address(d, f"by-hand-{tag}.example")
+		self.assertFalse(frappe.db.exists(CLAIM, {"domain": by_hand}))
+		hosts = (subdomain, kept_up, lapsed, by_hand)
+		for host in hosts:
+			self.assertEqual(tenancy.clinic_for_host(host), d, host)
+
+		def others():
+			"""Every other clinic's addresses, claims and holds."""
+			return {dt: data.rows(dt, {"company": ["!=", d]}) for dt in ("Clinic Domain", CLAIM, HOLD)}
+
+		def status(log):
+			return frappe.db.get_value("Clinic Purge Log", log, "status")
+
+		before = others()
+		with freeze_time(purge_due):
+			# Killed while committing the address step: the step is undone and the next run does it.
+			self.crashes = [lambda: not frappe.db.exists("Clinic Domain", by_hand)]
+			log = purge.run(d)
+			self.assertEqual(status(log), "Failed", "the purge never removed the clinic's addresses")
+			tenancy.clear_domain_cache()  # as the real rollback does (after_rollback)
+			self.assertEqual(tenancy.clinic_for_host(by_hand), d)
+			self.assertTrue(frappe.db.exists(CLAIM, {"company": d, "domain": lapsed}))
+			self.assertFalse(frappe.db.exists(HOLD, lapsed))
+			self.assertFalse(frappe.db.get_value("Clinic Account", d, "purged_on"))
+			self.assertTrue(frappe.db.get_value("Clinic Account", d, "wrapped_data_key"))  # addresses first
+			self.assertEqual(purge.run(d), log)
+		self.assertEqual(status(log), "Done")
+
+		for host in hosts:
+			self.assertIsNone(tenancy.clinic_for_host(host), host)
+		self.assertFalse(frappe.get_all(CLAIM, filters={"company": d}))  # the pending one too
+		# its own domains are gone: free for whoever proves control of them next
+		self.assertEqual(frappe.get_all("Clinic Domain", filters={"company": d}, pluck="name"), [subdomain])
+		# its platform address stays the purged clinic's, unverified: it resolves to nothing, and no
+		# new clinic can take the address the old one's clients knew
+		self.assertEqual(
+			frappe.db.get_value("Clinic Domain", subdomain, ["company", "dns_verified", "is_primary"]),
+			(d, 0, 0),
+		)
+		self.assertIsNone(domains.platform_subdomain(d))
+		self.assertFalse(provisioning.slug_available(f"purged-{tag}"))
+		self.assertTrue(provisioning.slug_available(f"unused-{tag}"))
+		# Mail to a domain that no longer verifies stays on hold, for users of any clinic: a hold is
+		# never lifted by the purge, and a claim that goes leaves one unless its record is published.
+		self.assertTrue(frappe.db.exists(HOLD, withdrawn))
+		self.assertTrue(frappe.db.exists(HOLD, lapsed))
+		self.assertTrue(frappe.db.exists(HOLD, by_hand))  # never verified by anyone
+		self.assertFalse(frappe.db.exists(HOLD, kept_up))
+		self.assertFalse(frappe.db.exists(HOLD, pending))
+		self.assertLessEqual({withdrawn, lapsed, by_hand}, domains.suspect_domains())
+
+		# every other clinic keeps its addresses, claims and holds, and its hosts still resolve
+		self.assertEqual(others(), before)
+		for host in (*theirs, self.f.A.domain, self.f.B.domain):
+			self.assertTrue(tenancy.clinic_for_host(host), host)
+		for host in theirs:
+			self.assertEqual(tenancy.clinic_for_host(host), neighbour, host)
+
+		counts = json.loads(frappe.db.get_value("Clinic Purge Log", log, "deleted"))
+		self.assertEqual((counts.get("Clinic Domain"), counts.get(CLAIM)), (3, 3))
 
 
 class TestPurgeUserStepTransaction(IntegrationTestCase):
