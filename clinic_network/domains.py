@@ -864,13 +864,23 @@ def hold_on_removal(claim) -> None:
 		return
 	# (also for a domain created by hand that is removed during its notice period: it never showed
 	# a record, so nothing says whose it is now)
-	if not _failing(claim):
-		try:
-			if _record_published(claim.company, claim.domain):
-				return
-		except DnsLookupFailed:
-			pass  # no answer is no proof either
-	_hold_set_password_links(claim.domain, claim.company)
+	if _failing(claim):
+		_hold_set_password_links(claim.domain, claim.company)
+	else:
+		hold_unless_verifying(claim.domain, claim.company)
+
+
+def hold_unless_verifying(domain: str, company: str) -> None:
+	"""A verified domain is leaving `company`: its mail goes on hold (a Clinic Reset Hold) unless
+	the clinic's verification record is published at this moment. For `hold_on_removal`, and for a
+	verified domain that has no claim to delete (the purge of a clinic whose domain was verified
+	by hand)."""
+	try:
+		if _record_published(company, domain):
+			return
+	except DnsLookupFailed:
+		pass  # no answer is no proof either
+	_hold_set_password_links(domain, company)
 
 
 def hold_mail(doc, method=None) -> None:

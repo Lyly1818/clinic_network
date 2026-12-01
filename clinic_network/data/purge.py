@@ -265,8 +265,9 @@ class _Purge:
 	# --- addresses of the clinic (decision D10)
 
 	def _addresses(self) -> None:
-		"""After this no host resolves to the clinic (`tenancy.clinic_for_host`), and nothing can
-		give it a host again: a Pending claim that verified later would.
+		"""After this no host resolves to the clinic (`tenancy.clinic_for_host`), and nothing gives
+		it a host again: `domains` verifies no claim and accepts no Clinic Domain of an Archived
+		clinic, and no Pending claim is left here either.
 
 		After the records, so that a DNS lookup or a hold that fails never keeps the clinic's data
 		past its date; before the key and the Purged event, so that a purged clinic has no address.
@@ -274,8 +275,9 @@ class _Purge:
 		- Claims go through their controller: `domains.hold_on_removal` keeps the mail of a domain
 		  that no longer verifies on hold, as for any other removal. That hold protects users of
 		  every clinic whose mailbox is on the domain; the purge deletes no Clinic Reset Hold.
-		- A verified domain of the clinic's own without a claim (created by hand for an Archived
-		  clinic: `domains.ensure_claim` gives it none) is checked the same way.
+		- A verified domain of the clinic's own without a claim (verified by hand for an Archived
+		  clinic, before `domains.validate_clinic_domain` refused that: `domains.ensure_claim` gives
+		  it none) is checked the same way (`domains.hold_unless_verifying`).
 		- Its own domains are deleted: free for whoever proves control of them next. The Platform
 		  Admins are told, as at a withdrawal: each has an nginx entry and a certificate to remove.
 		- A name under the platform domain is kept, unverified: it resolves to nothing, and no new
@@ -300,8 +302,7 @@ class _Purge:
 		own = [d for d in addresses if domains.platform_label(d.name) is None]
 		for domain in own:
 			if domain.dns_verified and domain.name not in claimed:
-				unsaved = {"doctype": domains.CLAIM, "company": self.company, "domain": domain.name}
-				domains.hold_on_removal(frappe.get_doc({**unsaved, "status": domains.CLAIM_VERIFIED}))
+				domains.hold_unless_verifying(domain.name, self.company)
 		if own:
 			names = sorted(d.name for d in own)
 			self._delete("Clinic Domain", {"company": self.company, "name": ["in", names]})

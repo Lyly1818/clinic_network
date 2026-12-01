@@ -847,6 +847,25 @@ class TestRecheck(DomainCase):
 		self.assertTrue(any("on hold" in subject for subject in self.notices(self.f.platform, failing)))
 		RECORDS.update(saved)
 
+	def test_a_domain_that_leaves_without_a_claim_is_held_unless_it_verifies(self):
+		# domains.hold_unless_verifying: for a verified domain that leaves its clinic with no claim
+		# to delete (the purge of a clinic whose domain was verified by hand). The rule is
+		# hold_on_removal's: no hold only if the clinic's record is published at that moment.
+		a = self.f.A.company
+		published, missing, silent = own_domain("published"), own_domain("missing"), own_domain("silent")
+		self.publish(published, a)
+		self.publish(missing, self.f.B.company)  # another clinic's record proves nothing
+		for domain in (published, missing, missing):  # twice: one hold, one notice
+			domains.hold_unless_verifying(domain, a)
+		with patch.object(domains, "txt_records", side_effect=domains_unreachable):
+			domains.hold_unless_verifying(silent, a)  # no answer is no proof either
+		self.assertFalse(frappe.db.exists(HOLD, published))
+		for domain in (missing, silent):
+			self.assertEqual(frappe.db.get_value(HOLD, domain, "company"), a, domain)
+			self.assertEqual(len(self.notices(self.f.platform, domain)), 1, domain)
+		self.assertLessEqual({missing, silent}, domains.suspect_domains())
+		self.assertNotIn(published, domains.suspect_domains())
+
 	def test_deleting_a_failing_claim_in_the_desk_keeps_the_hold(self):
 		self.undo_afterwards()
 		domain = self.verified("desk")
