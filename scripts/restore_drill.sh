@@ -19,12 +19,16 @@
 #                        (development benches only; see the runbook)
 #
 # Environment:
-#   DB_ROOT_PASSWORD        MariaDB root password (to create and drop the scratch site)
+#   DB_ROOT_PASSWORD        MariaDB root password (to create and drop the scratch site). Secrets
+#                           never go on a command line (review L5): this one is written, with the
+#                           scratch site's admin password, into the scratch site's own config (0600)
+#                           and gpg reads the backup passphrase from a 0600 file in the work folder.
 #   CLINIC_MASTER_KEY       the master key (from the KMS); never stored with the backups. On a
 #                           development bench whose site config holds it, it is read from there.
 #   BACKUP_ENCRYPTION_KEY   passphrase of encrypted backups (`encrypt_backup`), if they are
 #
-# Steps: back up the site (or take the given backup); check its config holds no master key;
+# Steps: back up the site (or take the given backup); check its config holds no master key (a
+# given backup without its site config fails: the check can't be made);
 # decrypt it; create the scratch site and restore the backup there with its files; mark it a
 # drill site; fingerprint every clinic; extract the clinic; wipe the clinic on the scratch site;
 # dry run; restore; fingerprint every clinic again: each must be what the backup held, byte for
@@ -58,16 +62,25 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/restore-drill.XXXXXX")"
 chmod 700 "$WORK"
 cleanup() {
 	if [[ "$KEEP" == 1 ]]; then
+		[[ -f "sites/$SCRATCH/site_config.json" ]] && strip_secrets "sites/$SCRATCH/site_config.json"
 		echo "Kept: scratch site $SCRATCH and $WORK (backup copies: delete them when done)"
 		return
 	fi
 	if [[ -e "sites/$SCRATCH" ]]; then
-		bench drop-site "$SCRATCH" --force --no-backup --db-root-password "$DB_ROOT_PASSWORD" \
-			--archived-sites-path "$WORK/archived" >/dev/null 2>&1 || echo "Could not drop $SCRATCH" >&2
+		# the root password comes from the scratch site's own config, not the command line
+		bench drop-site "$SCRATCH" --force --no-backup --archived-sites-path "$WORK/archived" \
+			>/dev/null 2>&1 || echo "Could not drop $SCRATCH" >&2
+	fi
+	if [[ -f "sites/$SCRATCH/site_config.json" ]]; then
+		strip_secrets "sites/$SCRATCH/site_config.json"
+		echo "sites/$SCRATCH is still there: remove it and its database by hand" >&2
 	fi
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
+strip_secrets() { # strip_secrets <site_config.json>: drop the drill's passwords from a kept site
+	python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); [c.pop(k, None) for k in ("root_password", "admin_password")]; json.dump(c, open(p, "w"), indent=1)' "$1"
+}
 
 # The JSON a `bench execute` printed: its last line.
 run() { # run <site> <method> <kwargs-json>
@@ -98,9 +111,10 @@ conf="$(ls "$BACKUP"-site_config_backup*.json 2>/dev/null | head -n 1)" || true
 plain() { # plain <file>: path of a decrypted copy (or the file itself)
 	if [[ "$1" == *-enc* ]]; then
 		[[ -n "${BACKUP_ENCRYPTION_KEY:-}" ]] || die "$1 is encrypted: set BACKUP_ENCRYPTION_KEY"
-		local out
+		local out pass="$WORK/gpg-passphrase"
 		out="$WORK/plain-$(basename "${1/-enc/}")"
-		gpg --batch --yes --quiet --pinentry-mode loopback --passphrase "$BACKUP_ENCRYPTION_KEY" \
+		[[ -f "$pass" ]] || (umask 077 && printf '%s' "$BACKUP_ENCRYPTION_KEY" >"$pass")
+		gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-file "$pass" \
 			-o "$out" -d "$1" || die "can't decrypt $1"
 		echo "$out"
 	else
@@ -109,9 +123,10 @@ plain() { # plain <file>: path of a decrypted copy (or the file itself)
 }
 
 # --- 2. the master key is not with the backups
+[[ -n "$conf" ]] || die "no site config backup at $BACKUP-site_config_backup*.json: can't check the master key isn't in it"
 if [[ -n "$conf" ]]; then
-	conf_plain="$(plain "$conf")"
-	if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("clinic_master_key") else 1)' "$conf_plain"; then
+	# Frappe never encrypts the site config copy, though its name gets "-enc" (runbook section 2)
+	if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("clinic_master_key") else 1)' "$conf"; then
 		[[ "$ALLOW_KEY" == 1 ]] || die "the backed-up site config holds clinic_master_key: the master key must live in the KMS / environment, not with the backups (runbook)"
 		echo "WARNING: the backed-up site config holds clinic_master_key (allowed by --allow-key-in-config)"
 	fi
@@ -125,24 +140,36 @@ export CLINIC_MASTER_KEY
 
 # --- 3. restore the backup on a scratch site
 step "Restoring the backup on scratch site $SCRATCH"
-admin_password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 db_plain="$(plain "$db")"
 pub_plain="$(plain "$pub")"
 priv_plain="$(plain "$priv")"
-bench new-site "$SCRATCH" --db-root-password "$DB_ROOT_PASSWORD" --admin-password "$admin_password" >/dev/null
+# The scratch site's own config, 0600, holds the passwords bench needs (root, and a random admin
+# password): bench reads them from there, so none goes on a command line.
+mkdir -p "sites/$SCRATCH"
+(umask 077 && python3 -c 'import json, os, secrets, sys
+json.dump({
+	"db_name": "_drill" + secrets.token_hex(8),
+	"db_password": secrets.token_urlsafe(24),
+	"root_password": os.environ["DB_ROOT_PASSWORD"],
+	"admin_password": secrets.token_urlsafe(24),
+}, open(sys.argv[1], "w"))' "sites/$SCRATCH/site_config.json")
+bench new-site "$SCRATCH" --force </dev/null >/dev/null
 # Before the data arrives: a copy of the site must never run jobs or send mail.
 bench --site "$SCRATCH" set-config pause_scheduler 1 >/dev/null
 bench --site "$SCRATCH" set-config mute_emails 1 >/dev/null
 bench --site "$SCRATCH" set-config restore_drill_site 1 >/dev/null
 bench --site "$SCRATCH" restore "$db_plain" --with-public-files "$pub_plain" \
-	--with-private-files "$priv_plain" --db-root-password "$DB_ROOT_PASSWORD" \
-	--admin-password "$admin_password" --force >/dev/null
+	--with-private-files "$priv_plain" --force </dev/null >/dev/null
 
 # --- 4. fingerprint, extract, wipe, dry run, restore, fingerprint
 step "Fingerprinting every clinic as the backup holds it"
 run "$SCRATCH" clinic_network.data.restore.fingerprints "{}" >"$WORK/before.json"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if sys.argv[2] in d else 1)' \
 	"$WORK/before.json" "$COMPANY" || die "$COMPANY is not a clinic in the backup"
+
+step "Checking the master key opens $COMPANY's data key from the backup"
+key="$(run "$SCRATCH" clinic_network.data.restore.key_check "$(kwargs company "$COMPANY")")"
+[[ "$(json_get "$key" 'd["unwraps"]')" == "True" ]] || die "the master key doesn't unwrap $COMPANY's data key: wrong CLINIC_MASTER_KEY, or a backup of another site"
 
 step "Extracting $COMPANY"
 source_name="drill-extract.zip"
@@ -158,6 +185,13 @@ status="$(json_get "$check" 'd["status"]')"
 echo "   refusals: $(json_get "$check" 'd["report"].get("refusals")')"
 echo "   files: $(json_get "$check" 'd["report"].get("files")')"
 [[ "$status" == "Ready" ]] || die "dry run status $status"
+decrypts="$(json_get "$check" 'd["report"]["ciphertext"]["decrypts"]')"
+if [[ "$decrypts" == "0" ]]; then
+	echo "   NOTE: $COMPANY holds no encrypted values: the master key is proven by unwrapping its data key"
+	echo "         only; pick a clinic with encrypted fields to prove stored values decrypt."
+else
+	echo "   encrypted values that decrypt with the master key: $decrypts"
+fi
 
 step "Restore"
 log="$(json_get "$check" 'd["log"]')"
