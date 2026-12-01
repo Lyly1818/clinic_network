@@ -1621,6 +1621,30 @@ class TestClinicDomainGuards(DomainCase):
 		self.assertFalse(frappe.db.exists(CLAIM, {"company": a, "domain": ["in", [kept.name, *late]]}))
 		self.assertEqual(tenancy.clinic_for_host(theirs.name), self.f.B.company)
 
+	def test_an_archived_clinic_gets_no_new_domain_of_its_own(self):
+		# Not an unverified one either. Once the clinic is purged nothing removes such a row, and a
+		# domain that has a Clinic Domain verifies for no other clinic ("already in use"): its real
+		# owner would be locked out. An address under the platform domain is no clinic's to claim,
+		# so that one is accepted unverified: a move of the platform domain inserts it.
+		a, b = self.f.A.company, self.f.B.company
+		late = own_domain("late")
+		moved = f"moved-{frappe.generate_hash(length=6).lower()}.{PLATFORM_DOMAIN}"
+		with archived(a), set_user(self.f.platform):
+			with self.assertRaisesRegex(frappe.ValidationError, "archived"):
+				self.insert(late)
+			self.insert(moved)
+			theirs = self.insert(own_domain("another-clinic"), b)  # every other clinic: as before
+		self.assertFalse(frappe.db.exists("Clinic Domain", late))
+		self.assertEqual(frappe.db.get_value("Clinic Domain", theirs.name, "company"), b)
+		tenancy.clear_domain_cache()
+		self.assertIsNone(tenancy.clinic_for_host(moved))
+		# so the domain stays free for the clinic that owns it
+		self.add(self.admin_b, late)
+		self.publish(late, b)
+		with archived(a):
+			self.check(self.admin_b, late)
+		self.assertEqual(tenancy.clinic_for_host(late), b)
+
 	def test_company_cannot_change(self):
 		doc = self.insert(own_domain("move"))
 		doc.company = self.f.B.company
