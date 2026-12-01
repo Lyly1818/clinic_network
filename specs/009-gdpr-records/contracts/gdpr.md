@@ -23,11 +23,12 @@ the purge removes the clinic's with its other records (`frappe.db.delete`, no ho
 
 - **Data Subject Request**: the system fields (`due_on`, `completed_on`, `export`, `disclosed_on`,
   `erasure_review`, `erasure_reviewed_on`, `erased_on`, reminder flags) keep their stored value
-  whatever a client sends. `due_on` = `received_on` + 30 days; `received_on` not in the future;
+  whatever a client sends. `due_on` = `received_on` + 30 days; `received_on` not in the future and
+  not changed after insert (an overdue request can't be made current again);
   `handled_by` a member of this clinic only; Completed or Refused needs `response` and sets
   `completed_on`; Completed with an export needs it Ready and sets `disclosed_on` (+ audit row).
-- **Breach Record**: a new record is `Clinic`-sourced unless made by `notify_breach`; on a
-  `Platform` record `source, incident, detected_on, aware_on, clinic_notified_on, description`
+- **Breach Record**: a new record is `Clinic`-sourced unless made by `notify_breach`; `source` and
+  `incident` never change after insert; on a record stored as `Platform` `source, incident, detected_on, aware_on, clinic_notified_on, description`
   don't change; `aware_on` defaults to the notice (Platform) or `detected_on` (Clinic);
   `authority_deadline` = `aware_on` + 72 h; "Not required" needs `not_required_reason`; Closed with
   "Required" needs `authority_notified_on`; `detected_on` not in the future.
@@ -67,14 +68,19 @@ gdpr.daily()                                 # scheduler
   `erasable`, `reason`, `keep_until`, `carriers`. Order of reasons: accountability DocTypes
   (`gdpr.ACCOUNTABILITY`) kept; records found only through another record (carriers) kept; no
   enabled rule → kept; else per record `add_years(anchor, years) > today` → kept, else erasable
-  (anchor: the record's `creation`, or the newest `creation` among the patient's records). DocTypes
+  (anchor: the record's `creation`, or the newest `creation` among the patient's records outside
+  `ACCOUNTABILITY`, so the request itself doesn't restart the clock). DocTypes
   withheld by `clinic_export_exclude` are listed as kept. The Patient is erasable only if no other
   non-accountability row keeps a record and its own rule allows.
 - **review_erasure** stores the plan (without record names) in `erasure_review` and
-  `erasure_reviewed_on`. **erase** computes the plan again, deletes the erasable records (Patient
-  last) one by one in a savepoint with `frappe.delete_doc(..., delete_permanently=True)` as the
-  admin; a failure keeps the record and appends "not deleted (<ErrorClass>): <why>" to the reason;
-  stores the outcome (`erased` per row) and `erased_on`. Never touches another clinic's records
+  `erasure_reviewed_on`. Both lock the request and check the patient is the clinic's. **erase**
+  refuses while an export of the patient is Queued or Running; computes the plan again; deletes the
+  erasable records (Patient last, only if no non-accountability row keeps a record) one by one in
+  a savepoint with `frappe.delete_doc(..., delete_permanently=True)` as the admin, with their
+  Versions and Comments in the same savepoint; a failure keeps the record and appends "not deleted
+  (<ErrorClass>): <why>" to the reason; if anything was erased, the ZIPs of the patient's Ready
+  exports are removed and those exports marked Expired; stores the outcome (`erased` per row) and
+  `erased_on`. Never touches another clinic's records
   (every selection filters on the clinic).
 - **notify_breach**: platform roles only and not a clinic member; locks the incident; for each
   row without `breach_record` (skipping purged clinics), inside
@@ -107,7 +113,7 @@ doc_events = {
 	"Processing Record": {"on_trash": "clinic_network.audit.refuse_delete"},
 	"Clinic Breach Incident": {"on_trash": "clinic_network.audit.refuse_delete"},
 }
-ignore_links_on_delete = ["Data Subject Request"]
+ignore_links_on_delete = ["Data Subject Request", "Clinic Audit Log"]
 scheduler_events = {"daily": ["clinic_network.gdpr.daily"]}
 ```
 

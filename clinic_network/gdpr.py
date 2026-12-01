@@ -16,7 +16,9 @@ and Clinic Breach Incident (a breach it found, told to each affected clinic sepa
   export for as long as its rules say: the platform deletes at the end of the export window).
 """
 
+import contextlib
 import json
+import os
 
 import frappe
 from frappe import _
@@ -212,6 +214,10 @@ def validate_request(doc) -> None:
 		_restore(doc, DSR_SYSTEM_FIELDS)
 	if not doc.received_on:
 		doc.received_on = today()
+	before = None if doc.is_new() else doc.get_doc_before_save()
+	if before and str(getdate(before.received_on)) != str(getdate(doc.received_on)):
+		# the 30 days run from the recorded receipt: an overdue request can't be made current again
+		frappe.throw(_("The date a request was received can't be changed."))
 	if getdate(doc.received_on) > getdate(today()):
 		frappe.throw(_("A request can't be received in the future."))
 	doc.due_on = due_on(doc.received_on)
@@ -303,7 +309,11 @@ def erasure_plan(company: str, patient: str) -> list[dict]:
 		)
 		for dt, names in selected.items()
 	}
-	last = max((c for rows in created.values() for c in rows.values() if c), default=None)
+	# The patient's last record: their care, not the clinic's own records about the request (M3).
+	last = max(
+		(c for dt, rows in created.items() if dt not in ACCOUNTABILITY for c in rows.values() if c),
+		default=None,
+	)
 	on = getdate(today())
 	plan = []
 	for doctype, names in selected.items():
@@ -408,7 +418,27 @@ def _erasure_request(request: str, capability: str):
 		frappe.throw(_("Link the request to the patient first."))
 	if doc.status in CLOSED:
 		frappe.throw(_("This request is closed."))
+	if frappe.db.get_value("Patient", doc.patient, "company") != company:
+		frappe.throw(_("This patient isn't a patient of the clinic."), frappe.PermissionError)
+	frappe.db.get_value(DSR, doc.name, "name", for_update=True)  # one review or erasure at a time
 	return doc
+
+
+def _patient_exports(company: str, patient: str, statuses) -> list[str]:
+	return frappe.get_all(
+		"Clinic Data Export",
+		filters={"company": company, "kind": export.PATIENT, "patient": patient, "status": ["in", statuses]},
+		pluck="name",
+	)
+
+
+def _expire_patient_exports(company: str, patient: str) -> None:
+	"""The ZIPs of the patient's ready exports hold what was just erased: their files go now, the
+	records stay (accountability) as Expired (review L1)."""
+	for name in _patient_exports(company, patient, (export.READY,)):
+		with contextlib.suppress(FileNotFoundError):
+			os.remove(export.export_path(frappe.get_doc("Clinic Data Export", name)))
+		_system_set("Clinic Data Export", name, {"status": export.EXPIRED})
 
 
 def _stored(plan: list[dict]) -> str:
@@ -431,11 +461,14 @@ def erase(request: str) -> list[dict]:
 	is kept, with the error class as its reason. The Patient goes last, only if nothing else of
 	theirs is kept."""
 	doc = _erasure_request(request, "write")
+	if _patient_exports(doc.company, doc.patient, export.PENDING):
+		frappe.throw(_("An export of this patient is being prepared: erase once it is ready."))
 	plan = erasure_plan(doc.company, doc.patient)
 	patient_row = next((r for r in plan if r["doctype"] == "Patient"), None)
 	for row in sorted(plan, key=lambda r: r["doctype"] == "Patient"):
 		row["erased"] = 0
-		if row is patient_row and any(r["kept"] or r.get("failed") for r in plan if r is not row):
+		others = [r for r in plan if r is not row and r["doctype"] not in ACCOUNTABILITY]
+		if row is patient_row and any(r["kept"] or r.get("failed") for r in others):
 			if row["erasable"]:
 				row.update(kept=1, erasable=0, reason=_("Kept: other records of the patient are kept"))
 			continue
@@ -444,6 +477,7 @@ def erase(request: str) -> list[dict]:
 			try:
 				with transaction.atomic("clinic_gdpr_erase"):
 					frappe.delete_doc(row["doctype"], name, delete_permanently=True)
+					_remove_traces(row["doctype"], name)
 				row["erased"] += 1
 			except TransactionLost:
 				raise
@@ -458,8 +492,17 @@ def erase(request: str) -> list[dict]:
 		row.pop("names", None)
 	for row in plan:
 		row.pop("names", None)
+	if any(r.get("erased") for r in plan):
+		_expire_patient_exports(doc.company, doc.patient)
 	_system_set(DSR, doc.name, {"erasure_review": _stored(plan), "erased_on": now_datetime()})
 	return plan
+
+
+def _remove_traces(doctype: str, name: str) -> None:
+	"""Versions and Comments of an erased record, now and in the same savepoint: Frappe removes
+	them in a job after the commit, which may fail and leave the values in a Version (review L2)."""
+	frappe.db.delete("Version", {"ref_doctype": doctype, "docname": name})
+	frappe.db.delete("Comment", {"reference_doctype": doctype, "reference_name": name})
 
 
 # --- Breach Record ---------------------------------------------------------------------------------
@@ -472,17 +515,13 @@ def validate_breach(doc) -> None:
 		if doc.source not in (None, "", CLINIC_SOURCE) or doc.incident or doc.clinic_notified_on:
 			frappe.throw(_("Only the platform records a breach it reported."))
 		doc.source = CLINIC_SOURCE
-	if not doc.is_new() and doc.source == PLATFORM_SOURCE and not platform:
-		before = doc.get_doc_before_save()
-		changed = [
-			f for f in PLATFORM_BREACH_FIELDS if before and str(before.get(f) or "") != str(doc.get(f) or "")
-		]
+	before = None if doc.is_new() else doc.get_doc_before_save()
+	if before and not platform:
+		# decided on the stored record, so clearing `source` unlocks nothing (review M1)
+		locked = PLATFORM_BREACH_FIELDS if before.source == PLATFORM_SOURCE else ("source", "incident")
+		changed = [f for f in locked if str(before.get(f) or "") != str(doc.get(f) or "")]
 		if changed:
 			frappe.throw(_("What the platform reported can't be changed: {0}").format(", ".join(changed)))
-	if not doc.is_new() and doc.source == CLINIC_SOURCE:
-		before = doc.get_doc_before_save()
-		if before and (before.source != doc.source or (before.incident or "") != (doc.incident or "")):
-			frappe.throw(_("Only the platform records a breach it reported."))
 	if get_datetime(doc.detected_on) > now_datetime():
 		frappe.throw(_("A breach can't be detected in the future."))
 	if not doc.aware_on:

@@ -9,7 +9,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import freeze_time, patch_hooks, set_user
 from frappe.utils import add_days, add_to_date, get_datetime, getdate, now_datetime, today
 
-from clinic_network import gdpr, scope, tenancy
+from clinic_network import audit, gdpr, scope, tenancy
 from clinic_network.data import export
 from clinic_network.tests.data_helpers import make_admin, on_host, throwaway_clinic
 from clinic_network.tests.fixtures import ensure_master_key, make_two_clinics
@@ -153,9 +153,18 @@ class TestDataSubjectRequest(GDPRTestCase):
 		dsr = self.request("A", received_on=add_days(today(), -3), due_on=add_days(today(), 300))
 		self.assertEqual(getdate(dsr.due_on), getdate(add_days(today(), 27)))
 		with on_host(self.f.A.company, self.admin["A"]):
-			dsr.received_on = add_days(today(), -10)
+			dsr.response = "Synthetic"
+			dsr.due_on = add_days(today(), 300)
 			dsr.save()
-		self.assertEqual(getdate(dsr.due_on), getdate(add_days(today(), 20)))
+		self.assertEqual(getdate(dsr.due_on), getdate(add_days(today(), 27)))
+
+	def test_receipt_date_cant_change_after_recording(self):
+		"""Review M2: an overdue request can't be made current again."""
+		dsr = self.request("A", received_on=add_days(today(), -40))
+		with on_host(self.f.A.company, self.admin["A"]):
+			dsr.received_on = today()
+			with self.assertRaises(frappe.ValidationError):
+				dsr.save()
 
 	def test_received_in_the_future_is_refused(self):
 		with self.assertRaises(frappe.ValidationError):
@@ -355,6 +364,52 @@ class TestErasure(GDPRTestCase):
 		self.assertIn("withheld", review["Vital Signs"]["reason"])
 		self.assertEqual(review["Patient"]["erasable"], 0)
 
+	def test_the_patient_goes_last_even_when_read_and_exported(self):
+		"""Review H1/H2/L1: the request itself, audit rows and an earlier export never keep the
+		Patient; the export's file goes with the erasure."""
+		self.rule_e("Vital Signs", 1)
+		self.rule_e("Patient", 1)
+		frappe.delete_doc("Contact", self.c.contact)  # a carrier would keep the Patient
+		with on_host(self.c.company, self.c.admin):
+			old_export = export.export_patient(self.c.company, self.c.patient)
+		export.run_export(old_export)
+		zip_path = export.export_path(frappe.get_doc("Clinic Data Export", old_export))
+		audit.enqueue(frappe.get_doc("Patient", self.c.patient), "read", "synthetic read")
+		audit.enqueue(frappe.get_doc("Vital Signs", self.c.vitals), "read", "synthetic read")
+		dsr = self.erasure()
+		with freeze_time(add_to_date(now_datetime(), years=2)):
+			with on_host(self.c.company, self.c.admin):
+				result = {r["doctype"]: r for r in gdpr.erase(dsr.name)}
+		self.assertEqual(result["Patient"]["erased"], 1, result)
+		self.assertFalse(frappe.db.exists("Patient", self.c.patient))
+		self.assertFalse(frappe.db.exists("Vital Signs", self.c.vitals))
+		self.assertTrue(frappe.db.count("Clinic Audit Log", {"patient": self.c.patient}))  # kept
+		self.assertTrue(frappe.db.exists(gdpr.DSR, dsr.name))
+		self.assertFalse(
+			frappe.db.exists("Version", {"ref_doctype": "Vital Signs", "docname": self.c.vitals})
+		)
+		self.assertEqual(frappe.db.get_value("Clinic Data Export", old_export, "status"), "Expired")
+		import os
+
+		self.assertFalse(os.path.exists(zip_path))
+
+	def test_erasure_waits_for_a_pending_export_of_the_patient(self):
+		dsr = self.erasure()
+		with on_host(self.c.company, self.c.admin):
+			export.export_patient(self.c.company, self.c.patient)
+			with self.assertRaises(frappe.ValidationError):
+				gdpr.erase(dsr.name)
+
+	def test_last_record_anchor_ignores_the_request_itself(self):
+		"""Review M3: a new erasure request doesn't restart the clock."""
+		old = add_to_date(now_datetime(), years=-3)
+		for doctype, name in (("Vital Signs", self.c.vitals), ("Patient", self.c.patient)):
+			frappe.db.set_value(doctype, name, "creation", old, update_modified=False)
+		frappe.delete_doc("Contact", self.c.contact)
+		self.rule_e("Vital Signs", 1, counted_from="Patient's last record")
+		review = self.review(self.erasure())
+		self.assertEqual(review["Vital Signs"]["erasable"], 1, review)
+
 	def test_last_record_rule_keeps_everything_while_any_record_is_recent(self):
 		self.rule_e("Vital Signs", 1, counted_from="Patient's last record")
 		dsr = self.erasure()
@@ -484,6 +539,23 @@ class TestBreach(GDPRTestCase):
 			record.authority_notification = "Required"
 			record.authority_notified_on = now_datetime()
 			record.save()
+
+	def test_clearing_the_source_doesnt_unlock_a_platform_record(self):
+		"""Review M1."""
+		incident = self.incident(("A",))
+		with set_user(self.f.platform):
+			gdpr.notify_breach(incident.name)
+		record = frappe.get_doc(gdpr.BREACH, {"incident": incident.name})
+		for values in (
+			{"source": "", "incident": "", "description": "Synthetic: nothing happened."},
+			{"source": "Clinic"},
+			{"aware_on": add_to_date(now_datetime(), days=10)},
+		):
+			with self.subTest(values=values), on_host(self.f.A.company, self.admin["A"]):
+				doc = frappe.get_doc(gdpr.BREACH, record.name)
+				doc.update(values)
+				with self.assertRaises(frappe.ValidationError):
+					doc.save()
 
 	def test_a_clinics_own_breach_runs_72_hours_from_awareness(self):
 		detected = add_to_date(now_datetime(), hours=-2)

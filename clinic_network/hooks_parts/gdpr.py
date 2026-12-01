@@ -14,8 +14,9 @@ doc_events = {
 	"Clinic Breach Incident": {"on_trash": _KEEP},
 }
 
-# A Data Subject Request outlives the Patient it names after an erasure (the clinic's record of
-# what it did); Frappe would otherwise refuse to delete the Patient.
-ignore_links_on_delete = ["Data Subject Request"]
+# A Data Subject Request and the audit trail outlive the Patient they name after an erasure (the
+# clinic's record of what it did; audit rows are append-only): Frappe would otherwise refuse to
+# delete a Patient, or any record, that was ever read.
+ignore_links_on_delete = ["Data Subject Request", "Clinic Audit Log"]
 
 scheduler_events = {"daily": ["clinic_network.gdpr.daily"]}

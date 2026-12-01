@@ -42,7 +42,8 @@ the request; the export is the patient's, of Clinic A, and two `export` audit ro
 **Acceptance Scenarios**:
 
 1. **Given** a request received on day D, **When** it is saved (whatever `due_on` the client
-   sends), **Then** `due_on` = D + 30; a receipt date in the future is refused.
+   sends), **Then** `due_on` = D + 30; a receipt date in the future, or a change of the receipt
+   date after it was recorded, is refused.
 2. **Given** an open request due within 7 days, **When** the daily job runs, **Then** the clinic's
    admins, primary contact and the handler get one reminder; once overdue, one reminder a week.
    Another clinic's admins get nothing about it.
@@ -178,8 +179,11 @@ See [contracts/gdpr.md](contracts/gdpr.md).
   a clinical app withholds (`clinic_export_exclude`), and the clinic's accountability records (the
   request itself, Breach Records, the Processing Record, Retention Rules, the audit log, exports).
   Deletion uses the admin's own delete rights (Vital Signs, for example, needs Physician or Nursing
-  User) and is permanent (`delete_permanently`, no Deleted Document copy). The request keeps
-  pointing at the deleted Patient (`ignore_links_on_delete`), as the record of what was done.
+  User) and is permanent (`delete_permanently`, no Deleted Document copy; the record's Versions and
+  Comments go in the same savepoint). The request and the audit rows keep pointing at the deleted
+  Patient (`ignore_links_on_delete` for Data Subject Request and Clinic Audit Log: otherwise no
+  record that was ever read could be deleted), as the record of what was done. The patient's ready
+  exports lose their ZIP (marked Expired); erasure waits while one is being prepared.
 - **D4 Retention Rule semantics**: a whole number of years, counted from the record's creation or
   from the patient's last record; one enabled rule per DocType per clinic; country is recorded,
   not enforced (rules are set per clinic after the country review, spec 7).
@@ -203,3 +207,14 @@ See [contracts/gdpr.md](contracts/gdpr.md).
 - **D11 Audit of erasure**: `audit.ACTIONS` has no deletion action and `audit.py` isn't this card's,
   so an erasure is recorded on the request (stored outcome, `erased_on`, Version) rather than in
   Clinic Audit Log. Proposed: add an `erasure` action to the audit log.
+
+## Independent review (2026-12-01) and fixes
+
+A separate review of `e275d87` found H1 (erase never deleted the Patient: the request itself
+counted as a kept record), H2 (audit rows blocked deleting any record that was ever read), M1
+(clearing `source` unlocked a platform Breach Record), M2 (editing `received_on` reset the due
+date), M3 (the request restarted the "Patient's last record" clock), L1 (the patient's export ZIP
+outlived the erasure), L2 (Versions removed only by a later job), L3 (no lock on the request), L4
+(patient's clinic not re-checked). All fixed with a test each. Not changed: `_refuse_clinic_names`
+checks only the clinics listed on the incident (checking every clinic's name would refuse common
+words that are some clinic's name).
