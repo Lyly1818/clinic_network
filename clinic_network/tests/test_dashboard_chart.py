@@ -114,6 +114,23 @@ class TestDashboardChartIsolation(IntegrationTestCase):
 		with set_user(self.f.A.staff), self.assertRaises(frappe.PermissionError):
 			chart_endpoint()(chart_name=TEST_CHART)
 
+	def test_a_time_series_chart_takes_the_desks_blank_arguments(self):
+		"""The desk sends unset arguments as empty strings. Upstream's cache_source turned them into
+		None before calling `get`; without it, `to_date=""` reached `add_to_date` and raised a
+		TypeError on every Count/Sum/Average chart (Healthcare workspace, "Daily New Patients")."""
+		self._saved_chart(
+			[["Patient", "name", "in", [self.f.A.patient, self.f.B.patient]]],
+			chart_type="Count",
+			type="Line",
+			based_on="creation",
+			timespan="Last Year",
+			time_interval="Monthly",
+		)
+		blank = dict.fromkeys(("from_date", "to_date", "timespan", "time_interval", "heatmap_year"), "")
+		with set_user(self.f.A.staff):
+			data = chart_endpoint()(chart_name=TEST_CHART, refresh=1, **blank)
+		self.assertEqual(sum(data["datasets"][0]["values"]), 1)
+
 	def _saved_chart(self, filters: list, **values):
 		frappe.cache.delete_value(f"chart-data:{TEST_CHART}")
 		self.addCleanup(frappe.cache.delete_value, f"chart-data:{TEST_CHART}")

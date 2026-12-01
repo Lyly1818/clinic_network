@@ -43,6 +43,11 @@ def get(
 ):
 	"""upstream `get`, computed for the caller every time (no shared cache) and only from rows the
 	caller may read. `no_cache` and `refresh` are accepted for the desk's calls and ignored."""
+	# The desk sends unset arguments as "". Upstream's cache_source passes `x or None` on to `get`,
+	# which expects None: `to_date=""` would reach add_to_date and fail on every time-series chart.
+	filters, from_date, to_date = filters or None, from_date or None, to_date or None
+	timespan, time_interval, heatmap_year = timespan or None, time_interval or None, heatmap_year or None
+
 	if chart_name:
 		doc = frappe.get_doc("Dashboard Chart", chart_name)
 		doc.check_permission("read")
