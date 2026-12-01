@@ -11,6 +11,8 @@ doc_events = {
 	"Healthcare Practitioner": {"before_validate": "clinic_network.provisioning.validate_practitioner_user"},
 	# every email the site sends: none goes to an address on a clinic domain that stopped verifying
 	"Email Queue": {"before_insert": "clinic_network.domains.hold_mail"},
+	# however a hold is made: the links already sent to the domain's mailboxes stop working
+	"Clinic Reset Hold": {"after_insert": "clinic_network.domains.cancel_held_links"},
 }
 
 # Frappe's "Login with email link": no link and no sign-in for an address on such a domain.

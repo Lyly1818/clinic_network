@@ -74,7 +74,9 @@ class TestHoldClearsLinks(DomainCase):
 			name = confirmed_signup(box, email=email)
 			run_job(name)
 		host, token = box.activation_for(email)
-		return frappe._dict(name=name, company=frappe.db.get_value(SIGNUP, name, "company"), host=host, token=token)
+		return frappe._dict(
+			name=name, company=frappe.db.get_value(SIGNUP, name, "company"), host=host, token=token
+		)
 
 	def reset_key(self, user: str) -> str:
 		return key_of(frappe.get_doc("User", user)._reset_password())
@@ -98,7 +100,10 @@ class TestHoldClearsLinks(DomainCase):
 				(self.S, self.invite(self.S, f"look-{tag}@{domain}.example")),
 			],
 			held_keys=[(staff_on_domain, self.reset_key(staff_on_domain))],
-			kept_keys=[(self.S.member, self.reset_key(self.S.member)), (self.T.member, self.reset_key(self.T.member))],
+			kept_keys=[
+				(self.S.member, self.reset_key(self.S.member)),
+				(self.T.member, self.reset_key(self.T.member)),
+			],
 		)
 		if signups:
 			links.held_signup = self.signup(f"admin-{tag}@{domain}")
@@ -148,7 +153,7 @@ class TestHoldClearsLinks(DomainCase):
 			self.assert_refused(signup.company, signup.token, signup.host)
 
 	def assert_links_kept(self, links):
-		for clinic, token in links.kept_invites:
+		for _clinic, token in links.kept_invites:
 			with self.subTest(invite=token[:6]):
 				self.assertTrue(frappe.db.get_value(INVITE, {"token_hash": provisioning._hash(token)}))
 		for user, key in links.kept_keys:
@@ -247,12 +252,16 @@ class TestHoldClearsLinks(DomainCase):
 			frappe.utils.now_datetime(), hours=-(domains.RECHECK_GRACE_HOURS + 1)
 		)
 		frappe.db.set_value(
-			"Clinic Domain Claim", claim, {"failures": domains.RECHECK_FAILURES, "failing_since": failing_since}
+			"Clinic Domain Claim",
+			claim,
+			{"failures": domains.RECHECK_FAILURES, "failing_since": failing_since},
 		)
 
 	def notices(self, user, domain):
 		return frappe.get_all(
-			"Notification Log", filters={"for_user": user, "subject": ["like", f"%{domain}%"]}, pluck="subject"
+			"Notification Log",
+			filters={"for_user": user, "subject": ["like", f"%{domain}%"]},
+			pluck="subject",
 		)
 
 

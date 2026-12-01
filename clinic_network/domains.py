@@ -25,6 +25,8 @@ from clinic_network import api, crypto, lifecycle, sessions, tenancy, transactio
 SETTINGS = "Clinic Provisioning Settings"
 CLAIM = "Clinic Domain Claim"
 RESET_HOLD = "Clinic Reset Hold"
+INVITE = "Clinic Staff Invite"
+SIGNUP = "Clinic Signup"
 CLINIC_ADMIN = "Clinic Admin"
 PLATFORM_ADMIN_ROLES = ("Platform Admin", "System Manager")
 TXT_PREFIX = "_clinic-verify."
@@ -670,17 +672,68 @@ def _users_on(domain: str) -> int:
 	return sum(on_domain(address, domain) for address in addresses)
 
 
+def _addresses_on(doctype: str, domain: str, filters: dict, fields: list[str]) -> list:
+	"""Rows of `doctype` matching `filters` whose `email` is on `domain` or a subdomain of it."""
+	like = [["email", "like", f"%@{domain}"], ["email", "like", f"%.{domain}"]]
+	rows = frappe.get_all(doctype, filters=filters, or_filters=like, fields=["email", *fields])
+	return [row for row in rows if on_domain(row.email, domain)]  # `like` is only a first cut
+
+
+def cancel_links(domain: str) -> int:
+	"""Cancel the unused links already sent to mailboxes on `domain` or a subdomain of it, when it
+	becomes one of suspect_domains(): pending staff invites (`token_hash`), new clinics' activation
+	links (`activation_hash`) and Frappe set-password keys (`reset_password_key`), whichever clinic
+	sent them. Using one is refused while the domain is held; without this, a link sent before the
+	hold would work again once it ends, although the mailbox may have changed hands meanwhile.
+	Statuses and expiry dates stay as they are (the clinic admin's list doesn't change); a resend
+	after the hold sends a new link. Returns how many links were cancelled. Nothing is emailed."""
+	cancelled = 0
+	for row in _addresses_on(INVITE, domain, {"status": "Pending", "token_hash": ["is", "set"]}, ["name"]):
+		frappe.db.set_value(INVITE, row.name, "token_hash", None, update_modified=False)
+		cancelled += 1
+	for row in _addresses_on(SIGNUP, domain, {"activation_hash": ["is", "set"]}, ["name"]):
+		cleared = {"activation_hash": None, "activation_expires_on": None}
+		frappe.db.set_value(SIGNUP, row.name, cleared, update_modified=False)
+		cancelled += 1
+	# disabled users too: one re-enabled after the hold would find their old key working
+	for row in _addresses_on("User", domain, {"reset_password_key": ["is", "set"]}, ["name"]):
+		frappe.db.set_value("User", row.name, "reset_password_key", None, update_modified=False)
+		cancelled += 1
+	return cancelled
+
+
+def cancel_held_links(doc, method=None) -> None:
+	"""Clinic Reset Hold.after_insert: however a hold is made (`_hold_set_password_links`, or by
+	hand), the links already sent to its domain's mailboxes are cancelled. The count is left in
+	the hold's flags for the Platform Admins' notice."""
+	doc.flags.links_cancelled = cancel_links(doc.domain)
+
+
+def _cancelled(count: int) -> str:
+	if not count:
+		return ""
+	return " " + _(
+		"{0} links already sent to addresses on it (staff invitations, activation and set-password"
+		" links) were cancelled: new ones can be sent once the hold ends."
+	).format(count)
+
+
 def _report_failing(claim) -> None:
-	"""The first failed check of a verified domain: from now on it is one of suspect_domains()."""
+	"""The first failed check of a verified domain: from now on it is one of suspect_domains(). The
+	links already sent to its mailboxes are cancelled, also when no user is on it yet (a pending
+	invite or a new clinic's admin has none)."""
+	cancelled = cancel_links(claim.domain)
 	on_hold = _users_on(claim.domain)
-	if not on_hold:
+	if not (on_hold or cancelled):
 		return
 	notify_platform_admins(
 		_(
 			"{0} ({1}) stopped verifying. Until it verifies again, no set-password link, invitation or"
-			" activation mail goes to the {2} users whose address is on it. If the domain has changed"
-			" hands, change those addresses."
-		).format(claim.domain, claim.company, on_hold),
+			" activation mail goes to the {2} users whose address is on it."
+		).format(claim.domain, claim.company, on_hold)
+		+ _cancelled(cancelled)
+		+ " "
+		+ _("If the domain has changed hands, change those addresses."),
 		"Company",
 		claim.company,
 	)
@@ -777,7 +830,8 @@ def _hold_set_password_links(domain: str, company: str, why: str = _WITHDRAWN) -
 			" addresses on it ({2} users today) stays on hold. Change those addresses, or delete its"
 			" Clinic Reset Hold once they are confirmed."
 		)
-	notify_platform_admins(told.format(domain, company, _users_on(domain)), RESET_HOLD, domain)
+	told = told.format(domain, company, _users_on(domain)) + _cancelled(hold.flags.links_cancelled)
+	notify_platform_admins(told, RESET_HOLD, domain)
 
 
 def hold_on_removal(claim) -> None:

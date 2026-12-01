@@ -69,7 +69,10 @@ the same domain; the Clinic Domain goes to the first that verifies.
 While a hold exists, the domain stays one of `domains.suspect_domains()` although its claim is
 gone or verifies again: no email, set-password link or sign-in link for an address on it or on a
 subdomain of it. Created only by `domains`; Platform Admins and System Managers can read and
-delete it.
+delete it. When one is created (`after_insert`, however it is made), the links already sent to
+mailboxes on the domain are cancelled (`domains.cancel_links`: pending invites' `token_hash`,
+signups' `activation_hash`, users' `reset_password_key`), so deleting the hold doesn't bring
+them back.
 
 ## Healthcare Service Unit.is_virtual (new Custom Field, module Clinic Network)
 
