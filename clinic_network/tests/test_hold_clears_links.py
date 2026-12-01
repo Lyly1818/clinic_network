@@ -201,7 +201,8 @@ class TestHoldClearsLinks(DomainCase):
 		RECORDS.clear()
 		domains.recheck_verified()
 		told = self.notices(self.f.platform, self.domain)
-		self.assertTrue(any("stopped verifying" in s and "1 links" in s for s in told), told)
+		self.assertTrue(any("stopped verifying" in s and "1 link already sent" in s for s in told), told)
+		self.assertFalse(any("users" in s for s in told), told)  # no user is on it: no "0 users"
 		RECORDS.update(saved)
 		domains.recheck_verified()
 		self.assert_refused(self.S.company, token)

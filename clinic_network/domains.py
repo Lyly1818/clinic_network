@@ -712,10 +712,17 @@ def cancel_held_links(doc, method=None) -> None:
 def _cancelled(count: int) -> str:
 	if not count:
 		return ""
-	return " " + _(
-		"{0} links already sent to addresses on it (staff invitations, activation and set-password"
-		" links) were cancelled: new ones can be sent once the hold ends."
-	).format(count)
+	if count == 1:
+		told = _(
+			"1 link already sent to an address on it (a staff invitation, activation or set-password"
+			" link) was cancelled: a new one can be sent once the hold ends."
+		)
+	else:
+		told = _(
+			"{0} links already sent to addresses on it (staff invitations, activation and set-password"
+			" links) were cancelled: new ones can be sent once the hold ends."
+		).format(count)
+	return " " + told
 
 
 def _report_failing(claim) -> None:
@@ -726,14 +733,18 @@ def _report_failing(claim) -> None:
 	on_hold = _users_on(claim.domain)
 	if not (on_hold or cancelled):
 		return
-	notify_platform_admins(
-		_(
+	if on_hold:
+		told = _(
 			"{0} ({1}) stopped verifying. Until it verifies again, no set-password link, invitation or"
 			" activation mail goes to the {2} users whose address is on it."
 		).format(claim.domain, claim.company, on_hold)
-		+ _cancelled(cancelled)
-		+ " "
-		+ _("If the domain has changed hands, change those addresses."),
+	else:  # only links were sent to it: no user has an address on it yet
+		told = _(
+			"{0} ({1}) stopped verifying. Until it verifies again, no invitation or activation mail"
+			" goes to addresses on it."
+		).format(claim.domain, claim.company)
+	notify_platform_admins(
+		told + _cancelled(cancelled) + " " + _("If the domain has changed hands, change those addresses."),
 		"Company",
 		claim.company,
 	)

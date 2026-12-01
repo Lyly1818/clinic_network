@@ -266,6 +266,9 @@ clinic; pending claims expire after `domain_claim_days` (7).
     emailed to the held mailboxes. Not cancelled: Frappe's "Login with email link" keys (in the
     cache, by key only; they live minutes and are refused while the domain is held) and signup
     confirmation links (they create a new clinic, not access to an existing account).
+    Known limit: a send reads `suspect_domains()` without a lock, so a link whose send checked the
+    domain just before the first failed check committed, and itself commits just after, is kept.
+    The window is one request, once per hold; closing it would lock the claim row on every send.
   - Emails about the domain never go to an admin whose own mailbox is on it; the Platform Admins
     are told how many were left out. A primary contact who is no longer a member of the clinic
     gets nothing.
