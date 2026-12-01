@@ -13,17 +13,19 @@ Rows are inserted directly (no controllers), in one transaction with the log tha
 
 import errno
 import hashlib
+import hmac
 import json
 import os
 import re
 import shutil
+import unicodedata
 import zipfile
 
 import frappe
 from frappe import _
 from frappe.utils import add_to_date, get_datetime, now_datetime
 
-from clinic_network import api, audit, crypto, lifecycle, tenancy
+from clinic_network import api, audit, crypto, lifecycle, provisioning, scope, tenancy
 from clinic_network.classification import REFERENCE_FIELDS
 from clinic_network.data import (
 	BATCH,
@@ -59,18 +61,17 @@ CHANGED = "ChangedSinceDryRun"
 SOURCE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*\.zip")
 LOG_NAME = re.compile(r"[0-9a-z]{6,32}")
 SERIES_NAME = re.compile(r"(.+?)(\d+)")
-ENCRYPT_HOOK = "clinic_encrypted_fields"
-TEXT_TYPES = (
-	"Data",
-	"Small Text",
-	"Text",
-	"Long Text",
-	"Text Editor",
-	"Code",
-	"Markdown Editor",
-	"HTML Editor",
-)
 DRILL_FLAG = "restore_drill_site"
+SIGNATURE = "signature.json"  # a backup extract's HMAC over its members (review M4)
+EXTRACT_KEY = "restore-extract:v1"  # label of its key, derived from the master key
+# Limits read from the ZIP's own directory before any member is read (review L4). A clinic's
+# biggest records file or stored file is far below a member's limit.
+MAX_MEMBERS = 1_000_000
+MAX_MEMBER_BYTES = 2 * 1024**3
+MAX_TOTAL_BYTES = 200 * 1024**3
+# A restored name never pushes its naming series further past the live counter than this
+# (review L6): a shared counter far ahead would skip numbers for every clinic.
+MAX_SERIES_JUMP = 100_000
 REASON_CHECK = "dry run of a clinic restore"
 REASON_RESTORE = "restore of one clinic from a backup copy"
 
@@ -100,8 +101,13 @@ def staging_folder(log: str) -> str:
 
 
 def _only_platform() -> None:
+	"""Platform Admin or System Manager, acting as the platform: a clinic member holding such a role,
+	or a support user under a clinic's grant, has a clinic's access class and is refused (review L2)."""
 	user = frappe.session.user
-	if user == "Administrator" or set(frappe.get_roles(user)) & set(ROLES):
+	if (user == "Administrator" or set(frappe.get_roles(user)) & set(ROLES)) and tenancy.access(user)[0] in (
+		tenancy.PLATFORM,
+		tenancy.ALL,
+	):
 		return
 	frappe.throw(_("Only platform admins can restore a clinic's data."), frappe.PermissionError)
 
@@ -110,9 +116,11 @@ def _only_platform() -> None:
 
 
 @frappe.whitelist(methods=["POST"])
-def request_dry_run(company: str, source: str) -> str:
-	"""Platform: check what restoring `source` into `company` would do. Returns the log's name."""
-	log = _create_log(company, source)
+def request_dry_run(company: str, source: str, allow_missing_links: bool = False) -> str:
+	"""Platform: check what restoring `source` into `company` would do. Returns the log's name.
+	`allow_missing_links`: accept links to global records that exist nowhere (recorded in the log;
+	never links to clinic records)."""
+	log = _create_log(company, source, allow_missing_links)
 	frappe.enqueue(
 		"clinic_network.data.restore.run_dry_run",
 		queue="long",
@@ -137,9 +145,9 @@ def request_restore(log: str) -> str:
 	return log
 
 
-def check_now(company: str, source: str) -> dict:
+def check_now(company: str, source: str, allow_missing_links: bool = False) -> dict:
 	"""Command line (bench execute): the dry run, now. Returns the log, its status and the report."""
-	log = _create_log(company, source)
+	log = _create_log(company, source, allow_missing_links)
 	run_dry_run(log)
 	return _outcome(log)
 
@@ -162,7 +170,7 @@ def _outcome(log: str) -> dict:
 	}
 
 
-def _create_log(company: str, source: str) -> str:
+def _create_log(company: str, source: str, allow_missing_links: bool = False) -> str:
 	_only_platform()
 	path = inbox_path(source)
 	if not os.path.isfile(path):
@@ -177,6 +185,7 @@ def _create_log(company: str, source: str) -> str:
 			"status": CHECKING,
 			"source_file": source,
 			"requested_by": frappe.session.user,
+			"allow_missing_links": 1 if frappe.utils.sbool(allow_missing_links) else 0,
 		}
 	)
 	# A platform record written by the system for a platform user; holds no clinic data.
@@ -219,13 +228,15 @@ def _dump(value) -> str:
 
 
 def run_dry_run(log: str) -> None:
-	row = frappe.db.get_value(LOG, log, ["status", "company", "source_file"], as_dict=True, for_update=True)
+	row = frappe.db.get_value(
+		LOG, log, ["status", "company", "source_file", "allow_missing_links"], as_dict=True, for_update=True
+	)
 	if not row or row.status != CHECKING:
 		return
 	try:
 		with api.cross_clinic(REASON_CHECK):
 			sha = _sha256(inbox_path(row.source_file))
-			report, plan = _check(row.company, row.source_file, sha)
+			report, plan = _check(row.company, row.source_file, sha, bool(row.allow_missing_links))
 			if plan:
 				plan.close()
 	except Exception as error:
@@ -250,7 +261,7 @@ def run_restore(log: str) -> None:
 	row = frappe.db.get_value(
 		LOG,
 		log,
-		["status", "company", "source_file", "source_sha256", "report"],
+		["status", "company", "source_file", "source_sha256", "report", "allow_missing_links"],
 		as_dict=True,
 		for_update=True,
 	)
@@ -268,7 +279,7 @@ def run_restore(log: str) -> None:
 	try:
 		with api.cross_clinic(REASON_RESTORE):
 			sha = _sha256(inbox_path(row.source_file))
-			report, plan = _check(row.company, row.source_file, sha)
+			report, plan = _check(row.company, row.source_file, sha, bool(row.allow_missing_links))
 			if sha != row.source_sha256 or _dump(report) != row.report or report["refusals"] or not plan:
 				if plan:
 					plan.close()
@@ -328,7 +339,17 @@ def _empty_report() -> dict:
 		"kind": None,
 		"records": {},
 		"files": dict.fromkeys(
-			("write", "reuse", "remote", "missing_content", "unsafe_url", "without_record", "collisions"), 0
+			(
+				"write",
+				"reuse",
+				"remote",
+				"missing_content",
+				"unsafe_url",
+				"without_record",
+				"collisions",
+				"public",
+			),
+			0,
 		),
 		"encrypt": {},
 		"ciphertext": {"kept": 0, "decrypts": 0, "undecryptable": 0},
@@ -338,14 +359,21 @@ def _empty_report() -> dict:
 		"collisions": {},
 		"foreign_links": {},
 		"missing_links": {},
-		"other_clinic_users": 0,
+		"missing_clinic_links": {},
+		"loose_names": {},
+		"portal_users": 0,
+		"practitioner_users": 0,
+		"planted_ciphertext": 0,
+		"series_jumps": 0,
 		"mixed": {},
 		"malformed": {},
 		"refusals": [],
 	}
 
 
-def _check(company: str, source: str, sha: str) -> tuple[dict, "_Plan | None"]:
+def _check(
+	company: str, source: str, sha: str, allow_missing_links: bool = False
+) -> tuple[dict, "_Plan | None"]:
 	"""The report (counts and reason codes only) and, when the source could be read, the plan
 	(which keeps the ZIP open: close it with `plan.close()`)."""
 	report = _empty_report()
@@ -361,9 +389,14 @@ def _check(company: str, source: str, sha: str) -> tuple[dict, "_Plan | None"]:
 	except zipfile.BadZipFile, OSError:
 		zf = None
 	try:
-		manifest = _manifest(zf) if zf else None
-		if not manifest:
+		shape = _shape(zf) if zf else "UnknownSource"
+		manifest = _manifest(zf) if not shape else None
+		if shape:
+			refusals.add(shape)
+		elif not manifest:
 			refusals.add("UnknownSource")
+		elif manifest["kind"] == EXTRACT and not _signed(zf):
+			refusals.add("BadSignature")  # first: nothing of an unsigned extract is trusted
 		elif manifest.get("company") != company:
 			report["kind"] = manifest["kind"]
 			refusals.add("OtherCompany")
@@ -373,14 +406,82 @@ def _check(company: str, source: str, sha: str) -> tuple[dict, "_Plan | None"]:
 				"Clinic Data Export", {"company": company, "kind": CLINIC_EXPORT, "sha256": sha}
 			):
 				refusals.add("UnknownExport")
-			plan = _Plan(company, zf, manifest["kind"], report)
-			plan.check()
-			refusals |= plan.refusals
+			if manifest["kind"] == CLINIC_EXPORT and not isinstance(manifest.get("decrypted_fields"), dict):
+				refusals.add("ExportWithoutFields")  # made before exports listed them: make a new one
+			else:
+				plan = _Plan(company, zf, manifest, report, allow_missing_links)
+				plan.check()
+				refusals |= plan.refusals
 	finally:
 		if zf and not plan:
 			zf.close()
 	report["refusals"] = sorted(refusals)
 	return report, plan
+
+
+def _shape(zf) -> str | None:
+	"""A refusal from the ZIP's directory alone, before any member is read: too many or too large
+	members (review L4), or a name twice (a ZIP may hold two members of one name)."""
+	infos = zf.infolist()
+	if (
+		len(infos) > MAX_MEMBERS
+		or any(i.file_size > MAX_MEMBER_BYTES for i in infos)
+		or sum(i.file_size for i in infos) > MAX_TOTAL_BYTES
+	):
+		return "TooLarge"
+	names = [i.filename for i in infos]
+	if len(set(names)) != len(names):
+		return "Malformed"
+	return None
+
+
+# --- signed backup extracts (review M4) ------------------------------------------------------------
+
+
+def _member_digests(zf) -> dict[str, str]:
+	out = {}
+	for info in zf.infolist():
+		if info.filename == SIGNATURE:
+			continue
+		digest = hashlib.sha256()
+		with zf.open(info) as f:
+			for block in iter(lambda: f.read(1 << 20), b""):
+				digest.update(block)
+		out[info.filename] = digest.hexdigest()
+	return out
+
+
+def _mac(digests: dict[str, str]) -> str:
+	"""HMAC-SHA256 over every member's SHA-256 (the manifest's included), keyed by a key derived from
+	the master key: only a site holding the master key makes an extract this site accepts."""
+	return hmac.new(crypto.derived_key(EXTRACT_KEY), _json(digests), hashlib.sha256).hexdigest()
+
+
+def _sign_extract(path: str) -> None:
+	with zipfile.ZipFile(path) as zf:
+		digests = _member_digests(zf)
+	with zipfile.ZipFile(path, "a") as zf:
+		zf.writestr(SIGNATURE, _json({"members": digests, "hmac": _mac(digests)}))
+
+
+def _signed(zf) -> bool:
+	try:
+		signature = json.loads(zf.read(SIGNATURE))
+	except KeyError, ValueError:
+		return False
+	digests = _member_digests(zf)
+	return (
+		isinstance(signature, dict)
+		and signature.get("members") == digests
+		and hmac.compare_digest(str(signature.get("hmac") or ""), _mac(digests))
+	)
+
+
+def _name_key(name: str) -> str:
+	"""A name as the database compares it (utf8mb4_unicode_ci): without case, accents or trailing
+	spaces. Approximate; the database's own answer is used wherever it is asked."""
+	plain = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c))
+	return plain.casefold().rstrip(" ")
 
 
 def _manifest(zf) -> dict | None:
@@ -403,11 +504,28 @@ class _Plan:
 	"""What a restore of one source into one clinic inserts, built by `check` and run by `apply`.
 	Holds names, not rows: `apply` reads the source again, one DocType at a time."""
 
-	def __init__(self, company: str, zf: zipfile.ZipFile, kind: str, report: dict):
+	def __init__(
+		self, company: str, zf: zipfile.ZipFile, manifest: dict, report: dict, allow_missing_links=False
+	):
 		self.company = company
 		self.zf = zf
-		self.kind = kind
+		self.kind = manifest["kind"]
 		self.report = report
+		self.allow_missing_links = allow_missing_links
+		# B1 exports: exactly the fields the export decrypted are encrypted again (review H2, M1);
+		# values it couldn't decrypt are listed and kept as they are.
+		listed = manifest.get("decrypted_fields") or {}
+		self.decrypted = {
+			dt: {f for f in fields if isinstance(f, str)}
+			for dt, fields in listed.items()
+			if isinstance(dt, str) and isinstance(fields, list)
+		}
+		self.undecryptable = {
+			(u.get("doctype"), u.get("name"), u.get("field"))
+			for u in manifest.get("undecryptable") or []
+			if isinstance(u, dict)
+		}
+		self._queryable: dict[str, bool] = {}
 		self.refusals: set[str] = set()
 		self.live = set(clinic_doctypes())
 		self.members = {
@@ -420,7 +538,6 @@ class _Plan:
 		self.insert: dict[str, set[str]] = {}  # names to insert, by DocType
 		self.file_writes: dict[str, dict] = {}  # stored path -> {member, md5, files}
 		self.series: dict[str, int] = {}
-		self._encrypted: dict[str, set[str]] = {}
 
 	def close(self) -> None:
 		self.zf.close()
@@ -453,7 +570,8 @@ class _Plan:
 				continue
 			names = [row.get("name") for row in records]
 			valid = [n for n in names if isinstance(n, str) and n]
-			if len(valid) != len(names) or len(set(valid)) != len(valid):
+			# two names the database holds as one (case, accents, trailing spaces) are one name twice
+			if len(valid) != len(names) or len({_name_key(n) for n in valid}) != len(valid):
 				_bump(r["malformed"], doctype)
 				self.refusals.add("Malformed")
 			self.names[doctype] = set(valid)
@@ -465,6 +583,20 @@ class _Plan:
 		c = r["ciphertext"]
 		if c["undecryptable"] and not c["decrypts"]:
 			self.refusals.add("KeyMismatch")  # another master key, or another clinic's key
+		self._series_check()
+
+	def _series_check(self) -> None:
+		"""A restored name may raise its series counter, never far past it (review L6)."""
+		table = frappe.qb.DocType("Series")
+		prefixes = sorted(self.series)
+		for start in range(0, len(prefixes), BATCH):
+			chunk = prefixes[start : start + BATCH]
+			for name, current in (
+				frappe.qb.from_(table).select(table.name, table.current).where(table.name.isin(chunk)).run()
+			):
+				if name in self.series and self.series[name] > (current or 0) + MAX_SERIES_JUMP:
+					self.report["series_jumps"] += 1
+					self.refusals.add("SeriesJump")
 
 	def _check_doctype(self, doctype: str) -> None:
 		r = self.report
@@ -489,8 +621,7 @@ class _Plan:
 			insert -= self._files(rows_in)
 			rows_in = [row for row in rows_in if row["name"] in insert]
 		self._links(doctype, rows_in)
-		if doctype == "Patient":
-			self._portal_users(rows_in)
+		self._users(doctype, rows_in)
 		self._values(doctype, rows_in)
 		for name in insert:
 			if m := SERIES_NAME.fullmatch(name):
@@ -504,11 +635,14 @@ class _Plan:
 		}
 
 	def _unstamped_attached(self, doctype: str, row: dict) -> bool:
-		"""An unstamped File attached to a record of the source (B1's `attached` files)."""
+		"""An unstamped File attached to a clinic record of the source (B1's `attached` files): never a
+		record of a DocType that isn't a clinic's here (review L3)."""
+		target = row.get("attached_to_doctype")
 		return (
 			doctype == "File"
 			and not row.get("company")
-			and row.get("attached_to_name") in self.names.get(row.get("attached_to_doctype") or "", set())
+			and target in self.live
+			and row.get("attached_to_name") in self.names.get(target, set())
 		)
 
 	def _existing(self, doctype: str, records: list[dict]) -> set[str]:
@@ -591,7 +725,7 @@ class _Plan:
 						self.refusals.add("MixedCompany")
 					by_child.setdefault(child, []).append(kid["name"])
 		for child, names in by_child.items():
-			if len(set(names)) != len(names):
+			if len({_name_key(n) for n in names}) != len(names):
 				_bump(r["malformed"], child)
 				self.refusals.add("Malformed")
 			unique = sorted(set(names))
@@ -604,55 +738,118 @@ class _Plan:
 					self.refusals.add("Collision")
 
 	def _refs(self, doctype: str, row: dict):
-		"""(DocType, name) pairs a row points to: Links, Dynamic Links, declared references."""
+		"""(label, DocType, name) of what a row points to: Links, Dynamic Links, declared references."""
 		meta = frappe.get_meta(doctype)
 		for df in meta.get_link_fields():
-			yield df.options, row.get(df.fieldname)
+			yield f"{doctype}.{df.fieldname}", df.options, row.get(df.fieldname)
 		for df in meta.get_dynamic_link_fields():
-			yield row.get(df.options), row.get(df.fieldname)
+			yield f"{doctype}.{df.fieldname}", row.get(df.options), row.get(df.fieldname)
 		if pair := REFERENCE_FIELDS.get(doctype):
-			yield row.get(pair[0]), row.get(pair[1])
+			yield f"{doctype}.{pair[1]}", row.get(pair[0]), row.get(pair[1])
 
 	def _links(self, doctype: str, records: list[dict]) -> None:
-		"""Links to clinic records outside the source: to another clinic's, refused; to none, counted."""
-		wanted: dict[str, set[str]] = {}
+		"""Every link of a row to insert must name, exactly, a record of the source or a live record
+		that is the clinic's or no clinic's. The database finds names without case, accents or
+		trailing spaces, so any live row it returns that isn't exactly the name asked for refuses
+		(`LooseName`, review H1): after the restore, a join would reach it. A link to another clinic's
+		record refuses (`ForeignLink`); to a clinic record that exists nowhere, too (`MissingLink`);
+		to a global record that exists nowhere, unless the operator allowed it (review L1)."""
+		wanted: dict[str, dict[str, set[str]]] = {}
 		tables = child_tables(doctype)
 		for row in records:
-			pairs = list(self._refs(doctype, row))
+			refs = list(self._refs(doctype, row))
 			for fieldname, child in tables:
 				for kid in row.get(fieldname) or []:
-					pairs += list(self._refs(child, kid))
-			for target, name in pairs:
-				if (
-					isinstance(target, str)
-					and target in self.live
-					and isinstance(name, str)
-					and name
-					and name not in self.names.get(target, set())
-				):
-					wanted.setdefault(target, set()).add(name)
-		for target, names in sorted(wanted.items()):
-			names = sorted(names)
-			found = {}
+					refs += list(self._refs(child, kid))
+			for label, target, name in refs:
+				if not (isinstance(target, str) and target and isinstance(name, str) and name):
+					continue
+				if target in self.live and name in self.names.get(target, set()):
+					continue  # a record of the source (inserted, or the clinic's live one)
+				wanted.setdefault(target, {}).setdefault(name, set()).add(label)
+		r = self.report
+		for target, by_name in sorted(wanted.items()):
+			clinic = target in self.live
+			if not clinic and not self._can_query(target):
+				for labels in by_name.values():
+					self._missing_global(labels)
+				continue
+			names = sorted(by_name)
+			found, loose = {}, 0
+			fields = ["name", "company"] if clinic else ["name"]
 			for start in range(0, len(names), BATCH):
 				for row in frappe.qb.get_query(
-					target, fields=["name", "company"], filters={"name": ["in", names[start : start + BATCH]]}
+					target, fields=fields, filters={"name": ["in", names[start : start + BATCH]]}
 				).run(as_dict=True):
-					found[row.name] = row.company
-			for name in names:
+					if row.name in by_name:
+						found[row.name] = row.get("company")
+					else:
+						loose += 1
+			if loose:
+				_bump(r["loose_names"], target, loose)
+				self.refusals.add("LooseName")
+			for name, labels in sorted(by_name.items()):
 				if name not in found:
-					_bump(self.report["missing_links"], target)
-				elif found[name] and found[name] != self.company:
-					_bump(self.report["foreign_links"], target)
+					if clinic:
+						_bump(r["missing_clinic_links"], target)
+						self.refusals.add("MissingLink")
+					else:
+						self._missing_global(labels)
+				elif clinic and found[name] and found[name] != self.company:
+					_bump(r["foreign_links"], target)
 					self.refusals.add("ForeignLink")
 
-	def _portal_users(self, records: list[dict]) -> None:
-		"""A restored Patient.user_id makes that user a member of the clinic: never of a second one."""
+	def _missing_global(self, labels: set[str]) -> None:
+		for label in labels:
+			_bump(self.report["missing_links"], label)
+		if not self.allow_missing_links:
+			self.refusals.add("MissingGlobalLink")
+
+	def _can_query(self, doctype: str) -> bool:
+		if doctype not in self._queryable:
+			ok = bool(frappe.db.exists("DocType", doctype))
+			if ok:
+				meta = frappe.get_meta(doctype)
+				ok = not meta.issingle and not meta.is_virtual and frappe.db.table_exists(doctype)
+			self._queryable[doctype] = ok
+		return self._queryable[doctype]
+
+	def _users(self, doctype: str, records: list[dict]) -> None:
+		"""A restored Patient.user_id makes that user a client of the clinic, and a practitioner's
+		user_id gives a user its records: the same rules as a save (review M2), exact names only."""
 		for row in records:
 			user = row.get("user_id")
-			if user and tenancy.user_clinics(user) - {self.company}:
-				self.report["other_clinic_users"] += 1
-				self.refusals.add("OtherClinicUser")
+			if not user or doctype not in ("Patient", "Healthcare Practitioner"):
+				continue
+			if not isinstance(user, str) or frappe.db.get_value("User", user, "name") != user:
+				allowed = False  # a user that doesn't exist, or another spelling of one
+			else:
+				doc = frappe.get_doc(
+					{"doctype": doctype, "name": row["name"], "company": self.company, "user_id": user}
+				)
+				allowed = (
+					self._portal_user_allowed(doc)
+					if doctype == "Patient"
+					else self._practitioner_allowed(doc)
+				)
+			if not allowed and doctype == "Patient":
+				self.report["portal_users"] += 1
+				self.refusals.add("PortalUser")
+			elif not allowed:
+				self.report["practitioner_users"] += 1
+				self.refusals.add("PractitionerUser")
+
+	@staticmethod
+	def _portal_user_allowed(doc) -> bool:
+		try:
+			tenancy.validate_patient_portal_user(doc)
+		except frappe.PermissionError:
+			return False
+		return True
+
+	@staticmethod
+	def _practitioner_allowed(doc) -> bool:
+		return provisioning._practitioner_user_allowed(doc)
 
 	def _files(self, records: list[dict]) -> set[str]:
 		"""Checks the content of each File row to insert; returns the rows not restored."""
@@ -662,6 +859,15 @@ class _Plan:
 			if row.get("is_folder"):
 				continue
 			url = row.get("file_url") or ""
+			# A file of a clinic record is private, as a save keeps it (scope.ClinicFileMixin, review M3)
+			if scope.scope_of(row.get("attached_to_doctype") or "") == scope.DIRECT and not (
+				row.get("is_private") in (1, "1", True)
+				and (url.startswith("/private/files/") or url.startswith(files.REMOTE))
+			):
+				f["public"] += 1
+				self.refusals.add("PublicFile")
+				skipped.add(row["name"])
+				continue
 			if url.startswith(files.REMOTE):
 				f["remote"] += 1
 				continue
@@ -712,51 +918,35 @@ class _Plan:
 				digest.update(block)
 		return digest.hexdigest()
 
-	def encrypted_fields(self, doctype: str, records: list[dict]) -> set[str]:
-		"""Fields of `doctype` encrypted in the live site: declared in `clinic_encrypted_fields`, or
-		holding an encrypted value in some live row (an app encrypts a field for every clinic)."""
-		if doctype not in self._encrypted:
-			declared = (frappe.get_hooks(ENCRYPT_HOOK) or {}).get(doctype) or []
-			fields = {f for item in declared for f in ([item] if isinstance(item, str) else item)}
-			meta = frappe.get_meta(doctype)
-			valued = {k for row in records for k, v in row.items() if isinstance(v, str) and v}
-			for df in meta.fields:
-				if df.fieldname in valued and df.fieldname not in fields and df.fieldtype in TEXT_TYPES:
-					if frappe.qb.get_query(
-						doctype,
-						fields=["name"],
-						filters={df.fieldname: ["like", f"{crypto.PREFIX}%"]},
-						limit=1,
-					).run():
-						fields.add(df.fieldname)
-			self._encrypted[doctype] = fields
-		return self._encrypted[doctype]
-
 	def _values(self, doctype: str, records: list[dict]) -> None:
-		"""Encryption: what a clinic export's plain values need; whether stored ciphertext decrypts."""
+		"""Encryption. A clinic export: the fields it decrypted are encrypted again; a value still
+		encrypted is kept only if the export listed it as undecryptable, else it was planted
+		(review H2). A backup extract: whether its stored ciphertext decrypts with the live key."""
 		groups = [(doctype, records)]
 		for fieldname, child in child_tables(doctype):
 			groups.append((child, [kid for row in records for kid in (row.get(fieldname) or [])]))
 		c = self.report["ciphertext"]
 		for dt, group in groups:
-			if not group:
-				continue
-			enc = self.encrypted_fields(dt, group) if self.kind == CLINIC_EXPORT else set()
+			enc = self.decrypted.get(dt, set()) if self.kind == CLINIC_EXPORT else set()
 			for row in group:
 				for key, value in row.items():
 					if not isinstance(value, str) or not value:
 						continue
-					if value.startswith(crypto.PREFIX):
-						if self.kind == CLINIC_EXPORT:
+					if not value.startswith(crypto.PREFIX):
+						if key in enc:
+							_bump(self.report["encrypt"], f"{dt}.{key}")
+					elif self.kind == CLINIC_EXPORT:
+						if (dt, row.get("name"), key) in self.undecryptable:
 							c["kept"] += 1  # the export couldn't decrypt it either
 						else:
-							try:
-								api.decrypt(value, self.company)
-								c["decrypts"] += 1
-							except api.ClinicDecryptionError:
-								c["undecryptable"] += 1
-					elif key in enc:
-						_bump(self.report["encrypt"], f"{dt}.{key}")
+							self.report["planted_ciphertext"] += 1
+							self.refusals.add("PlantedCiphertext")
+					else:
+						try:
+							api.decrypt(value, self.company)
+							c["decrypts"] += 1
+						except api.ClinicDecryptionError:
+							c["undecryptable"] += 1
 
 	# --- apply
 
@@ -769,7 +959,7 @@ class _Plan:
 				continue
 			records = [row for row in self.records(doctype) if row.get("name") in names]
 			tables = child_tables(doctype)
-			enc = self.encrypted_fields(doctype, records) if self.kind == CLINIC_EXPORT else set()
+			enc = self.decrypted.get(doctype, set()) if self.kind == CLINIC_EXPORT else set()
 			kids: dict[str, list[dict]] = {}
 			for row in records:
 				for fieldname, child in tables:
@@ -781,9 +971,7 @@ class _Plan:
 			_bump(restored, doctype, len(records))
 			for child, child_records in sorted(kids.items()):
 				if child_records:
-					cenc = (
-						self.encrypted_fields(child, child_records) if self.kind == CLINIC_EXPORT else set()
-					)
+					cenc = self.decrypted.get(child, set()) if self.kind == CLINIC_EXPORT else set()
 					for kid in child_records:
 						self._encrypt(kid, cenc)
 					_insert(child, child_records)
@@ -967,6 +1155,7 @@ def extract(company: str, name: str | None = None) -> str:
 	os.makedirs(inbox_folder(), exist_ok=True)
 	try:
 		_write_extract(company, f"{path}.part")
+		_sign_extract(f"{path}.part")
 	except BaseException:
 		if os.path.exists(f"{path}.part"):
 			os.remove(f"{path}.part")
@@ -1082,12 +1271,45 @@ def fingerprints() -> dict:
 	}
 
 
+def key_check(company: str) -> dict:
+	"""Restore drill: whether this process's master key unwraps the clinic's data key (from the
+	restored backup) and round-trips a value, whatever ciphertext the clinic holds (review L7)."""
+	_only_platform()
+	probe = "restore drill key check"
+	try:
+		unwraps = api.decrypt(api.encrypt(probe, company), company) == probe
+	except frappe.ValidationError:  # ClinicDecryptionError, or no data key
+		unwraps = False
+	return {"unwraps": unwraps}
+
+
+def _site_name() -> str:
+	return frappe.local.site or ""
+
+
+def _own_site_config() -> dict:
+	"""The site's own site_config.json, without common_site_config.json (which frappe.conf merges
+	in, so `bench set-config -g` would reach every site)."""
+	path = os.path.join(frappe.local.site_path, "site_config.json")
+	try:
+		# the site's own config file, never a name from a caller
+		with open(path) as f:  # nosemgrep: frappe-security-file-traversal
+			config = json.load(f)
+	except OSError, ValueError:
+		return {}
+	return config if isinstance(config, dict) else {}
+
+
 def drill_wipe(company: str) -> dict:
 	"""Restore drill, on its scratch site only: the clinic's records (except NOT_RESTORED), child
 	rows, File rows and the stored files only they use are deleted, as if lost. Refused unless the
-	site's config has `restore_drill_site` and the caller is Administrator."""
-	if frappe.session.user != "Administrator" or not frappe.conf.get(DRILL_FLAG):
+	site's own site_config.json has `restore_drill_site` and its name contains "drill"."""
+	# The guard is the site: the flag in its own config, and "drill" in its name, as the drill
+	# script makes its scratch site (review M6). Administrator only besides (bench execute).
+	if not (_own_site_config().get(DRILL_FLAG) and "drill" in _site_name()):
 		frappe.throw(_("The drill wipe runs only on a restore drill's scratch site."), frappe.PermissionError)
+	if frappe.session.user != "Administrator":
+		frappe.throw(_("The drill wipe runs only from the command line."), frappe.PermissionError)
 	deleted: dict[str, int] = {}
 	paths: set[str] = set()
 	with api.cross_clinic("restore drill: wipe one clinic on a scratch site"):

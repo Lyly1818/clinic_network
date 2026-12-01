@@ -18,7 +18,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import freeze_time
 from frappe.utils import add_to_date, now_datetime
 
-from clinic_network import api, crypto
+from clinic_network import api, crypto, tenancy
 from clinic_network.data import export, files, restore
 from clinic_network.tests.data_helpers import (
 	archive,
@@ -55,7 +55,7 @@ def read_source(name: str):
 
 def write_source(name: str, manifest: dict, records: dict, contents: dict, sign: bool = True) -> str:
 	"""A source in the inbox. A backup extract is signed again (as `extract` signs it), so a test
-	reaches the check it means; `sign=False` leaves a changed extract with its old signature."""
+	reaches the check it means; `sign=False` leaves it unsigned, or with a signature `contents` carries."""
 	with zipfile.ZipFile(restore.inbox_path(name), "w") as zf:
 		zf.writestr("manifest.json", json.dumps(manifest, default=str))
 		for dt, rows in records.items():
@@ -366,6 +366,7 @@ class TestRestoreFromClinicExport(RestoreCase):
 
 		source = rewrite(self.b1_export(self.r), change)
 		self.register(self.r, source)
+		frappe.db.delete("Patient", {"name": self.r.patient})  # lost: the planted row would be inserted
 		self.assertRefused(self.check(self.r, source), "PlantedCiphertext")
 
 	def test_an_export_changed_after_it_was_made_is_refused(self):
@@ -506,7 +507,11 @@ class TestRestoreProcedure(RestoreCase):
 			with on_host(self.r.company, user):
 				with self.assertRaises(frappe.PermissionError):
 					restore.request_dry_run(self.r.company, source)
-		with on_host(None, self.f.platform):
+		# (no request object in tests: the support-grant lookup answers "no grant")
+		with (
+			on_host(None, self.f.platform),
+			patch.object(tenancy, "_support_grant_clinic", return_value=None),
+		):
 			log = restore.request_dry_run(self.r.company, source)
 		self.assertEqual(frappe.db.get_value(LOG, log, "status"), "Checking")
 		for user in (self.r.admin, self.r.staff):
@@ -746,11 +751,15 @@ class TestReviewFindings(RestoreCase):
 	# M4: backup extracts are signed
 
 	def test_m4_a_changed_extract_or_a_relabelled_source_is_refused(self):
-		self.refused(rewrite(self.source, lambda m, rec, c: self.new_vitals(rec), sign=False), "BadSignature")
-		unsigned = rewrite(self.source, lambda m, rec, c: None, sign=False)
-		with zipfile.ZipFile(restore.inbox_path(unsigned), "a") as zf:
-			zf.writestr("records/Note.json", "[]")  # a member the signature doesn't list
-		self.refused(unsigned, "BadSignature")
+		with zipfile.ZipFile(restore.inbox_path(self.source)) as zf:
+			signature = zf.read(restore.SIGNATURE)
+
+		def changed_keeping_the_signature(m, rec, c):
+			self.new_vitals(rec)
+			c[restore.SIGNATURE] = signature  # read_source keeps files/ only: put the old one back
+
+		self.refused(rewrite(self.source, changed_keeping_the_signature, sign=False), "BadSignature")
+		self.refused(rewrite(self.source, lambda m, rec, c: None, sign=False), "BadSignature")  # none
 		with patch.object(crypto, "derived_key", return_value=b"x" * 32):  # another master key
 			self.refused(self.source, "BadSignature")
 

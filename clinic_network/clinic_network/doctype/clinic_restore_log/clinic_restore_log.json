@@ -4,7 +4,7 @@
  "doctype": "DocType",
  "engine": "InnoDB",
  "links": [],
- "modified": "2026-12-01 09:00:00.000000",
+ "modified": "2026-12-01 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "owner": "Administrator",
@@ -20,6 +20,7 @@
   "source_file",
   "source_kind",
   "source_sha256",
+  "allow_missing_links",
   "column_break_1",
   "requested_by",
   "checked_on",
@@ -70,6 +71,14 @@
    "fieldtype": "Data",
    "label": "Source SHA-256",
    "read_only": 1
+  },
+  {
+   "fieldname": "allow_missing_links",
+   "fieldtype": "Check",
+   "label": "Allow Missing Links",
+   "read_only": 1,
+   "default": "0",
+   "description": "The operator accepted links to global records that exist nowhere (never links to clinic records)."
   },
   {
    "fieldname": "column_break_1",
