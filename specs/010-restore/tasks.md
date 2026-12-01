@@ -1,0 +1,43 @@
+---
+description: "Task list for Per-clinic Restore and Backup Drill (Wave 2, card C2)"
+---
+
+# Tasks: Per-clinic Restore and Backup Drill
+
+**Input**: [spec.md](spec.md), [plan.md](plan.md), [contracts/restore.md](contracts/restore.md)
+
+**Tests**: Required (constitution V): isolation and deletion paths. Written first; they failed
+before `clinic_network/data/restore.py` existed (commit f9b663d).
+
+## Phase 1: Contract
+
+- [X] T001 Contract `contracts/restore.md`: sources, what is restored, refusals, dry run then restore, logging, drill helpers, hooks part
+
+## Phase 2: Tests first (must fail)
+
+- [X] T002 [US1] Backup extract round trip: extract RX, wipe it, dry run, restore; RX, RY, A and B fingerprints as before; encrypted value decrypts; files back
+- [X] T003 [US1] Only missing records inserted; a record changed since the backup kept as it is
+- [X] T004 [US1] Naming series counter raised past restored names
+- [X] T005 [US1] A failure rolls back everything (rows, staged files)
+- [X] T006 [US1] Files staged by a job that died after its commit put in place by `daily`
+- [X] T007 [US1] B1 clinic export: lost records restored, values encrypted again (detected field, declared field); an export changed after it was made refused
+- [X] T008 [US2] Refusals: another clinic's source, mixed company, record and child-row name collisions, foreign link, another clinic's portal user, file path collision, malformed, unknown source, Archived clinic, not a clinic, key mismatch; four clinics unchanged in each
+- [X] T009 [US3] Who: clinic admin, staff, patient refused; Platform Admin allowed; source names never paths
+- [X] T010 [US3] Restore needs a passed dry run under 24 h, not queued twice; site or source changed since the dry run refused
+- [X] T011 [US3] Log holds no names or values; Clinic Audit Log row; log can't be deleted; drill wipe refused off a drill site
+
+## Phase 3: Implementation
+
+- [X] T012 DocType Clinic Restore Log (platform); hooks part `restore`
+- [X] T013 `data/restore.py`: inbox, requests, jobs, check, plan and apply, staging, extract, fingerprint, drill wipe, daily
+
+## Phase 4: Operations
+
+- [X] T014 Runbook `docs/operations/backup-restore.md`: schedule, encryption, keys, full restore, one-clinic restore, report, drill, CI
+- [X] T015 `scripts/restore_drill.sh`; run on the dev bench against a scratch site
+- [ ] T016 Add the drill to the CI workflow (`.github/`, outside this card: decision R18)
+
+## Phase 5: Polish
+
+- [X] T017 Ruff, import-linter, Semgrep (architecture and Frappe rules), hooks-parts test
+- [X] T018 Full app suite on the dev bench
