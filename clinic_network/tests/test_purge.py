@@ -525,11 +525,14 @@ class TestPurgeRemovesAddresses(PurgeCase):
 		lapsed = self.claimed(d, f"lapsed-{tag}.example")  # its record went after the last daily check
 		pending = self.claim(d, f"pending-{tag}.example", domains.CLAIM_PENDING)
 		withdrawn = self.hold(d, f"withdrawn-{tag}.example")  # withdrawn earlier, while it was failing
+		by_hand = self.address(d, f"by-hand-{tag}.example", dns_verified=0)
 		with patch("frappe.enqueue"):
 			purge_due = archive(d)
-		# Created by hand for the Archived clinic: it gets no claim (domains.ensure_claim), so the
-		# daily check never looks at it and never withdraws it.
-		by_hand = self.address(d, f"by-hand-{tag}.example")
+		# Verified by hand for the Archived clinic, before Clinic Domain refused that
+		# (domains.validate_clinic_domain): it has no claim (domains.ensure_claim gives an Archived
+		# clinic none), so the daily check never looks at it and never withdraws it.
+		frappe.db.set_value("Clinic Domain", by_hand, "dns_verified", 1)
+		tenancy.clear_domain_cache()
 		self.assertFalse(frappe.db.exists(CLAIM, {"domain": by_hand}))
 		hosts = (subdomain, kept_up, lapsed, by_hand)
 		for host in hosts:

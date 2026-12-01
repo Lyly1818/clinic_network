@@ -164,6 +164,12 @@ def validate_clinic_domain(doc) -> None:
 	if not doc.is_new() and doc.has_value_changed("domain"):
 		# hosts resolve by this field: an edit would skip the checks above, made on insert
 		frappe.throw(_("A domain can't be renamed. Remove it and add the new one."))
+	# Archived is final (purged, or about to be): nothing gives the clinic a host again, so none of
+	# its domains is created verified or becomes verified. An unverified one resolves to nothing:
+	# the purge keeps its platform address that way, and a move of the platform domain inserts it.
+	gains_a_host = doc.dns_verified and (doc.is_new() or doc.has_value_changed("dns_verified"))
+	if gains_a_host and lifecycle.status_of(doc.company) == lifecycle.ARCHIVED:
+		frappe.throw(_("{0} is archived: it can't be given a verified domain.").format(doc.company))
 
 
 # --- verification tokens and DNS -------------------------------------------------------------------
