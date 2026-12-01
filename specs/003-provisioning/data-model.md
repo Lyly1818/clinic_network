@@ -20,7 +20,7 @@
 | activation_expires_on, activated_on | Datetime | |
 | attempts | Int | provisioning attempts |
 | error | Small Text | last failure (exception type and message) |
-| request_ip | Data | abuse handling; deleted with the signup (permanently: no Deleted Document copy) |
+| request_ip | Data | abuse handling; deleted with the signup (permanently: no Deleted Document copy), and cleared when its clinic is purged (specs/006 decision D11) |
 
 Permissions: Platform Admin and System Manager read and delete; nobody creates or writes from
 Desk (the endpoints and the job do). Autoname: hash.

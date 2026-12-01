@@ -131,6 +131,9 @@ unchanged and nothing of A remains.
    hand, which has no claim and is never re-checked), **When** A is purged, **Then** none of those
    hosts resolves to A, A has no domain claim left, and every other clinic's domains, claims and
    mail holds are unchanged (D10).
+7. **Given** the Clinic Signup that made clinic A, **When** A is purged, **Then** the row is kept
+   with its address and the signer's name, email and postal address, its `request_ip` is empty,
+   and every other clinic's signup is unchanged (D11).
 
 ### Edge Cases
 
@@ -252,8 +255,19 @@ unchanged and nothing of A remains.
     as at a withdrawal: each has an nginx entry and a certificate to remove by hand. Alternative:
     no notice.
 
-  Nothing gives an Archived clinic an address again afterwards: `domains.verify_claim` verifies no
-  claim of an Archived clinic, and a Clinic Domain of an Archived clinic can be neither created
-  nor verified, by a Platform Admin either (`domains.validate_clinic_domain`).
+  Nothing gives an Archived clinic a host again afterwards: `domains.verify_claim` verifies no
+  claim of an Archived clinic, and a Clinic Domain of an Archived clinic is neither created
+  verified nor becomes verified, for a Platform Admin either (`domains.validate_clinic_domain`).
+  An unverified one is accepted (it resolves to nothing): that is how the platform address is
+  kept, and how it moves if the platform domain moves (specs/003 contract).
+- **D11 Clinic Signup at purge** (decided 2026-12-01 as recommended; **a person confirms it
+  before PR 41 merges**: spec 7 says to confirm the specifics, retention among them, with a data
+  protection advisor): the signup that made the clinic is the platform's record. The purge keeps
+  the row and its `claimed_slug`, which holds the clinic's address (D10), and keeps the signer's
+  name, email and postal address, consistent with D3, which keeps the primary contact. It clears
+  only `request_ip`: the IP served the signup abuse checks and has no use after the purge. No
+  Version of the row holds the old value. Alternatives: keep the IP too; or also clear the
+  signer's name, email and address (the Clinic Account and the kept primary contact would still
+  name the person).
 - **D9 Patient export scope**: records the Patient only points to (its billing Customer, its
   practitioner) are not included. **Decided 2026-11-29**: leave the Customer out.

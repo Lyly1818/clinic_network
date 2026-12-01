@@ -42,6 +42,10 @@ description: "Task list for Per-clinic Export and Purge (Wave 2, batch B1)"
 - [X] T028 Test first (fails before T029): an Archived clinic with a platform subdomain, a claimed domain that still verifies, one that lapsed, a pending claim, an earlier mail hold and a domain created by hand (no claim); after the purge none of its hosts resolves, its claims are gone, the holds are kept or made, every other clinic's domains, claims and holds are unchanged; a purge killed while committing the step finishes on the next run
 - [X] T029 `data/purge.py` `_addresses` (contract, Purge step 7): claims through their controller, own domains deleted, platform names kept unverified, holds kept, host map dropped
 - [X] T030 Contract (table, "Never touched", Purge order), spec US4 scenario 6 and decision D10; the provisioning contract points here
+- [X] T031 D10 decided 2026-12-01 as proposed. Test first, then `domains.verify_claim`: a Pending claim of an Archived clinic never verifies (no lookup; it expires)
+- [X] T032 Test first, then `domains.validate_clinic_domain`: no Clinic Domain of an Archived clinic is created verified or becomes verified, for a Platform Admin either; an unverified one is accepted (the kept platform address, a move of the platform domain)
+- [X] T033 Test first, then `domains.hold_unless_verifying(domain, company)`; `hold_on_removal` and the purge's address step use it
+- [X] T034 Decision D11 (a person confirms before merge): test first, then the purge clears the `request_ip` of the clinic's Clinic Signup and keeps the rest of the row; contract table and Purge step 8, spec US4 scenario 7
 
 ## Phase 5: Review fixes (PR 15, two independent reviews)
 
