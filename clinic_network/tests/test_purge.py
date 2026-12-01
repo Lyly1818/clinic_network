@@ -7,6 +7,7 @@ Review fixes (PR 15) added: planted file paths, global search and password rows,
 reused by the other clinic, the users' own framework rows, a crash inside a record batch with a
 real rollback, and the audit log kept (decision D5).
 The clinic's addresses (review N4-S3 of PR 19): after the purge none of its hosts resolves to it.
+The signup that made the clinic (decision D11): kept, without the request's IP.
 """
 
 import hashlib
@@ -39,6 +40,8 @@ FRAMEWORK_TABLES = ("__global_search", "__Auth")
 USER_ROWS = (("Activity Log", "user"), ("Notification Log", "for_user"))
 CLAIM = "Clinic Domain Claim"
 HOLD = "Clinic Reset Hold"
+SIGNUP = "Clinic Signup"
+SIGNUP_IP = "203.0.113.7"  # documentation range
 
 
 def file_path(name: str) -> str:
@@ -89,6 +92,7 @@ def snapshot(company: str) -> str:
 	out["domains"] = data.rows("Clinic Domain", {"company": company})
 	out["claims"] = data.rows(CLAIM, {"company": company})
 	out["holds"] = data.rows(HOLD, {"company": company})
+	out["signup"] = data.rows(SIGNUP, {"company": company})
 	out["seals"] = data.rows("Clinic Audit Seal", {"company": company})
 	out["audit"] = data.rows("Clinic Audit Log", {"company": company})
 	out["deleted"] = [
@@ -290,6 +294,28 @@ class TestPurge(PurgeCase):
 			"Version", older.name, "creation", add_to_date(p_vitals_created, days=-1), update_modified=False
 		)
 
+		# The signup that made each clinic (platform record): kept, with the address it holds; only
+		# the request's IP goes (D11).
+		signups = {}
+		for c in (p, q):
+			slug = f"purge-{c.key.lower()}-{frappe.generate_hash(length=6).lower()}"
+			frappe.db.delete(SIGNUP, {"company": c.company})
+			signup = {
+				"doctype": SIGNUP,
+				"clinic_name": f"Purge Clinic {c.key}",
+				"slug": slug,
+				"email": c.admin,
+			}
+			signup |= {
+				"first_name": "Synthetic",
+				"last_name": f"Signer {c.key}",
+				"address_line1": "1 Test Street",
+			}
+			signup |= {"status": "Provisioned", "claimed_slug": slug, "company": c.company}
+			signups[c.key] = frappe.get_doc({**signup, "request_ip": SIGNUP_IP}).insert(
+				ignore_permissions=True
+			)
+
 		with patch("frappe.enqueue"):
 			purge_due = archive(p.company)
 		p_names = {
@@ -407,6 +433,18 @@ class TestPurge(PurgeCase):
 		self.assertFalse(
 			frappe.db.exists("Deleted Document", {"deleted_doctype": "User", "deleted_name": ["in", p_users]})
 		)
+
+		# the signup row stays the platform's record, without the IP the request came from (D11)
+		kept = ["company", "claimed_slug", "status", "email", "first_name", "last_name", "address_line1"]
+		signup = signups["P"]
+		self.assertEqual(
+			frappe.db.get_value(SIGNUP, signup.name, kept, as_dict=True), {f: signup.get(f) for f in kept}
+		)
+		self.assertIsNone(frappe.db.get_value(SIGNUP, signup.name, "request_ip"))
+		# (a save would have copied the old value into a Version)
+		versions = {"ref_doctype": SIGNUP, "docname": signup.name, "data": ["like", f"%{SIGNUP_IP}%"]}
+		self.assertFalse(frappe.get_all("Version", filters=versions))
+		self.assertEqual(frappe.db.get_value(SIGNUP, signups["Q"].name, "request_ip"), SIGNUP_IP)
 
 		account = frappe.get_doc("Clinic Account", p.company)
 		self.assertFalse(account.wrapped_data_key)

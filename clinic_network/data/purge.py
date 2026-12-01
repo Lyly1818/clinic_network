@@ -15,7 +15,8 @@ password rows, framework rows naming the record, attached files.
 The clinic's Clinic Audit Log and its seals are kept (decision D5: audit rows are append-only,
 constitution), so the chain still verifies after the purge.
 
-Its addresses go too (decision D10): after the purge no host resolves to the clinic.
+Its addresses go too (decision D10): after the purge no host resolves to the clinic. Its Clinic
+Signup row is kept without the request's IP (decision D11).
 """
 
 import json
@@ -146,6 +147,10 @@ class _Purge:
 		self._delete("User Permission", {"allow": "Company", "for_value": self.company})
 		export.remove_folder(self.company)
 		self._addresses()
+		# The signup that made the clinic stays the platform's record, with the address it holds
+		# (decision D11); only the IP its request came from goes. Written directly: a save would copy
+		# the old value into a Version.
+		frappe.db.set_value(domains.SIGNUP, {"company": self.company}, "request_ip", None)
 		# Last: without its key, whatever encrypted value survived in this database can't be read.
 		# Backups still hold the wrapped key and the ciphertext until their retention ends.
 		frappe.db.set_value("Clinic Account", self.company, "wrapped_data_key", None)
