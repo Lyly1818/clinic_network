@@ -86,7 +86,9 @@ export.run_export(export: str)                    # the background job (queue "l
   ```
   manifest.json                      format, company, kind, patient, generated_on, counts per
                                      DocType, files, missing_files, external_files,
-                                     undecryptable [{doctype, name, field}], excluded
+                                     undecryptable [{doctype, name, field}], excluded,
+                                     decrypted_fields {DocType: [field]} (child DocTypes
+                                     too; what a restore encrypts again, specs/010)
   records/<DocType>.json             [record with child tables nested under their field name]
   records/<DocType>.csv              the DocType's table columns
   records/<DocType>.<field>.csv      child rows of that table field (parent, parentfield, ...)
