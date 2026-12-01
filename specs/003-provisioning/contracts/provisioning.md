@@ -330,6 +330,11 @@ answers differently for missing, disabled and assigned users).
   domain, `<label>.<platform domain>`. The wildcard DNS record and certificate cover nothing
   deeper, so a hand-created `x.<label>.<platform domain>` doesn't count. Links that carry a
   secret go only there, and it is what becomes primary when a clinic's own domain is withdrawn.
+  Such a deeper name is no address of the clinic for a withdrawal either: a failing domain is
+  the clinic's **only** one (7 more days, a platform subdomain on the first of them) unless the
+  clinic has its platform subdomain or another verified domain that is not under the platform
+  domain; and when a primary domain is withdrawn, primary becomes the platform subdomain or else
+  the oldest other domain of the clinic's own, never the deeper name.
 - **The platform domain can't be changed or cleared** in Clinic Provisioning Settings while a
   Clinic Domain exists under it: the subdomains would turn into "own" domains (no activation or
   support access there, each asked for a verification record, then withdrawn). The check is in
