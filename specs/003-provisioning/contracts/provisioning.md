@@ -251,6 +251,24 @@ clinic; pending claims expire after `domain_claim_days` (7).
     (`passwords.send_login_link`, `passwords.login_via_key`). The Platform Admins are told on the
     first failed check, with the number of users, to change those addresses if the domain has
     changed hands.
+  - **Links already sent are cancelled when the hold starts** (`domains.cancel_links`), so a link
+    sent before the hold doesn't work again once it ends (the domain verifies again, or a Platform
+    Admin deletes its hold): the `token_hash` of every Pending Clinic Staff Invite, the
+    `activation_hash` and `activation_expires_on` of every Clinic Signup, and the
+    `reset_password_key` of every User (enabled or not), whose address is on the domain or a
+    subdomain of it, whichever clinic sent them. Invite statuses and `expires_on` stay as they are
+    (the clinic admin's list doesn't change); after the hold, a resend sends a new link as usual.
+    Two places start a hold, and each cancels: the first failed check (`_report_failing`, for a
+    missing record and for DNS that stops answering alike, also when no user is on the domain yet:
+    a pending invite or a new clinic's admin has none), and `Clinic Reset Hold.after_insert`
+    (`domains.cancel_held_links`: a withdrawal, a removal, a recovery after days of failing, or a
+    hold made by hand). The Platform Admins' notice says how many links were cancelled. Nothing is
+    emailed to the held mailboxes. Not cancelled: Frappe's "Login with email link" keys (in the
+    cache, by key only; they live minutes and are refused while the domain is held) and signup
+    confirmation links (they create a new clinic, not access to an existing account).
+    Known limit: a send reads `suspect_domains()` without a lock, so a link whose send checked the
+    domain just before the first failed check committed, and itself commits just after, is kept.
+    The window is one request, once per hold; closing it would lock the claim row on every send.
   - Emails about the domain never go to an admin whose own mailbox is on it; the Platform Admins
     are told how many were left out. A primary contact who is no longer a member of the clinic
     gets nothing.
