@@ -25,10 +25,23 @@ field), `files/<File name>/<file name>`. CSV members are ignored.
 
 | Kind (`manifest.kind`) | Made by | Values | Accepted when |
 | --- | --- | --- | --- |
-| `Clinic` | B1's clinic export (`export.run_export`) | decrypted | a Clinic Data Export of the target Company records this ZIP's SHA-256 (provenance: the platform made it; a ZIP edited after download is refused) |
-| `Backup extract` | `restore.extract(company)`, run on a scratch site restored from a site backup (`bench backup`) | as stored (ciphertext stays ciphertext) | always (the inbox is the platform operator's) |
+| `Clinic` | B1's clinic export (`export.run_export`) | decrypted | a Clinic Data Export of the target Company records this ZIP's SHA-256 (provenance: the platform made it; a ZIP edited after download is refused), **and** its manifest lists `decrypted_fields` (exports made before that key existed are refused: make a new export) |
+| `Backup extract` | `restore.extract(company)`, run on a scratch site restored from a site backup (`bench backup`) | as stored (ciphertext stays ciphertext) | its `signature.json` verifies (below); checked before anything else of the source is read |
 
 `Patient` exports and any other kind or format are refused (`UnknownSource`).
+
+**Signed extracts** (review M4): `extract` adds `signature.json` = `{"members": {<member>: SHA-256},
+"hmac": HMAC-SHA256(key, canonical JSON of members)}` over every other member (the manifest
+included), keyed by `crypto.derived_key("restore-extract:v1")`, a key derived from the master key
+and never stored. Only a site holding the same master key makes an extract the live site accepts;
+the scratch site restored from the live site's own backup does. A changed, added or removed member,
+or another master key, refuses (`BadSignature`).
+
+**Size limits** (review L4), read from the ZIP's own directory before any member is read:
+`MAX_MEMBERS` (1,000,000 members), `MAX_MEMBER_BYTES` (2 GiB uncompressed for one member: a records
+file or a stored file), `MAX_TOTAL_BYTES` (200 GiB uncompressed in all); beyond any of them,
+`TooLarge`. Python's `zipfile` stops reading a member at its declared size. Two members of one name
+refuse (`Malformed`).
 
 **From a site backup** (decision R1): the backup is restored on a scratch site (never on the live
 site), `bench --site <scratch> execute clinic_network.data.restore.extract --kwargs
@@ -67,25 +80,28 @@ passwords (`__Auth`, not in the source). Ledgers aren't reposted.
 | Encrypted values, `Clinic` source | re-encrypted with the live clinic key (below) |
 | Encrypted values, `Backup extract` | kept as stored; checked to decrypt with the live clinic key |
 | `File` rows | `thumbnail_url` cleared (the thumbnail isn't in the source); a local file's content written from the source (below) |
-| Naming series | each `Series` counter that a restored name continues (`<prefix><digits>`, an existing `Series` row named `<prefix>`) is raised to at least that number, never lowered |
+| Naming series | each `Series` counter that a restored name continues (`<prefix><digits>`, an existing `Series` row named `<prefix>`) is raised to at least that number, never lowered; a name more than `MAX_SERIES_JUMP` (100,000) past the counter refuses (`SeriesJump`, review L6): a shared counter pushed far ahead would skip numbers for every clinic |
 
 ### Encryption
 
-B1 decrypts every `enc:v1:` value and doesn't record which fields held one. A `Clinic` source's
-plain values are encrypted with `api.encrypt(value, company)` for the fields that are encrypted
-in the live site (decision R4):
+B1's export records, in its manifest, exactly which fields it decrypted:
+`"decrypted_fields": {"<DocType>": ["<field>", ...]}`, child-table DocTypes included (decision R4 as
+revised by review H2/M1; `export._Builder._plain`). A `Clinic` source's plain values in those fields,
+and only those, are encrypted again with `api.encrypt(value, company)`. Nothing is guessed from the
+live site, and no hook is read.
 
-- fields a clinical app declares in the `clinic_encrypted_fields` hook (`{"<DocType>": ["field",
-  ...]}`, its own DocTypes, constitution III);
-- any other Data / Text field of a restored DocType that holds an `enc:v1:` value in some live row
-  (any clinic): an app encrypts a field for every clinic.
-
-A value the export couldn't decrypt (still `enc:v1:` in the ZIP) is kept as it is and counted.
+A value in a `Clinic` source that still starts with `enc:v1:` is kept as it is only if the
+manifest lists it in `undecryptable` (doctype, name, field): the export tried and failed. Any other
+is refused (`PlantedCiphertext`): it would be stored as ciphertext no key opens, or double-encrypted.
 A `Backup extract`'s ciphertext is checked with `api.decrypt(value, company)`: if none of its
 encrypted values decrypts with the live key, the restore is refused (`KeyMismatch`: another master
 key, or another clinic key); some failing is counted, not refused (B1 does the same).
 
 ### Files
+
+A `File` row to insert that is attached to a clinic (`direct`) DocType must be private:
+`is_private` = 1 and a `/private/files/` (or remote) URL, the rule a save keeps
+(`scope.ClinicFileMixin`, review M3); else refused (`PublicFile`).
 
 A `File` row to insert whose `file_url` is local must name one file directly in the site's
 `private/files` or `public/files` (`data.files.stored_path`) and have its content in the source,
@@ -118,38 +134,47 @@ The restore inserts nothing unless the report has no refusal. Each refusal is a 
 | `UnknownSource` | not a ZIP of format 1 with a `manifest.json` of kind `Clinic` or `Backup extract` |
 | `UnknownExport` | a `Clinic` ZIP whose SHA-256 is not recorded by a Clinic Data Export of the Company |
 | `OtherCompany` | `manifest.company` isn't the target Company |
-| `MixedCompany` | a record whose `company` isn't the target (an unstamped `File` is accepted only if attached to a record in the source); a child row whose `company` is set to another Company |
-| `Malformed` | a record without a name, a name twice, a child row whose `parent`/`parenttype`/`parentfield` don't match its record |
-| `Collision` | a record name in the live site for another Company or none; a child row name anywhere in the live site |
-| `ForeignLink` | a restored row links (Link, Dynamic Link, `File.attached_to_*`) to a live record of another clinic |
-| `OtherClinicUser` | a restored Patient's `user_id` is a member of another clinic (`tenancy.user_clinics`): it would join a second clinic |
+| `MixedCompany` | a record whose `company` isn't the target (an unstamped `File` is accepted only if attached to a record of a clinic DocType in the source, review L3); a child row whose `company` is set to another Company |
+| `Malformed` | a record without a name, a name twice (also two names the database holds as one: case, accents, trailing spaces), a child row whose `parent`/`parenttype`/`parentfield` don't match its record, two ZIP members of one name |
+| `Collision` | a record name in the live site for another Company or none; a child row name anywhere in the live site; either matched exactly or only as the database compares names (case, accents, trailing spaces) |
+| `LooseName` | a restored row's link (Link, Dynamic Link in it or its child rows, `File.attached_to_name`) is found in the live site only as the database compares names, not exactly (review H1): after the restore, a join would reach that record |
+| `ForeignLink` | a restored row links to a live record of another clinic |
+| `MissingLink` | a restored row links to a clinic record that is neither in the source nor in the live site (review L1); never waived |
+| `MissingGlobalLink` | a restored row links to a global or framework record that exists nowhere (report `missing_links`, per `DocType.field`), unless the dry run was requested with `allow_missing_links=True` (recorded on the log) |
+| `PortalUser` | a restored Patient's `user_id` doesn't exist exactly, or fails `tenancy.validate_patient_portal_user` (Administrator, Guest, platform or superuser roles, clinic staff, a member of another clinic; review M2) |
+| `PractitionerUser` | a restored Healthcare Practitioner's `user_id` doesn't exist exactly, or fails `provisioning._practitioner_user_allowed` (only staff of the practitioner's own clinic) |
+| `PublicFile` | above |
 | `FileCollision` | above |
 | `KeyMismatch` | above |
-
-Links to records that exist nowhere are counted (`missing_links`), not refused.
+| `BadSignature`, `TooLarge` | above |
+| `ExportWithoutFields`, `PlantedCiphertext` | above |
+| `SeriesJump` | above |
 
 ## Dry run first, then restore
 
 ```python
 from clinic_network.data import restore
 
-restore.request_dry_run(company: str, source: str) -> str  # whitelisted POST; returns the Clinic Restore Log
+restore.request_dry_run(company: str, source: str, allow_missing_links: bool = False) -> str  # whitelisted POST
 restore.request_restore(log: str) -> str                    # whitelisted POST; the log of a passed dry run
 restore.run_dry_run(log: str)                               # job (queue "long")
 restore.run_restore(log: str)                               # job (queue "long")
 
 # command line (bench execute, Administrator), synchronous
-restore.check_now(company: str, source: str) -> dict        # dry run: {"log", "status", "error", "report", "restored"}
+restore.check_now(company, source, allow_missing_links=False) -> dict  # dry run: {"log", "status", "error", "report", "restored"}
 restore.restore_now(log: str) -> dict                       # restore after check_now: the same keys
 restore.extract(company: str, name: str | None = None) -> str   # scratch site: writes inbox/<name>, returns it
 restore.fingerprint(company: str) -> dict                   # counts and hashes per DocType and of the files
 restore.fingerprints() -> dict                              # fingerprint of every clinic, by Company
-restore.drill_wipe(company: str) -> dict                    # drill scratch site only (site config restore_drill_site)
+restore.key_check(company: str) -> dict                     # drill: {"unwraps": bool}: the master key opens the clinic key
+restore.drill_wipe(company: str) -> dict                    # drill scratch site only (below)
 restore.daily()                                             # scheduler: lost jobs, staging leftovers
 ```
 
-- **Who**: `frappe.only_for(("Platform Admin", "System Manager"))` (Administrator passes). A
-  platform operation, not clinic self-service; clinic members never hold either role.
+- **Who**: Platform Admin or System Manager (Administrator passes) **acting as the platform**:
+  `tenancy.access()` must be `platform` or `all`, as for support grant requests (review L2). A
+  clinic member who holds such a role, and a support user under a clinic's grant, have the
+  clinic's access class and are refused. A platform operation, not clinic self-service.
 - `request_dry_run` checks the source name, creates a **Clinic Restore Log** (status `Checking`,
   the source's SHA-256) and enqueues `run_dry_run` after commit. The job builds the report and
   sets `Ready` (no refusal) or `Refused`.
@@ -170,7 +195,8 @@ restore.daily()                                             # scheduler: lost jo
 
 - **Clinic Restore Log** (platform; Platform Admin and System Manager read; nobody creates it by
   hand or deletes it): company, status (`Checking`, `Ready`, `Refused`, `Queued`, `Restoring`,
-  `Restored`, `Failed`), source file name, source kind, source SHA-256, requested by, checked on,
+  `Restored`, `Failed`), source file name, source kind, source SHA-256, allow missing links,
+  requested by, checked on,
   restore requested by, restored on, report (JSON), restored (JSON: DocType → rows inserted,
   `files_written`), error. Counts and reason codes only: **never a record name or value**
   (a Patient may be named after the person).
@@ -187,9 +213,14 @@ restore.daily()                                             # scheduler: lost jo
   over its rows and child rows in name order (`File.thumbnail_url` left out), and the count and a
   SHA-256 of its files' stored contents. Equal fingerprints = the same records, byte for byte.
 - `drill_wipe(company)`: deletes the clinic's records (except `NOT_RESTORED`), child rows, File
-  rows and the stored files only they use, **only on a site whose config has
-  `restore_drill_site: 1`** (the drill sets it on its scratch site) and only as Administrator.
-  Never on a live site.
+  rows and the stored files only they use, **only on a site whose own `site_config.json` has
+  `restore_drill_site: 1` and whose name contains `drill`** (review M6: `frappe.conf` merges
+  `common_site_config.json`, so `bench set-config -g` would arm every site; the file is read
+  directly). Also Administrator only, which is not the guard. The drill script creates and names
+  its scratch site so.
+- `key_check(company)`: encrypts and decrypts a probe value with the clinic key, so the master key
+  in this process is proven to unwrap the clinic's data key from the backup, whether or not the
+  clinic holds encrypted values (review L7).
 
 ## Hooks part `hooks_parts/restore.py`
 
@@ -199,5 +230,4 @@ doc_events = {"Clinic Restore Log": {"on_trash": "clinic_network.audit.refuse_de
 scheduler_events = {"daily": ["clinic_network.data.restore.daily"]}
 ```
 
-Hook other apps may declare (their own DocTypes only): `clinic_encrypted_fields =
-{"<DocType>": ["<field>", ...]}`.
+No hook for other apps: the fields to encrypt again come from the export's manifest (review H2).
