@@ -139,10 +139,11 @@ restore.run_dry_run(log: str)                               # job (queue "long")
 restore.run_restore(log: str)                               # job (queue "long")
 
 # command line (bench execute, Administrator), synchronous
-restore.check_now(company: str, source: str) -> dict        # dry run: {"log", "status", "report"}
-restore.restore_now(log: str) -> dict                       # restore after check_now: {"log", "status", "restored"}
+restore.check_now(company: str, source: str) -> dict        # dry run: {"log", "status", "error", "report", "restored"}
+restore.restore_now(log: str) -> dict                       # restore after check_now: the same keys
 restore.extract(company: str, name: str | None = None) -> str   # scratch site: writes inbox/<name>, returns it
 restore.fingerprint(company: str) -> dict                   # counts and hashes per DocType and of the files
+restore.fingerprints() -> dict                              # fingerprint of every clinic, by Company
 restore.drill_wipe(company: str) -> dict                    # drill scratch site only (site config restore_drill_site)
 restore.daily()                                             # scheduler: lost jobs, staging leftovers
 ```
