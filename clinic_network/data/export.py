@@ -491,6 +491,9 @@ class _Builder:
 		self.withhold = excluded_doctypes(kind)
 		self.counts: dict[str, int] = {}
 		self.undecryptable: list[dict] = []
+		# DocType -> fields holding a value this export decrypted: a restore encrypts exactly these
+		# again (specs/010-restore, review H2)
+		self.decrypted: dict[str, set[str]] = {}
 		self.missing_files: list[str] = []
 		self.external_files: list[str] = []
 		self.excluded: list[str] = []
@@ -592,6 +595,7 @@ class _Builder:
 			if isinstance(value, str) and value.startswith(crypto.PREFIX):
 				try:
 					row[field] = api.decrypt(value, self.company)
+					self.decrypted.setdefault(doctype, set()).add(field)
 				except api.ClinicDecryptionError:
 					self.undecryptable.append({"doctype": doctype, "name": row.get("name"), "field": field})
 		return row
@@ -710,6 +714,7 @@ class _Builder:
 			"missing_files": self.missing_files,
 			"external_files": self.external_files,
 			"undecryptable": self.undecryptable,
+			"decrypted_fields": {dt: sorted(fields) for dt, fields in sorted(self.decrypted.items())},
 			"excluded": self.excluded,
 		}
 		zf.writestr("manifest.json", _json(manifest))
