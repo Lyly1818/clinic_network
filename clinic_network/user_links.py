@@ -12,7 +12,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint
 
-from clinic_network import tenancy
+from clinic_network import api, tenancy
 
 CHECKED_PTYPES = frozenset({"create", "write", "submit"})
 
@@ -173,3 +173,100 @@ def share_set_permission(
 	if cint(value):  # removing a share needs no check (and may name a user who has left)
 		check_users([user])
 	return share.set_permission(doctype, name, user, permission_to, value=value, everyone=everyone)
+
+
+# --- lookups by email or mobile (wave 2 isolation review H2, M5, M6; specs/027-user-enumeration) ------
+
+
+def has_account(email: str | None) -> bool:
+	"""A User of that name or email, in any clinic or none (the database compares without case)."""
+	return bool(email) and bool(frappe.db.exists("User", email) or frappe.db.exists("User", {"email": email}))
+
+
+class ClinicPatientMixin:
+	"""Patient (extend_doctype_class). Marley's "Invite as User" (on by default) looked up User by
+	email or mobile with no permission check and refused with "User exists with Email x, Mobile y":
+	any clinic member who can create a Patient learned the contact details of any account on the
+	platform, and from a phone number, its email (review H2)."""
+
+	def create_website_user(self):
+		"""On a site that hosts clinics, an email that already has an account, whoever's it is,
+		gets one outcome: nothing is created or linked and nothing is named. The mobile number
+		never decides anything and isn't copied to the new account (User.mobile_no is unique, so
+		a taken number would refuse the insert: the same question by another route)."""
+		if not tenancy.clinic_companies():
+			return super().create_website_user()
+		if has_account(self.email):
+			return
+		with api.cross_clinic("create a patient's portal user (Invite as User)"):
+			user = frappe.get_doc(
+				{
+					"doctype": "User",
+					"first_name": self.first_name,
+					"last_name": self.last_name,
+					"email": self.email,
+					"user_type": "Website User",
+					"gender": self.sex,
+					"phone": self.phone,
+					"birth_date": self.dob,
+				}
+			)
+			user.flags.ignore_permissions = True  # as upstream: a clinic member can't create Users
+			user.enabled = True
+			user.send_welcome_email = True
+			user.add_roles("Patient")  # saves the new User
+		self.db_set("user_id", user.name)
+		tenancy.clear_membership_cache()
+
+
+def clear_foreign_contact_user(doc, method=None):
+	"""Contact validate (after its controller): Contact.validate fills `user` with any User whose
+	email matches, after the has_permission check above has run, linking another clinic's account
+	and confirming that it exists (review M6). A user that isn't a member of the Contact's clinic
+	is cleared, whatever the reason; a user already stored on the record stays."""
+	if not doc.get("user") or not tenancy.clinic_companies():
+		return
+	if not doc.is_new() and not doc.has_value_changed("user"):
+		return
+	clinic = doc.get("company") or tenancy.current_clinic()
+	if clinic and tenancy.user_clinics(doc.user) != {clinic}:
+		doc.user = None
+
+
+@frappe.whitelist()
+def get_names_for_mentions(search_term: str, page_length: int = 10):
+	"""frappe.desk.search.get_names_for_mentions read every enabled System User, site-wide, with no
+	permission check (review M5). A clinic member gets only their own clinic's users, and only the
+	User Groups whose members all belong to it."""
+	from frappe.desk import search
+
+	kind, clinic = tenancy.access()
+	if kind != tenancy.CLINIC:
+		return search.get_names_for_mentions(search_term, page_length=page_length)
+	if not search_term or not search_term.strip():
+		return []
+	page_length = min(max(cint(page_length), 1), search.MAX_MENTIONS_PAGE_LENGTH)
+	term = search_term.lower()
+	members = _clinic_users(clinic)
+
+	mentions = []
+	for user in frappe.cache.get_value("users_for_mentions", search.get_users_for_mentions):
+		if user["id"] in members and term in (user["value"] or "").lower():
+			mentions.append({**user, "link": frappe.utils.get_url_to_form("User", user["id"])})
+	for group in frappe.cache.get_value("user_groups", search.get_user_groups):
+		if term in group["value"].lower() and _group_of(group["id"], members):
+			mentions.append({**group, "link": frappe.utils.get_url_to_form("User Group", group["id"])})
+	return sorted(mentions, key=lambda d: d["value"])[:page_length]
+
+
+def _clinic_users(clinic: str) -> set[str]:
+	"""Users of exactly this clinic among its User Permission holders (staff)."""
+	users = frappe.get_all(
+		"User Permission", filters={"allow": "Company", "for_value": clinic}, pluck="user", distinct=True
+	)
+	return {u for u in users if tenancy.user_clinics(u) == {clinic}}
+
+
+def _group_of(group: str, members: set[str]) -> bool:
+	users = set(frappe.get_all("User Group Member", filters={"parent": group}, pluck="user"))
+	return bool(users) and users <= members
