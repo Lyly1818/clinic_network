@@ -833,3 +833,134 @@ class TestReviewFindings(RestoreCase):
 			crypto.tenancy.local_cache("clinic_data_keys").pop(self.r.company, None)
 			self.assertFalse(restore.key_check(self.r.company)["unwraps"])
 		crypto.tenancy.local_cache("clinic_data_keys").pop(self.r.company, None)
+
+
+class TestIsolationReviewFindings(RestoreCase):
+	"""Wave 2 isolation review (reviews/wave2-isolation-review.md): M8, L4 and the restore half of H3.
+	Every refusal leaves the four clinics as they were."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.source = restore.extract(cls.r.company, f"class-iso-{frappe.generate_hash(length=6)}.zip")
+		cls.addClassCleanup(os.remove, restore.inbox_path(cls.source))
+
+	def refused(self, source: str, reason: str):
+		before = self.fingerprints()
+		out = restore.check_now(self.r.company, source)
+		self.assertRefused(out, reason)
+		self.nothing_inserted(before)
+		return out
+
+	def todo(self, **values):
+		def change(m, rec, c):
+			row = {
+				"name": f"restore-test-{frappe.generate_hash(length=8)}",
+				"company": self.r.company,
+				"description": "synthetic restored todo",
+				"status": "Open",
+				"priority": "Medium",
+			}
+			rec.setdefault("ToDo", []).append({**row, **values})
+
+		return rewrite(self.source, change)
+
+	# M8: every user a restored row names follows the user-link rule
+
+	def test_m8_a_todo_allocated_to_another_clinics_staff(self):
+		self.refused(self.todo(allocated_to=self.s.staff), "ForeignUser")
+		self.refused(self.todo(assigned_by=self.s.staff), "ForeignUser")
+
+	def test_m8_a_contact_linked_to_another_clinics_client(self):
+		def change(m, rec, c):
+			contact = dict(rec["Contact"][0], name=f"restore-test-{frappe.generate_hash(length=8)}")
+			contact["links"] = [
+				dict(contact["links"][0], name=f"rt{frappe.generate_hash(length=8)}", parent=contact["name"])
+			]
+			contact["user"] = self.s.client
+			rec["Contact"].append(contact)
+
+		self.refused(rewrite(self.source, change), "ForeignUser")
+
+	def test_m8_a_dynamic_link_to_another_clinics_user(self):
+		def change(m, rec, c):
+			contact = dict(rec["Contact"][0], name=f"restore-test-{frappe.generate_hash(length=8)}")
+			link = dict(
+				contact["links"][0], name=f"rt{frappe.generate_hash(length=8)}", parent=contact["name"]
+			)
+			link.update(link_doctype="User", link_name=self.s.staff)
+			contact["links"] = [link]
+			contact["user"] = None
+			rec["Contact"].append(contact)
+
+		self.refused(rewrite(self.source, change), "ForeignUser")
+
+	def test_m8_a_platform_user(self):
+		self.refused(self.todo(allocated_to=self.f.platform), "ForeignUser")
+
+	def test_m8_a_user_of_no_clinic_is_reported_not_refused(self):
+		user = "restore-former@clinic-rx.test"
+		if not frappe.db.exists("User", user):
+			frappe.get_doc(
+				{"doctype": "User", "email": user, "first_name": "Former", "send_welcome_email": 0}
+			).insert()
+		out = restore.check_now(self.r.company, self.todo(allocated_to=user))
+		self.assertEqual(out["status"], "Ready", out["report"])
+		self.assertEqual(out["report"]["users_without_clinic"], 1)
+
+	# L4: a clinic export the platform didn't make is checked no further
+
+	def test_l4_an_unknown_export_reveals_nothing_of_other_clinics(self):
+		manifest = {
+			"format": 1,
+			"kind": restore.CLINIC_EXPORT,
+			"company": self.r.company,
+			"decrypted_fields": {},
+		}
+		records = {
+			"Patient": [{"name": self.s.patient, "company": self.r.company}],
+			"Vital Signs": [
+				{"name": "restore-test-forged", "company": self.r.company, "patient": self.s.portal_patient}
+			],
+		}
+		source = write_source(f"test-forged-{frappe.generate_hash(length=6)}.zip", manifest, records, {})
+		out = self.refused(source, "UnknownExport")
+		report = out["report"]
+		self.assertEqual(report["refusals"], ["UnknownExport"])
+		self.assertEqual((report["records"], report["collisions"], report["foreign_links"]), ({}, {}, {}))
+
+	# H3 (restore half): file names the database holds as one
+
+	def test_h3_a_case_variant_of_another_clinics_file_url(self):
+		s_url = frappe.db.get_value("File", self.files["RY"]["own"], "file_url")
+		base = os.path.basename(s_url)
+		variant = f"/private/files/{base.swapcase()}"
+
+		def change(m, rec, c):
+			row = dict(rec["File"][0], name=f"restoretst{frappe.generate_hash(length=6)}", file_url=variant)
+			row.update(attached_to_doctype="Patient", attached_to_name=self.r.patient, is_private=1)
+			rec["File"].append(row)
+			c[f"files/{row['name']}/content"] = b"synthetic content of a case variant"
+
+		self.refused(rewrite(self.source, change), "FileCollision")
+		self.assertFalse(os.path.exists(files.stored_path(variant) or ""))
+
+	def test_h3_a_case_variant_of_a_stored_file_no_clinic_owns(self):
+		key = frappe.generate_hash(length=8)
+		orphan = frappe.get_site_path("private", "files", f"restore-orphan-{key}.TXT")
+		with open(orphan, "wb") as f:
+			f.write(b"synthetic orphan")
+		self.addCleanup(os.remove, orphan)
+
+		def change(m, rec, c):
+			row = dict(rec["File"][0], name=f"restoretst{frappe.generate_hash(length=6)}")
+			row.update(
+				file_url=f"/private/files/restore-orphan-{key}.txt",
+				attached_to_doctype="Patient",
+				attached_to_name=self.r.patient,
+				is_private=1,
+			)
+			rec["File"].append(row)
+			c[f"files/{row['name']}/content"] = b"synthetic restored content"
+
+		self.refused(rewrite(self.source, change), "FileCollision")
