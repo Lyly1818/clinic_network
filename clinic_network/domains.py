@@ -210,9 +210,15 @@ def _record_published(company: str, domain: str) -> bool:
 
 def verify_claim(claim) -> bool:
 	"""Check a pending claim's TXT record. The first clinic to verify gets the Clinic Domain; the
-	other clinics' pending claims on it are removed."""
+	other clinics' pending claims on it are removed.
+
+	Never for an Archived clinic: Archived is final (purged, or about to be), and a claim that
+	verified would give the clinic a host again. Nothing is looked up; the claim expires like any
+	pending one (`verify_pending`)."""
 	if claim.status == CLAIM_VERIFIED:
 		return True
+	if lifecycle.status_of(claim.company) == lifecycle.ARCHIVED:
+		return False
 	claim.last_checked_on = now_datetime()
 	try:
 		published = _record_published(claim.company, claim.domain)

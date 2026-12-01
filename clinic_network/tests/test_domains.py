@@ -56,6 +56,17 @@ def own_domain(label: str) -> str:
 	return f"{label}-{frappe.generate_hash(length=6).lower()}.example"
 
 
+@contextmanager
+def archived(company: str):
+	"""`company` is Archived (purged, or about to be); every other clinic is as it is."""
+	real = lifecycle.status_of
+	status = patch.object(
+		lifecycle, "status_of", side_effect=lambda c: lifecycle.ARCHIVED if c == company else real(c)
+	)
+	with status:
+		yield
+
+
 class DomainCase(IntegrationTestCase):
 	@classmethod
 	def setUpClass(cls):
@@ -232,6 +243,37 @@ class TestVerification(DomainCase):
 		self.assertEqual(frappe.db.get_value("Clinic Domain", domain, "dns_verified"), 1)
 		self.assertFalse(frappe.db.exists("Clinic Domain", other))
 		self.assertTrue(frappe.db.get_value(CLAIM, {"domain": other}, "last_checked_on"))
+
+	def test_a_pending_claim_of_an_archived_clinic_never_verifies(self):
+		# Archived is final (purged, or about to be). A claim that verified would give the clinic a
+		# host again, after the purge too. Nothing is looked up; the claim expires like any other.
+		a = self.f.A.company
+		domain = own_domain("archived-claim")
+		self.add(self.admin_a, domain)
+		self.publish(domain, a)
+		claim = frappe.db.get_value(CLAIM, {"domain": domain}, "name")
+		with (
+			archived(a),
+			patch("frappe.enqueue") as enqueue,
+			patch.object(domains, "txt_records", side_effect=fake_txt) as lookup,
+		):
+			self.assertFalse(domains.verify_claim(frappe.get_doc(CLAIM, claim)))
+			domains.verify_pending()  # the hourly job
+			lookup.assert_not_called()
+			self.assertFalse(frappe.db.exists("Clinic Domain", domain))
+			self.assertIsNone(tenancy.clinic_for_host(domain))
+			self.assertEqual(frappe.db.get_value(CLAIM, claim, "status"), "Pending")
+			enqueue.assert_not_called()  # no certificate request
+			self.assertFalse(frappe.db.exists("Error Log", {"reference_name": claim}))
+			frappe.db.set_value(CLAIM, claim, "creation", add_days(now_datetime(), -8), update_modified=False)
+			domains.verify_pending()
+		self.assertFalse(frappe.db.exists(CLAIM, claim))
+		# another clinic's claim on the same domain verifies as before
+		self.add(self.admin_b, domain)
+		self.publish(domain, self.f.B.company)
+		with archived(a):
+			self.check(self.admin_b, domain)
+		self.assertEqual(tenancy.clinic_for_host(domain), self.f.B.company)
 
 	def test_hourly_job_stops_at_its_time_budget(self):
 		self.add(self.admin_a, own_domain("budget"))
