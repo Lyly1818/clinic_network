@@ -395,9 +395,27 @@ def check_arguments(clinic: str, request_args=None):
 	others = clinic_companies() - {clinic}
 	form_dict = request_args if request_args is not None else frappe.local.form_dict
 	for doctype, name in named_records(form_dict):
-		company = name if doctype == "Company" else company_of(doctype, name)
-		if company and company != clinic and (doctype != "Company" or company in others):
+		if doctype == "Company":
+			refused = _another_clinic(name, clinic, others)
+		else:
+			company = company_of(doctype, name)
+			refused = bool(company) and company != clinic
+		if refused:
 			frappe.throw(_("This record belongs to another clinic."), frappe.PermissionError)
+
+
+def _fold(name: str) -> str:
+	return name.strip().casefold()
+
+
+def _another_clinic(name: str, clinic: str, others) -> bool:
+	"""Whether a Company named in a request is another clinic. The database compares names without
+	case, accents or trailing spaces, so `harbour health ` finds Harbour Health there (review M7):
+	compare the Company the database finds for the name, and the name ignoring case and spacing."""
+	stored = frappe.db.get_value("Company", name, "name")
+	if stored and stored != clinic and stored in others:
+		return True
+	return _fold(name) != _fold(clinic) and _fold(name) in {_fold(o) for o in others}
 
 
 # --- guards on membership changes ----------------------------------------------------------------
