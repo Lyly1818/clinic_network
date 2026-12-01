@@ -127,6 +127,10 @@ unchanged and nothing of A remains.
    and finishes; nothing is deleted twice or missed.
 5. **Given** a purge run, **Then** a Clinic Purge Log (platform scope, not purged) records when it
    ran, its counts per DocType (no record names) and any failure.
+6. **Given** an Archived clinic A with a platform subdomain and domains of its own (one created by
+   hand, which has no claim and is never re-checked), **When** A is purged, **Then** none of those
+   hosts resolves to A, A has no domain claim left, and every other clinic's domains, claims and
+   mail holds are unchanged (D10).
 
 ### Edge Cases
 
@@ -225,5 +229,20 @@ unchanged and nothing of A remains.
 - **D8 Early purge at the clinic's written request**: designed, not built (contract §"Early
   purge"). **Decided 2026-11-29**: not built for now; the 90-day window stands for every clinic
   and the lifecycle contract is unchanged.
+- **D10 Addresses at purge** (proposed 2026-11-30; for a person; review N4-S3 of PR 19): the
+  purge removes the clinic's addresses, as its last step before the key (contract, Purge step 7).
+  Three choices in it:
+  - *Clinic Domain Claim*: all deleted, through the controller, so a domain that no longer
+    verifies when its claim goes keeps its mail on hold (`domains.hold_on_removal`), as for any
+    other removal. It costs one TXT lookup per verified claim. Alternative: delete the rows
+    directly, with no lookup; that would lift the hold of a failing domain.
+  - *Clinic Reset Hold*: kept, the clinic's earlier ones too. A hold protects users of every
+    clinic whose mailbox is on the domain, and only a Platform Admin lifts one. Alternative:
+    delete the purged clinic's holds once no enabled user has an address on the domain.
+  - *Clinic Domain*: the clinic's own domains are deleted; a name under the platform domain is
+    kept, unverified, so it resolves to nothing and stays taken. A clinic that ever existed keeps
+    its address and name, as `provisioning.release` already says; a signup-made clinic's label
+    is held by its Clinic Signup anyway, this covers the clinics set up by hand. Alternative:
+    delete it too, which frees a hand-set clinic's label for a new signup.
 - **D9 Patient export scope**: records the Patient only points to (its billing Customer, its
   practitioner) are not included. **Decided 2026-11-29**: leave the Customer out.

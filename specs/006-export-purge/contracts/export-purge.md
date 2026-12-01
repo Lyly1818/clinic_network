@@ -21,11 +21,13 @@ a clinical app declares later is included without a change here:
 | Audit trail | the clinic's `Clinic Audit Log` rows (`direct`) and `Clinic Audit Seal`s (platform, hashes only) | the log, yes | **kept** (decision D5): append-only; the chain still verifies |
 | Users | users whose only clinic membership is this clinic (staff by User Permission, portal clients by `Patient.user_id`) and whom no other Clinic Account names, with the unstamped Contact Frappe made for each and their own rows (`purge.USER_ROWS`: Activity Log, Access Log, Notification Log, Route History; framework rows naming the user; `__UserSettings`; Files attached to the user, through the purge's file check; the Deleted Document copies User.on_trash makes of their Notification Settings, Custom Sidebar and Dock, found by name before the user goes) | no | deleted; the primary contact is disabled and loses its memberships (D3) |
 | Export files | `private/clinic_exports/<sha256(company)[:16]>/` | — | deleted |
+| Addresses | the clinic's `Clinic Domain` and `Clinic Domain Claim` rows (platform records, by `company`) | no | claims deleted; its own domains deleted; a name under the platform domain kept, unverified (it resolves to nothing and stays taken); `Clinic Reset Hold`s **kept** (decision D10) |
 | Data key | `Clinic Account.wrapped_data_key` | used to decrypt | cleared last |
 
 Never touched: the Company row and other `global` records, `platform` records (Clinic Account,
-Clinic Domain, Clinic Lifecycle Event, Clinic Billing *, Clinic Purge Log, Cross Clinic Access
-Log), and anything whose `company` is another Company.
+Clinic Lifecycle Event, Clinic Billing *, Clinic Purge Log, Cross Clinic Access Log, Clinic Reset
+Hold, Clinic Signup), and anything whose `company` is another Company. The one exception among
+`platform` records is the clinic's addresses (the row above).
 
 ## Export
 
@@ -149,7 +151,37 @@ rerun carries on; the whole run is one `api.cross_clinic("purge of a cancelled c
 5. Deleted Document copies of the clinic's records, and their references made between the
    record's `creation` and its deletion.
 6. The remaining User Permissions on the Company; the export folder (checked gone).
-7. `wrapped_data_key` cleared (and the in-process key cache), then `lifecycle.mark_purged(company,
+7. The clinic's addresses (decision D10; review N4-S3 of PR 19), committed on their own. After
+   this step no host resolves to the clinic (`tenancy.clinic_for_host`), and nothing can give it
+   one again:
+   - every `Clinic Domain Claim` of the clinic is deleted **through its controller**, Pending
+     ones included (a Pending claim that verified later would create a Clinic Domain for the
+     purged clinic). Deleting a Verified claim runs `domains.hold_on_removal`, as any other
+     removal does: one TXT lookup, and unless the record is published at that moment the
+     domain gets a `Clinic Reset Hold`, which also cancels the unused links already sent to its
+     mailboxes (`domains.cancel_held_links`, specs/003). No Deleted Document copy is kept;
+   - a verified domain of the clinic's own that has no Verified claim (a Platform Admin created
+     it by hand for the Archived clinic, and `domains.ensure_claim` gives such a domain none) is
+     checked the same way, with `domains.hold_on_removal` on an unsaved claim: its record was
+     never asked for, so it always gets a hold;
+   - the clinic's own `Clinic Domain`s are deleted: the name is free for the next clinic that
+     proves control of it. The Platform Admins get one in-app notice naming them, as at a
+     withdrawal: each has an nginx entry and a certificate that a person removes. Until then the
+     host still reaches the site, as a host of no clinic;
+   - a `Clinic Domain` under the platform domain is kept with `dns_verified` and `is_primary`
+     0: the host map holds verified domains only, and `provisioning.slug_available` still finds
+     the label taken, so no new clinic gets the address the purged clinic's clients knew;
+   - `Clinic Reset Hold`s are never deleted, the clinic's earlier ones included: a hold keeps
+     mail to the domain's mailboxes on hold for users of every clinic, and only a Platform Admin
+     lifts one;
+   - `tenancy.clear_domain_cache()`: the rows are written directly, which runs no hook.
+
+   Why here: after the records, so that a DNS lookup or a hold that fails can't keep the clinic's
+   data past its date (the run fails, and the next one has only this step and the next left);
+   after the users, so that a new hold's notice counts only the users who remain; before the key
+   and the Purged event, so that a clinic recorded as purged has no address. Until this step the
+   hosts resolve to an Archived clinic, where nobody can sign in. The step is safe to repeat.
+8. `wrapped_data_key` cleared (and the in-process key cache), then `lifecycle.mark_purged(company,
    reason with counts)`, in the same transaction; log Done with `audit_rows_kept`. Backups still
    hold the wrapped key and ciphertext until their retention window ends: the purge is complete
    only then.
@@ -161,8 +193,8 @@ hooks: submitted ledger documents can't be cancelled one by one, and append-only
 
 **Clinic Purge Log** (platform; Platform Admin and System Manager read; no one deletes it):
 company, status (Running, Done, Failed), attempts, started_on, finished_on, deleted (JSON:
-DocType → count), files_deleted, users_deleted, audit_rows_kept, error. Never record names or
-values.
+DocType → count, with `Clinic Domain` and `Clinic Domain Claim` for the addresses), files_deleted,
+users_deleted, audit_rows_kept, error. Never record names or values.
 
 ## Hooks part `hooks_parts/data.py`
 

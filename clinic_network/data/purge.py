@@ -14,6 +14,8 @@ password rows, framework rows naming the record, attached files.
 
 The clinic's Clinic Audit Log and its seals are kept (decision D5: audit rows are append-only,
 constitution), so the chain still verifies after the purge.
+
+Its addresses go too (decision D10): after the purge no host resolves to the clinic.
 """
 
 import json
@@ -23,7 +25,7 @@ import frappe
 from frappe import _
 from frappe.utils import get_datetime, now_datetime
 
-from clinic_network import api, lifecycle, scope, sessions, tenancy
+from clinic_network import api, domains, lifecycle, scope, sessions, tenancy
 from clinic_network.data import BATCH, batches, child_tables, clinic_doctypes, export, files, log_failure
 
 LOG = "Clinic Purge Log"
@@ -143,6 +145,7 @@ class _Purge:
 		self._deleted_documents()
 		self._delete("User Permission", {"allow": "Company", "for_value": self.company})
 		export.remove_folder(self.company)
+		self._addresses()
 		# Last: without its key, whatever encrypted value survived in this database can't be read.
 		# Backups still hold the wrapped key and the ciphertext until their retention ends.
 		frappe.db.set_value("Clinic Account", self.company, "wrapped_data_key", None)
@@ -257,6 +260,58 @@ class _Purge:
 				"Deleted Document",
 				{"deleted_doctype": ["in", USER_SATELLITES], "deleted_name": ["in", deleted]},
 			)
+		self._checkpoint()
+
+	# --- addresses of the clinic (decision D10)
+
+	def _addresses(self) -> None:
+		"""After this no host resolves to the clinic (`tenancy.clinic_for_host`), and nothing can
+		give it a host again: a Pending claim that verified later would.
+
+		After the records, so that a DNS lookup or a hold that fails never keeps the clinic's data
+		past its date; before the key and the Purged event, so that a purged clinic has no address.
+
+		- Claims go through their controller: `domains.hold_on_removal` keeps the mail of a domain
+		  that no longer verifies on hold, as for any other removal. That hold protects users of
+		  every clinic whose mailbox is on the domain; the purge deletes no Clinic Reset Hold.
+		- A verified domain of the clinic's own without a claim (created by hand for an Archived
+		  clinic: `domains.ensure_claim` gives it none) is checked the same way.
+		- Its own domains are deleted: free for whoever proves control of them next. The Platform
+		  Admins are told, as at a withdrawal: each has an nginx entry and a certificate to remove.
+		- A name under the platform domain is kept, unverified: it resolves to nothing, and no new
+		  clinic can take the address the purged clinic's clients knew.
+		"""
+		claimed = set()
+		claims = frappe.get_all(
+			domains.CLAIM, filters={"company": self.company}, fields=["name", "domain", "status"]
+		)
+		for claim in claims:
+			if claim.status == domains.CLAIM_VERIFIED:
+				claimed.add(claim.domain)
+			# permanently: no Deleted Document copy of a purged clinic's claim
+			with api.cross_clinic(REASON):
+				frappe.delete_doc(
+					domains.CLAIM, claim.name, ignore_permissions=True, force=True, delete_permanently=True
+				)
+			self._count(domains.CLAIM, 1)
+		addresses = frappe.get_all(
+			"Clinic Domain", filters={"company": self.company}, fields=["name", "dns_verified"]
+		)
+		own = [d for d in addresses if domains.platform_label(d.name) is None]
+		for domain in own:
+			if domain.dns_verified and domain.name not in claimed:
+				unsaved = {"doctype": domains.CLAIM, "company": self.company, "domain": domain.name}
+				domains.hold_on_removal(frappe.get_doc({**unsaved, "status": domains.CLAIM_VERIFIED}))
+		if own:
+			names = sorted(d.name for d in own)
+			self._delete("Clinic Domain", {"company": self.company, "name": ["in", names]})
+			told = _("Removed with the purge of {0}: {1}. Remove the nginx entry and certificate of each.")
+			domains.notify_platform_admins(
+				told.format(self.company, ", ".join(names)), "Company", self.company
+			)
+		frappe.db.set_value("Clinic Domain", {"company": self.company}, {"dns_verified": 0, "is_primary": 0})
+		# direct writes run no hooks: the host map is dropped here, and again when this commits
+		tenancy.clear_domain_cache()
 		self._checkpoint()
 
 	# --- records

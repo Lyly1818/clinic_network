@@ -562,6 +562,15 @@ class TestPurgeRemovesAddresses(PurgeCase):
 		self.assertFalse(frappe.get_all(CLAIM, filters={"company": d}))  # the pending one too
 		# its own domains are gone: free for whoever proves control of them next
 		self.assertEqual(frappe.get_all("Clinic Domain", filters={"company": d}, pluck="name"), [subdomain])
+		# as at a withdrawal, the Platform Admins are told once: nginx entries and certificates
+		[told] = frappe.get_all(
+			"Notification Log",
+			filters={"for_user": self.f.platform, "subject": ["like", "%nginx%"], "document_name": d},
+			pluck="subject",
+		)
+		for host in (kept_up, lapsed, by_hand):
+			self.assertIn(host, told)
+		self.assertNotIn(subdomain, told)  # covered by the wildcard record and certificate
 		# its platform address stays the purged clinic's, unverified: it resolves to nothing, and no
 		# new clinic can take the address the old one's clients knew
 		self.assertEqual(
