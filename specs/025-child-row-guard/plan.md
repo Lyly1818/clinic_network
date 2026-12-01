@@ -34,8 +34,13 @@ doc_events = {"*": {
 submit, `before_update_after_submit` and `before_cancel`. The `before_*` hook is the last point
 before `update_children` writes for each action, so rows a controller or another app's `validate`
 added or changed are checked too. `validate` alone would miss update after submit and cancel.
-`savedocs` and `frappe.client.cancel` reload the document before cancelling, but server code may
-cancel a document built from a request, and the check costs one primary-key lookup per table.
+`savedocs` and `frappe.client.cancel` reload the document before cancelling, but a client can
+submit or cancel a document built from its own request: `frappe.handler.run_doc_method` takes the
+document from the posted `docs` JSON and runs the whitelisted `submit` or `cancel`, which saves with
+only `before_submit` or `before_cancel`. Update after submit needs the guard too, because Frappe's
+`_validate_update_after_submit` compares only a table's length and each row with the stored row of
+the same name (the parent columns aren't fields), so a row swapped in with its values unchanged
+passes it. Each event has its own refusal test, which fails with only that hook entry removed.
 
 ## Why "not stored elsewhere" rather than "must be stored here"
 
@@ -45,8 +50,14 @@ names exist). CI's Marley regression showed that breaks upstream: `manage_fee_va
 of a Fee Validity's own rows with `frappe.db.delete`, then saves the document it loaded earlier,
 whose stale row is stored nowhere (`test_fee_validity`, `test_patient_appointment.test_appointment_cancel`).
 For such a row `UPDATE ... WHERE name=%s` matches nothing, which is harmless, so it is left to Frappe.
-The cost: a save tells whether a guessed row name exists in that child table. Row names are random
-10-character hashes, and the answer says nothing about the row's record or contents.
+The cost: a save tells whether a guessed row name exists in that child table. The answer says
+nothing about the row's record or contents. For most child DocTypes the names are random
+10-character hashes, so there is nothing to guess. 8 of the about 420 in the pinned apps aren't
+(see the spec's "The bug"): for `autoincrement` tables such as Marley's Observation Sample
+Collection, a clinic user can learn whether row 1234 exists anywhere on the site. The leak is small,
+since sequential ids already show site-wide activity through the gaps in a clinic's own rows, and
+refusing both cases breaks Marley's fee validity, so the trade-off stands. Clinical apps' child
+DocTypes keep the default hash naming.
 
 ## Alternatives considered
 
