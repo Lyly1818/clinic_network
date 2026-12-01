@@ -1603,13 +1603,19 @@ class TestClinicDomainGuards(DomainCase):
 		late = (own_domain("late"), f"{label}.{PLATFORM_DOMAIN}")
 		with archived(a), set_user(self.f.platform):
 			for domain in late:
-				with self.subTest(domain=domain), self.assertRaisesRegex(frappe.ValidationError, "archived"):
+				with (
+					self.subTest(domain=domain),
+					self.assertRaisesRegex(frappe.ValidationError, "verified domain"),
+				):
 					self.insert(domain, dns_verified=1)
 				self.assertFalse(frappe.db.exists("Clinic Domain", domain))
 			for name in (kept.name, self.insert(late[1]).name):  # the second: a moved platform address
 				doc = frappe.get_doc("Clinic Domain", name)
 				doc.dns_verified = 1
-				with self.subTest(verifies=name), self.assertRaisesRegex(frappe.ValidationError, "archived"):
+				with (
+					self.subTest(verifies=name),
+					self.assertRaisesRegex(frappe.ValidationError, "verified domain"),
+				):
 					doc.save()
 				doc.reload()
 				doc.tls_status = domains.TLS_FAILED
@@ -1630,7 +1636,7 @@ class TestClinicDomainGuards(DomainCase):
 		late = own_domain("late")
 		moved = f"moved-{frappe.generate_hash(length=6).lower()}.{PLATFORM_DOMAIN}"
 		with archived(a), set_user(self.f.platform):
-			with self.assertRaisesRegex(frappe.ValidationError, "archived"):
+			with self.assertRaisesRegex(frappe.ValidationError, "new domain"):
 				self.insert(late)
 			self.insert(moved)
 			theirs = self.insert(own_domain("another-clinic"), b)  # every other clinic: as before
