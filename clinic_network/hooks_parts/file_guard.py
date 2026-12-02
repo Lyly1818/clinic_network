@@ -1,4 +1,8 @@
-"""A File row can't be used to delete a file it doesn't own (spec 3.4, 11; specs/013-file-delete-guard)."""
+"""A File row can't be used to delete a file it doesn't own, nor to download one it doesn't name exactly
+(spec 3.4, 11; specs/013-file-delete-guard, specs/028-private-file-case)."""
+
+# a /private/files/ download needs a readable row with exactly the requested file_url (review H3)
+auth_hooks = ["clinic_network.file_guard.check_private_file_request"]
 
 doc_events = {
 	"File": {
