@@ -113,3 +113,222 @@ def heatmap(chart, filters: list, heatmap_year) -> dict:
 		ignore_permissions=False,
 	)
 	return {"labels": [], "dataPoints": dict(query.groupby(day).orderby(day).run(as_list=True))}
+
+
+# --- dashboard chart sources (H1, wave 2 isolation review; specs/026-chart-source-isolation) ---------
+#
+# A chart of type Custom names a Dashboard Chart Source, and the desk calls that source's whitelisted
+# `get` directly. Every upstream source is decorated with `cache_source`, which reads a site-wide
+# `chart-data:<chart name>` key (nothing writes it in v16.61.0; see `get` above), and three of
+# Marley's sources count without permissions:
+# `department_wise_patient_appointments` with `frappe.db.count`, `insurance_claim_status` and
+# `service_unit_type_wise_admission_status` with queries filtered only by a caller-supplied company.
+#
+# Every whitelisted source of frappe, erpnext and healthcare is replaced (override_whitelisted_methods;
+# the upstream-contract test fails on one that isn't). Marley's three are counted again here through
+# frappe.get_list; the others already read through get_list or behind a permission check and run
+# unwrapped, never reading that key. For a clinic member the `company` filter is always their clinic.
+
+APPOINTMENT_STATUSES = ("Open", "Scheduled", "Closed", "Cancelled")
+ADMISSION_STATUSES = {
+	"admitted": "Admitted",
+	"discharged": "Discharged",
+	"admission_scheduled": "Admission Scheduled",
+	"discharge_scheduled": "Discharge Scheduled",
+}
+
+
+def source_filters(filters) -> dict | list:
+	"""The caller's filters, with `company` set to the caller's clinic for a clinic member."""
+	from clinic_network import tenancy
+
+	filters = frappe.parse_json(filters) or {}
+	kind, clinic = tenancy.access()
+	if kind != tenancy.CLINIC:
+		return filters
+	if isinstance(filters, dict):
+		return {**filters, "company": clinic}
+	return [f for f in filters if not _names_company(f)] + [["company", "=", clinic]]
+
+
+def _names_company(condition) -> bool:
+	if isinstance(condition, dict):
+		return "company" in condition
+	return isinstance(condition, list | tuple) and len(condition) >= 3 and condition[-3] == "company"
+
+
+def source_company(filters) -> str | None:
+	"""The company a source counts: the caller's clinic for a clinic member, else the filter's."""
+	filters = source_filters(filters)
+	return filters.get("company") if isinstance(filters, dict) else None
+
+
+def _check_saved_chart(chart_name) -> None:
+	if chart_name:
+		frappe.get_doc("Dashboard Chart", chart_name).check_permission("read")
+
+
+def passthrough_source(path: str):
+	"""The upstream source at `path`, run unwrapped (no shared cache) with the caller's filters."""
+
+	@frappe.whitelist()
+	def get(
+		chart_name: str | None = None,
+		chart: str | dict[str, Any] | None = None,
+		no_cache: bool | int | None = None,
+		filters: str | list | dict[str, Any] | None = None,
+		from_date: str | None = None,
+		to_date: str | None = None,
+		timespan: str | None = None,
+		time_interval: str | None = None,
+		heatmap_year: str | int | None = None,
+		refresh: bool | int | None = None,
+	):
+		_check_saved_chart(chart_name)
+		return inspect.unwrap(frappe.get_attr(path))(
+			chart_name=chart_name or None,
+			chart=chart or None,
+			filters=source_filters(filters) or None,
+			from_date=from_date or None,
+			to_date=to_date or None,
+			timespan=timespan or None,
+			time_interval=time_interval or None,
+			heatmap_year=heatmap_year or None,
+		)
+
+	get.__qualname__ = get.__name__ = path.rsplit(".", 2)[-2]
+	return get
+
+
+warehouse_wise_stock_value = passthrough_source(
+	"erpnext.stock.dashboard_chart_source.warehouse_wise_stock_value.warehouse_wise_stock_value.get"
+)
+stock_value_by_item_group = passthrough_source(
+	"erpnext.stock.dashboard_chart_source.stock_value_by_item_group.stock_value_by_item_group.get"
+)
+account_balance_timeline = passthrough_source(
+	"erpnext.accounts.dashboard_chart_source.account_balance_timeline.account_balance_timeline.get"
+)
+ed_arrivals_by_triage_level = passthrough_source(
+	"healthcare.emergency.dashboard_chart_source.ed_arrivals_by_triage_level.ed_arrivals_by_triage_level.get"
+)
+
+
+@frappe.whitelist()
+def department_wise_patient_appointments(
+	chart_name: str | None = None,
+	chart: str | dict[str, Any] | None = None,
+	no_cache: bool | int | None = None,
+	filters: str | list | dict[str, Any] | None = None,
+	from_date: str | None = None,
+	to_date: str | None = None,
+	timespan: str | None = None,
+	time_interval: str | None = None,
+	heatmap_year: str | int | None = None,
+	refresh: bool | int | None = None,
+):
+	"""Marley's source, counted from the Patient Appointments the caller may read: the ten Medical
+	Departments with the most appointments, by status."""
+	_check_saved_chart(chart_name)
+	filters = source_filters(filters)
+	if isinstance(filters, dict):  # upstream sets both per department and per status
+		filters = {k: v for k, v in filters.items() if k not in ("department", "status")}
+	counts = {}
+	for row in frappe.get_list(
+		"Patient Appointment",
+		fields=["department", "status", {"COUNT": "*", "as": "appointments"}],
+		filters=filters,
+		group_by="department, status",
+	):
+		counts[row.department, row.status] = row.appointments
+
+	departments = []
+	for department in frappe.get_list("Medical Department", pluck="name"):
+		total = sum(n for (dept, _status), n in counts.items() if dept == department)
+		departments.append((total, department))
+	top = [d for _total, d in sorted(departments, key=lambda d: d[0], reverse=True)[:10]]
+	return {
+		"labels": top,
+		"datasets": [
+			{"name": _(status), "values": [counts.get((d, status), 0) for d in top]}
+			for status in APPOINTMENT_STATUSES
+		],
+		"type": "bar",
+	}
+
+
+@frappe.whitelist()
+def insurance_claim_status(
+	chart_name: str | None = None,
+	chart: str | dict[str, Any] | None = None,
+	no_cache: bool | int | None = None,
+	filters: str | list | dict[str, Any] | None = None,
+	from_date: str | None = None,
+	to_date: str | None = None,
+	timespan: str | None = None,
+	time_interval: str | None = None,
+	heatmap_year: str | int | None = None,
+	refresh: bool | int | None = None,
+):
+	"""Marley's source, summed from the submitted Insurance Claims the caller may read."""
+	_check_saved_chart(chart_name)
+	company = source_company(filters) or frappe.db.get_single_value("Global Defaults", "default_company")
+	amounts = ("approved", "outstanding", "paid", "rejected")
+	rows = frappe.get_list(
+		"Insurance Claim",
+		fields=["insurance_payor", *({"SUM": f"{a}_amount", "as": a} for a in amounts)],
+		filters={"docstatus": 1, "company": company},
+		group_by="insurance_payor",
+		order_by="insurance_payor",
+	)
+	return {
+		"labels": [row.insurance_payor for row in rows],
+		"datasets": [{"name": _(a.title()), "values": [row[a] for row in rows]} for a in amounts],
+		"type": "bar",
+	}
+
+
+@frappe.whitelist()
+def service_unit_type_wise_admission_status(
+	chart_name: str | None = None,
+	chart: str | dict[str, Any] | None = None,
+	no_cache: bool | int | None = None,
+	filters: str | list | dict[str, Any] | None = None,
+	from_date: str | None = None,
+	to_date: str | None = None,
+	timespan: str | None = None,
+	time_interval: str | None = None,
+	heatmap_year: str | int | None = None,
+	refresh: bool | int | None = None,
+):
+	"""Marley's source, counted from the Inpatient Records the caller may read."""
+	_check_saved_chart(chart_name)
+	company = source_company(filters) or frappe.db.get_single_value("Global Defaults", "default_company")
+	counts: dict[str, dict[str, int]] = {}
+	for row in frappe.get_list(
+		"Inpatient Record",
+		fields=["admission_service_unit_type", "status", {"COUNT": "*", "as": "records"}],
+		filters=[
+			["status", "!=", "Cancelled"],
+			["admission_service_unit_type", "is", "set"],
+			["company", "=", company],
+		],
+		group_by="admission_service_unit_type, status",
+		order_by="admission_service_unit_type",
+	):
+		counts.setdefault(row.admission_service_unit_type, {})[row.status] = row.records
+	labels = list(counts)
+	series = {
+		"admitted": _("Admitted"),
+		"discharged": _("Discharged"),
+		"admission_scheduled": _("To Admit"),
+		"discharge_scheduled": _("To Discharge"),
+	}
+	return {
+		"labels": labels,
+		"datasets": [
+			{"name": name, "values": [counts[t].get(ADMISSION_STATUSES[key], 0) for t in labels]}
+			for key, name in series.items()
+		],
+		"type": "bar",
+	}

@@ -112,3 +112,35 @@ class TestWave1UpstreamBehaviour(IntegrationTestCase):
 			with self.subTest(doctype=doctype):
 				self.assertIn(doctype, WRAPPED)
 				self.assertEqual(queries[-1], "clinic_network.search.same_clinic_search")
+
+	def test_every_upstream_chart_source_is_wrapped(self):
+		"""Each whitelisted Dashboard Chart Source of frappe, erpnext and healthcare runs through
+		clinic_network (wave 2 isolation review H1; specs/026-chart-source-isolation): upstream's
+		`cache_source` shares one result per chart name across clinics, and some count without
+		permissions."""
+		import importlib
+		import inspect
+		import os
+
+		found = []
+		for app in ("frappe", "erpnext", "healthcare"):
+			for module in frappe.get_module_list(app):
+				package = f"{app}.{frappe.scrub(module)}.dashboard_chart_source"
+				folder = os.path.join(
+					frappe.get_app_path(app, frappe.scrub(module)), "dashboard_chart_source"
+				)
+				if not os.path.isdir(folder):
+					continue
+				for source in sorted(os.listdir(folder)):
+					if not os.path.isfile(os.path.join(folder, source, f"{source}.py")):
+						continue
+					mod = importlib.import_module(f"{package}.{source}.{source}")
+					for name, fn in inspect.getmembers(mod, inspect.isfunction):
+						if fn in frappe.whitelisted and fn.__module__ == mod.__name__:
+							found.append(f"{mod.__name__}.{name}")
+		self.assertTrue(found, "no upstream chart sources found: has the layout changed?")
+		for path in found:
+			with self.subTest(source=path):
+				target = frappe.override_whitelisted_method(path)
+				self.assertNotEqual(target, path, f"{path} is whitelisted and not wrapped")
+				self.assertTrue(target.startswith("clinic_network."))
