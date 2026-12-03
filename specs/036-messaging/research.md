@@ -1,6 +1,11 @@
 # Research: frappe_whatsapp as the WhatsApp provider (A3)
 
-Read on 2026-12-03 from `shridarpatil/frappe_whatsapp` on GitHub (MIT; Frappe `>=14,<=17.0.0-dev`).
+Read on 2026-12-03 from `shridarpatil/frappe_whatsapp` on GitHub (Frappe `>=14,<=17.0.0-dev`).
+
+**Licence:** `license.txt` holds the single line "License: MIT", and `hooks.py` and `pyproject.toml`
+say MIT too. There is no full licence text, which is why GitHub reports no licence. The change
+spec's risk "AGPL obligations from frappe_whatsapp" doesn't match the repository. The licence
+review before launch (Change 6) should confirm MIT with the author and keep the notice.
 Nothing was installed. Line numbers refer to `master` at `08bc1f6af` (2026-08-04), unless a line
 says otherwise.
 
