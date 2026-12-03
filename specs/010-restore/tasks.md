@@ -47,3 +47,8 @@ before `clinic_network/data/restore.py` existed (commit f9b663d).
 - [X] T019 H3, restore half: test first (`TestWave2IsolationReview` in `tests/test_restore.py`; failed before the fix): a source holding `/private/files/scan-<x>.txt` while another clinic stores `Scan-<x>.txt` or `scan-<x>.txt ` is refused (`FileCollision`) and writes nothing; without the variant the same source writes the file
 - [X] T020 H3: `restore._Plan._files` asks the database which rows name the path under any spelling (`files.usage_alike`); `files.usage` stays exact (the purge and the drill wipe delete a stored file only when no row names it exactly). Contract updated (spec 3.4, 3.5, 11)
 - [ ] T021 M8 and L4 of the same review (not in this change)
+
+## Phase 7: PR #51 review (reviews/pr51-restore-file-case-review-5b94c8e.md)
+
+- [X] T022 M1: an identical file already at the path is reused only when no other clinic's row names it under another spelling (`_Plan._foreign_alike`, `usage_alike` reports `spelled_otherwise`); test first, with a control that a plain identical file is still reused
+- [X] T023 L1: a variant stored after the dry run is refused at restore (`ChangedSinceDryRun`), nothing written. L2: an accented variant (`scán`) is refused. L3: CI ran the case test (Linux disk); L4 and the nits: contract and `data/files.py` docstring

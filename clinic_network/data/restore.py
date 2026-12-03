@@ -889,7 +889,14 @@ class _Plan:
 					planned["files"].append(row["name"])
 				continue
 			if os.path.lexists(path):
-				if os.path.isfile(path) and files.content_hash(path) == md5:
+				# Same content at the same path is reused, unless another clinic's row names it only
+				# as the database compares URLs: the orphan file of a deleted row must not let the
+				# restore insert a URL equal to another clinic's (PR #51 review M1).
+				if (
+					os.path.isfile(path)
+					and files.content_hash(path) == md5
+					and not self._foreign_alike(path, spelled_otherwise=True)
+				):
 					f["reuse"] += 1
 				else:
 					self._file_collision()
@@ -897,18 +904,24 @@ class _Plan:
 			# Another clinic's row naming this path, exactly or only as the database compares
 			# `file_url` (`Scan.pdf` for `scan.pdf`, a trailing space): either way a download of
 			# one URL finds the other's row (wave 2 review H3).
-			source_files = self.names.get("File", set())
-			others = [
-				u
-				for u in files.usage_alike(path)
-				if u["company"] != self.company and not (not u["company"] and u["name"] in source_files)
-			]
-			if others:
+			if self._foreign_alike(path):
 				self._file_collision()
 				continue
 			f["write"] += 1
 			self.file_writes[path] = {"member": member, "md5": md5, "files": [row["name"]]}
 		return skipped
+
+	def _foreign_alike(self, path: str, spelled_otherwise: bool = False) -> list[dict]:
+		"""Rows of another clinic (or unstamped rows outside the source) whose URL the database holds
+		equal to `path`'s; with `spelled_otherwise`, only those spelling it differently."""
+		source_files = self.names.get("File", set())
+		return [
+			u
+			for u in files.usage_alike(path)
+			if u["company"] != self.company
+			and not (not u["company"] and u["name"] in source_files)
+			and (u["spelled_otherwise"] or not spelled_otherwise)
+		]
 
 	def _file_collision(self) -> None:
 		self.report["files"]["collisions"] += 1
