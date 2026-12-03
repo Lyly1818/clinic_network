@@ -37,13 +37,25 @@ Why `auth_hooks` and not `before_request` (the review's suggestion): `before_req
 API key and OAuth authentication, when such a request is still Guest; the download itself runs
 after `validate_auth`.
 
-## Not done here
+## Review fixes (PR #48 review, `reviews/pr48-private-file-case-review-2e7f527.md`)
 
-- Renaming uploads whose name collides ignoring case with an existing row (the review's optional
-  write hook). With the guard, a case variant is harmless to download; renaming would change
-  upstream's file naming and needs a hook point inside `File.save_file`, which upstream lacks.
-  Listed for a person in the PR.
-- The restore half of H3 (#45).
+- **H1. Attach by URL** (`scope.ClinicFileMixin.validate_private_file_access`): upstream lets a new
+  row name an existing private `file_url` when the caller owns or may read *any* row the database
+  finds for it, so A's own `Scan.pdf` let A attach B's `scan.pdf` and then download it through the
+  guard. On a site with clinics, only rows whose `file_url` is identical count.
+- **M1 and H2 for new files** (`ClinicFileMixin.save_file_on_filesystem` → `_avoid_url_twins`):
+  a new upload never gets a `file_url` the database finds equal to another row's without being
+  identical; its name gets a random 6-character suffix, as upstream does for a name already on
+  disk. This also closes the Chrome and PlutoPrint PDF engines' lookup (review H2) for new files.
+  The section above ("Not done here") was wrong: `save_file_on_filesystem` is the hook point.
+- **Pairs stored before this change** (H2): patch `v2_0.report_file_url_twins` lists them in the
+  Error Log for a person to rename; it changes nothing. The download guard covers them meanwhile;
+  the PDF engines don't (follow-up in the task queue).
+- **L2**: when the guard passes without `fid`, it sets `fid` to the row it checked, so the download
+  is logged against that row.
+- **L1** (the guard runs before `tenancy.check_request`, so a support user's refused file request
+  isn't logged there): follow-up in the task queue; hook order across features.
+- The restore half of H3: PR #51 (`031-restore-file-case`).
 
 ## Acceptance (tests: `tests/test_private_file_case.py`)
 
@@ -54,3 +66,7 @@ after `validate_auth`.
 - Each clinic still downloads its own file (with and without `fid`).
 - Paths that match a row only in the database (trailing space, other case) are refused.
 - The guard is registered in `auth_hooks`; other paths and Guest are left to upstream.
+- H1: A can't attach B's exact URL or its upper-case spelling; A still attaches their own file by URL.
+- M1: an upload named as B's file in another case gets another URL (no twin left).
+- L2: the guard pins `fid` to the row it checked.
+- Each of these fails with its fix taken out.

@@ -1,5 +1,7 @@
 """Scope registry and generic clinic isolation (spec 3.3, 3.4; research R4-R7)."""
 
+import os
+
 import frappe
 from frappe import _
 from frappe.model.document import Document
@@ -320,3 +322,58 @@ class ClinicFileMixin:
 	def validate(self):
 		self._keep_private()  # unticking Private would move the file to the public /files folder
 		super().validate()
+
+	def validate_private_file_access(self):
+		"""Upstream lets a new row name an existing private `file_url` if the caller owns or may read
+		any row the database finds for it. The database compares without case, accents or trailing
+		spaces and the disk doesn't, so a clinic member's own `Scan.pdf` let them attach another
+		clinic's `scan.pdf` and then download it (PR #48 review H1). On a site that hosts clinics,
+		only rows with exactly this `file_url` count."""
+		if not tenancy.clinic_companies():
+			return super().validate_private_file_access()
+		if not self.file_url:
+			return
+		filters = {"file_url": self.file_url, "is_private": 1}
+		if not self.is_new():
+			filters["name"] = ["!=", self.name]
+		rows = [
+			r
+			for r in frappe.get_all("File", filters=filters, fields=["name", "owner", "file_url"])
+			if r.file_url == self.file_url
+		]
+		user = frappe.session.user
+		if not rows or user == "Administrator":
+			return
+		for row in rows:
+			if user == row.owner or frappe.has_permission(
+				"File", "read", frappe.get_doc("File", row.name), user=user
+			):
+				return
+		frappe.throw(_("You do not have permission to access this file"), frappe.PermissionError)
+
+	def save_file_on_filesystem(self):
+		if tenancy.clinic_companies():
+			self._avoid_url_twins()
+		return super().save_file_on_filesystem()
+
+	def _avoid_url_twins(self):
+		"""A new file never gets a `file_url` the database finds equal to another row's but that isn't
+		identical (`Scan.pdf` beside `scan.pdf`): Frappe's lookups by URL (downloads, attach by URL,
+		the Chrome and PlutoPrint PDF engines) would take one for the other (PR #48 review H2, M1).
+		The name gets a random suffix, as upstream's does for a name already on disk."""
+		from frappe.core.doctype.file.utils import get_safe_file_name
+
+		for _attempt in range(10):
+			folder = "/private/files/" if self.is_private else "/files/"
+			if not url_twins(folder + get_safe_file_name(self.file_name)):
+				return
+			base, ext = os.path.splitext(self.file_name)
+			self.file_name = f"{base}-{frappe.generate_hash(length=6)}{ext}"
+		frappe.throw(_("Couldn't find a free name for this file. Rename it and try again."))
+
+
+def url_twins(file_url: str) -> list[str]:
+	"""Stored `file_url`s the database finds equal to this one that aren't identical to it."""
+	return [
+		u for u in frappe.get_all("File", filters={"file_url": file_url}, pluck="file_url") if u != file_url
+	]
