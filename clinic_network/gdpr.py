@@ -10,7 +10,8 @@ and Clinic Breach Incident (a breach it found, told to each affected clinic sepa
   the patient's records against the clinic's Retention Rules, records what was kept and why, and
   deletes only what no rule keeps, with the admin's own permissions.
 - Breach Record: the clinic's own, or one per clinic from a platform incident. The authority
-  deadline is 72 hours after the clinic became aware.
+  deadline is the hours of the clinic's country profile (72 without one) after the clinic became
+  aware; `breach_notice` drafts the notices to the regulator and the people affected.
 - Processing Record: one per clinic, pre-filled from the platform template at signup.
 - Retention Rule: per DocType; read by erasure, and by the purge notices (the clinic keeps its
   export for as long as its rules say: the platform deletes at the end of the export window).
@@ -36,7 +37,7 @@ from frappe.utils import (
 	today,
 )
 
-from clinic_network import api, audit, lifecycle, tenancy, transaction
+from clinic_network import api, audit, countries, lifecycle, tenancy, transaction
 from clinic_network.data import clinic_doctypes, export, notices
 from clinic_network.transaction import TransactionLost
 
@@ -49,7 +50,7 @@ INCIDENT = "Clinic Breach Incident"
 INCIDENT_CLINIC = "Clinic Breach Incident Clinic"
 
 DUE_DAYS = 30  # GDPR Art. 12(3): one month
-AUTHORITY_HOURS = 72  # GDPR Art. 33(1)
+AUTHORITY_HOURS = countries.DEFAULT_AUTHORITY_HOURS  # GDPR Art. 33(1); a profile may set others
 OVERDUE_REMINDER_EVERY = 7  # days
 DUE_SOON_DAYS = 7  # Clinic GDPR Settings.due_soon_days when unset
 OPEN, IN_PROGRESS, COMPLETED, REFUSED = "Open", "In Progress", "Completed", "Refused"
@@ -526,7 +527,8 @@ def validate_breach(doc) -> None:
 		frappe.throw(_("A breach can't be detected in the future."))
 	if not doc.aware_on:
 		doc.aware_on = doc.clinic_notified_on if doc.source == PLATFORM_SOURCE else doc.detected_on
-	doc.authority_deadline = add_to_date(get_datetime(doc.aware_on), hours=AUTHORITY_HOURS)
+	hours = countries.authority_hours(doc.company)
+	doc.authority_deadline = add_to_date(get_datetime(doc.aware_on), hours=hours)
 	if doc.authority_notification == NOT_REQUIRED and not (doc.not_required_reason or "").strip():
 		frappe.throw(_("Record why the authority doesn't need to be notified."))
 	if doc.status == "Closed" and doc.authority_notification == REQUIRED and not doc.authority_notified_on:
@@ -623,12 +625,21 @@ def notify_breach(incident: str) -> list[str]:
 	return made
 
 
+def _regulator(profile) -> str:
+	return profile.regulator_name if profile else _("your supervisory authority")
+
+
 def _tell_clinic(record) -> None:
-	to = _clinic_recipients(record.company)
+	to = list(_clinic_recipients(record.company))
+	officer = countries.information_officer(record.company)
+	if officer and officer not in to:
+		to.append(officer)
 	if not to:
 		frappe.log_error(title=f"Breach notice has no recipient: {record.company}", reference_doctype=BREACH)
 		return
 	deadline = frappe.utils.format_datetime(record.authority_deadline)
+	hours = countries.authority_hours(record.company)
+	regulator = _regulator(countries.profile_of(record.company))
 	subject = _("{0}: a personal data breach may affect your clinic").format(_clinic_name(record.company))
 	message = "".join(
 		[
@@ -638,15 +649,86 @@ def _tell_clinic(record) -> None:
 			escape_html(record.description or "").replace("\n", "<br>"),
 			"</p><p>",
 			_(
-				"Your clinic is the data controller. If the breach must be reported, notify your "
-				"supervisory authority by {0} (72 hours from this notice), and record what you did in "
-				"Breach Record {1}."
-			).format(deadline, record.name),
+				"Your clinic is the data controller (responsible party). If the breach must be reported, "
+				"notify {0} by {1} ({2} hours from this notice), and record what you did in Breach "
+				"Record {3}. The Breach Record drafts the notices to the regulator and to the people "
+				"affected."
+			).format(escape_html(regulator), deadline, hours, record.name),
 			"</p>",
 		]
 	)
 	_mail(to, subject, message, BREACH, record.name)
 	_alert(to, subject, message, BREACH, record.name)
+
+
+NOTICE_AUDIENCES = ("authority", "people")
+
+
+def _notice_rows(rows) -> str:
+	cells = []
+	for label, value in rows:
+		value = str(value or "").strip()
+		if value:
+			text = escape_html(value).replace("\n", "<br>")
+			cells.append(f"<tr><th>{escape_html(label)}</th><td>{text}</td></tr>")
+	return "<table class='table table-bordered'>" + "".join(cells) + "</table>"
+
+
+@frappe.whitelist()
+def breach_notice(record: str, audience: str) -> str:
+	"""A draft of the clinic's notice about a Breach Record, as HTML for the clinic to send itself:
+	to the regulator (`audience` "authority") or to the people affected ("people"). Every value is
+	escaped. The caller needs read permission on the record; anyone else gets "not found"."""
+	if audience not in NOTICE_AUDIENCES:
+		frappe.throw(_("Choose a notice to the regulator or to the people affected."))
+	if (
+		not isinstance(record, str)
+		or not frappe.db.exists(BREACH, record)
+		or not frappe.has_permission(BREACH, "read", doc=record)
+	):
+		frappe.throw(_("Breach Record not found."), frappe.PermissionError)
+	doc = frappe.get_doc(BREACH, record)
+	profile = countries.profile_of(doc.company)
+	officer = countries.information_officer(doc.company)
+	officer_text = f"{frappe.utils.get_fullname(officer)} <{officer}>" if officer else ""
+	regulator = _regulator(profile)
+	people = doc.people_affected and str(doc.people_affected)
+	if doc.people_description:
+		people = f"{people or ''} {doc.people_description}".strip()
+	facts = [
+		(_("What happened"), doc.description),
+		(_("When it happened, as far as known"), frappe.utils.format_datetime(doc.detected_on)),
+		(_("Personal information involved"), doc.data_affected),
+		(_("Possible consequences"), doc.consequences),
+		(_("Measures taken"), doc.actions),
+		(_("What you can do"), doc.recommendations),
+		(_("Who may have the information, if known"), doc.unauthorised_party),
+	]
+	if audience == "authority":
+		title = _("Notice of a personal data breach to {0}").format(regulator)
+		rows = [
+			(_("Regulator"), regulator),
+			(_("How to notify"), profile and profile.regulator_contact),
+			(_("Law"), profile and profile.law_name),
+			(_("Responsible party"), _clinic_name(doc.company)),
+			(_("Information Officer"), officer_text),
+			(_("Became aware on"), frappe.utils.format_datetime(doc.aware_on)),
+			(_("People affected"), people),
+			*facts,
+		]
+	else:
+		title = _("A personal data breach that may affect you")
+		rows = [
+			(_("From"), _clinic_name(doc.company)),
+			*facts,
+			(_("Who to contact"), officer_text),
+			(
+				_("Your right to complain"),
+				regulator
+				+ (f" ({profile.regulator_contact})" if profile and profile.regulator_contact else ""),
+			),
+		]
+	return f"<h3>{escape_html(title)}</h3>" + _notice_rows(rows)
 
 
 # --- Processing Record -----------------------------------------------------------------------------
