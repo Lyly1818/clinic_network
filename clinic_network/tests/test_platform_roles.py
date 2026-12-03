@@ -11,7 +11,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
 
 from clinic_network import domains, lifecycle, provisioning, tenancy
-from clinic_network.tests.fixtures import make_two_clinics, make_user
+from clinic_network.tests.fixtures import give_role_past_guards, make_two_clinics, make_user
 
 STAFF_ROLES_OF_PLATFORM = ("Platform Admin", "Platform Billing", "Platform Support")
 
@@ -67,19 +67,7 @@ class TestPlatformActionsNeedPlatformAccess(IntegrationTestCase):
 	def setUp(self):
 		self.member = self.f.A.staff
 		frappe.db.savepoint("m1_platform_role")
-		# written directly: the guards under test refuse it through a normal save
-		frappe.get_doc(
-			{
-				"doctype": "Has Role",
-				"name": frappe.generate_hash(length=10),
-				"parent": self.member,
-				"parenttype": "User",
-				"parentfield": "roles",
-				"role": "Platform Admin",
-			}
-		).db_insert()
-		frappe.clear_cache(user=self.member)
-		tenancy.clear_membership_cache()
+		give_role_past_guards(self.member, "Platform Admin")  # the guards under test refuse a save
 
 	def tearDown(self):
 		frappe.db.rollback(save_point="m1_platform_role")

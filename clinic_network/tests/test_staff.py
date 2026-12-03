@@ -20,7 +20,13 @@ from frappe.utils import add_days, add_to_date, now_datetime
 from frappe.utils.password import update_password
 
 from clinic_network import provisioning, staff, tenancy
-from clinic_network.tests.fixtures import grant_clinic, make_company, make_two_clinics, make_user
+from clinic_network.tests.fixtures import (
+	give_role_past_guards,
+	grant_clinic,
+	make_company,
+	make_two_clinics,
+	make_user,
+)
 from clinic_network.tests.provisioning_helpers import PLATFORM_DOMAIN, configure
 from clinic_network.tests.test_tenancy import PASSWORD, EndToEndCase
 
@@ -1104,7 +1110,7 @@ class TestPrimaryContact(StaffCase):
 class TestPlatformRolesAreNotStaff(StaffCase):
 	def test_holders_of_platform_roles_are_neither_members_nor_admins(self):
 		odd = self.make_member(roles=("Clinic Admin",))
-		frappe.get_doc("User", odd).add_roles("Platform Admin")
+		give_role_past_guards(odd, "Platform Admin")  # the User guards refuse it (specs/029)
 		with set_user(self.S.admin):
 			with self.assertRaises(frappe.DoesNotExistError):
 				staff.set_roles(odd, ["Physician"])
