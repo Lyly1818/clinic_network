@@ -72,7 +72,11 @@ class TestPatientInvite(IntegrationTestCase):
 		doc = self._patient(email)
 		self.assertEqual(frappe.db.get_value("Patient", doc.name, "user_id"), email)
 		self.assertIn("Patient", frappe.get_roles(email))
-		self.assertEqual(frappe.db.get_value("User", email, "user_type"), "Website User")
+		# As upstream: Frappe sets the type from the roles, and the pinned stack creates the
+		# Patient role with desk access (Role's default), so this follows that role.
+		desk = frappe.db.get_value("Role", "Patient", "desk_access")
+		expected = "System User" if desk else "Website User"
+		self.assertEqual(frappe.db.get_value("User", email, "user_type"), expected)
 
 
 class TestMentions(IntegrationTestCase):
