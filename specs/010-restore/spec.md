@@ -274,3 +274,18 @@ Decided differently from the review's wording, for a person to confirm:
 - **L1, links to records of the source that are skipped**: a link to a name the source holds for
   the same DocType counts as satisfied (the record is inserted, or the clinic's live record is kept).
 
+### Wave 2 isolation review (2026-12-01), restore findings
+
+From `reviews/wave2-isolation-review.md` (items "before #45 merges"). Failing tests first
+(`TestIsolationReviewFindings`, commit 6cf9d15), then the fixes.
+
+| Id | Finding | Fix |
+| --- | --- | --- |
+| M8 | Only `Patient.user_id` and `Healthcare Practitioner.user_id` got user rules; a ToDo allocated to another clinic's staff and a Contact linked to another clinic's client were restored, which `user_links.has_permission` (spec 012) refuses on a save | Every user a restored row names (Link-to-User fields of the record and its child rows, from `user_links.user_link_fields`, and Dynamic Links of type User, as `user_links._values` reads them) is checked: a member of another clinic, or a holder of a platform, superuser or support role, refuses (`ForeignUser`, counted per `DocType.field`); a user who belongs to no clinic now is a former member and is only counted (`users_without_clinic`). Such links would also let a purge of this clinic delete that user's rows site-wide (review L5). The two stricter rules of review M2 still apply |
+| L4 | A ZIP refused as `UnknownExport` still ran the whole check, and its counts told which names exist in other clinics | The check stops at `UnknownExport`, as at `BadSignature`: the report holds that refusal only |
+| H3 (restore half) | Frappe finds a File row by URL without case, accents or trailing spaces, the disk doesn't: a restored `Scan.pdf` beside another clinic's `scan.pdf` could make Frappe serve that clinic's file | A File row to insert whose URL matches, only in that loose way, a File row of another clinic (or an unstamped one not in the source), `file_url` or `thumbnail_url`; or whose stored name matches so a file on disk that no row of this clinic alone uses; or another path of the same source: `FileCollision`. Exact matches keep their rules. `data/files.py` is unchanged (export and purge keep exact matching); the request-path guard on `/private/files/` is another session's fix on main |
+
+Decided here, for a person to confirm: **Administrator and Guest** in a user field are neither
+refused nor counted. The framework writes them into rows itself (a system assignment, a guest
+communication), they gain nothing from a link, and refusing them would refuse ordinary restores.
+

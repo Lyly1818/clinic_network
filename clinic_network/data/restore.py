@@ -25,7 +25,17 @@ import frappe
 from frappe import _
 from frappe.utils import add_to_date, get_datetime, now_datetime
 
-from clinic_network import api, audit, crypto, lifecycle, provisioning, scope, tenancy
+from clinic_network import (
+	api,
+	audit,
+	crypto,
+	lifecycle,
+	provisioning,
+	scope,
+	support_access,
+	tenancy,
+	user_links,
+)
 from clinic_network.classification import REFERENCE_FIELDS
 from clinic_network.data import (
 	BATCH,
@@ -363,6 +373,8 @@ def _empty_report() -> dict:
 		"loose_names": {},
 		"portal_users": 0,
 		"practitioner_users": 0,
+		"foreign_users": {},
+		"users_without_clinic": 0,
 		"planted_ciphertext": 0,
 		"series_jumps": 0,
 		"mixed": {},
@@ -405,8 +417,10 @@ def _check(
 			if manifest["kind"] == CLINIC_EXPORT and not frappe.db.exists(
 				"Clinic Data Export", {"company": company, "kind": CLINIC_EXPORT, "sha256": sha}
 			):
+				# nothing of a ZIP the platform didn't make is checked against the site: its counts
+				# would tell which names exist in other clinics (isolation review L4)
 				refusals.add("UnknownExport")
-			if manifest["kind"] == CLINIC_EXPORT and not isinstance(manifest.get("decrypted_fields"), dict):
+			elif manifest["kind"] == CLINIC_EXPORT and not isinstance(manifest.get("decrypted_fields"), dict):
 				refusals.add("ExportWithoutFields")  # made before exports listed them: make a new one
 			else:
 				plan = _Plan(company, zf, manifest, report, allow_missing_links)
@@ -526,6 +540,7 @@ class _Plan:
 			if isinstance(u, dict)
 		}
 		self._queryable: dict[str, bool] = {}
+		self._disk: dict[str, dict[str, list[str]]] = {}  # files folder -> name key -> stored names
 		self.refusals: set[str] = set()
 		self.live = set(clinic_doctypes())
 		self.members = {
@@ -815,8 +830,11 @@ class _Plan:
 		return self._queryable[doctype]
 
 	def _users(self, doctype: str, records: list[dict]) -> None:
-		"""A restored Patient.user_id makes that user a client of the clinic, and a practitioner's
-		user_id gives a user its records: the same rules as a save (review M2), exact names only."""
+		"""Users the restored rows name. Every one (Link-to-User fields of the record and its child
+		rows, Dynamic Links of type User) follows the user-link rule of a clinic member's save
+		(`user_links.has_permission`, spec 012; isolation review M8). Patient.user_id and Healthcare
+		Practitioner.user_id follow their stricter rules too (review M2), exact names only."""
+		self._user_links(doctype, records)
 		for row in records:
 			user = row.get("user_id")
 			if not user or doctype not in ("Patient", "Healthcare Practitioner"):
@@ -838,6 +856,47 @@ class _Plan:
 			elif not allowed:
 				self.report["practitioner_users"] += 1
 				self.refusals.add("PractitionerUser")
+
+	def _user_links(self, doctype: str, records: list[dict]) -> None:
+		"""A user who is a member of another clinic, or holds a platform, superuser or support role,
+		refuses (`ForeignUser`): a normal save refuses them, and a purge of this clinic would delete
+		their rows site-wide (isolation review L5). A user who belongs to no clinic now is a former
+		member: reported, not refused. Administrator and Guest, which the framework itself writes
+		into rows, are neither. Users that don't exist exactly are the link check's (`_links`)."""
+		special = tenancy.PLATFORM_ROLES | tenancy.SUPERUSER_ROLES | {support_access.SUPPORT_ROLE}
+		for label, user in self._user_values(doctype, records):
+			if not isinstance(user, str) or not user or user in ("Administrator", "Guest"):
+				continue
+			if frappe.db.get_value("User", user, "name") != user:
+				continue
+			clinics = tenancy.user_clinics(user)
+			if clinics - {self.company} or set(frappe.get_roles(user)) & special:
+				_bump(self.report["foreign_users"], label)
+				self.refusals.add("ForeignUser")
+			elif not clinics:
+				self.report["users_without_clinic"] += 1
+
+	@staticmethod
+	def _user_values(doctype: str, records: list[dict]):
+		"""(label, user) of each user a row names: what `user_links._values` reads from a document,
+		read here from the source's rows (the record's own and its child rows')."""
+		for table, fieldname in user_links.user_link_fields(doctype):
+			for row in records:
+				for item in (row.get(table) or []) if table else [row]:
+					if isinstance(item, dict):
+						yield f"{doctype}.{fieldname}", item.get(fieldname)
+		tables = child_tables(doctype)
+		for row in records:
+			items = [(doctype, row)] + [
+				(child, kid)
+				for fieldname, child in tables
+				for kid in (row.get(fieldname) or [])
+				if isinstance(kid, dict)
+			]
+			for dt, item in items:
+				for df in frappe.get_meta(dt).get_dynamic_link_fields():
+					if item.get(df.options) == "User":
+						yield f"{dt}.{df.fieldname}", item.get(df.fieldname)
 
 	@staticmethod
 	def _portal_user_allowed(doc) -> bool:
@@ -882,6 +941,9 @@ class _Plan:
 				skipped.add(row["name"])
 				continue
 			md5 = self._md5(member)
+			if self._variant_collision(url, path):
+				self._file_collision()
+				continue
 			if planned := self.file_writes.get(path):
 				if planned["md5"] != md5:
 					self._file_collision()
@@ -906,6 +968,49 @@ class _Plan:
 			f["write"] += 1
 			self.file_writes[path] = {"member": member, "md5": md5, "files": [row["name"]]}
 		return skipped
+
+	def _variant_collision(self, url: str, path: str) -> bool:
+		"""File names the database holds as one (isolation review H3): Frappe finds a File row by URL
+		without case, accents or trailing spaces (`find_file_by_url`) while the disk keeps both
+		names, so a restored `Scan.pdf` beside another clinic's `scan.pdf` could serve that file.
+		Refused: a File row of another clinic (or an unstamped one not in the source) whose URL
+		matches only so; a stored file whose name matches only so and that no row of this clinic
+		alone uses; and two paths of the source that match so. Exact matches keep their rules."""
+		source_files = self.names.get("File", set())
+		for field in ("file_url", "thumbnail_url"):
+			for other in frappe.qb.get_query(
+				"File", fields=["name", "company", field], filters={field: url}
+			).run(as_dict=True):
+				foreign = other.company != self.company and not (
+					not other.company and other.name in source_files
+				)
+				if other[field] != url and foreign:
+					return True
+		folder, base = os.path.split(path)
+		key = _name_key(base)
+		variants = [n for n in self._disk_names(folder).get(key, []) if n != base]
+		if variants:
+			usage = files.usage({os.path.join(folder, n) for n in variants})
+			for rows in usage.values():
+				if not rows or any(r["company"] != self.company for r in rows):
+					return True  # nobody's, or not only this clinic's
+		return any(
+			p != path and os.path.dirname(p) == folder and _name_key(os.path.basename(p)) == key
+			for p in self.file_writes
+		)
+
+	def _disk_names(self, folder: str) -> dict[str, list[str]]:
+		"""The names stored in a files folder, by `_name_key`: one listing per folder and check."""
+		if folder not in self._disk:
+			names: dict[str, list[str]] = {}
+			try:
+				with os.scandir(folder) as entries:
+					for entry in entries:
+						names.setdefault(_name_key(entry.name), []).append(entry.name)
+			except FileNotFoundError:
+				pass  # no files folder yet: nothing stored to collide with
+			self._disk[folder] = names
+		return self._disk[folder]
 
 	def _file_collision(self) -> None:
 		self.report["files"]["collisions"] += 1

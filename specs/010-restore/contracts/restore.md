@@ -112,6 +112,11 @@ else the row is not restored (counted: `unsafe_url`, `missing_content`). Then:
 - it exists with other content, or doesn't exist but a live File row of another Company (or an
   unstamped one not in the source) names it → refused (`FileCollision`): never write into or point
   at another clinic's file;
+- its URL matches only without case, accents or trailing spaces (as the database and Frappe's
+  `find_file_by_url` compare) the `file_url` or `thumbnail_url` of a File row of another Company
+  (or an unstamped one not in the source), or its name matches so a stored file that no row of
+  this clinic alone uses, or another path of the same source → refused (`FileCollision`,
+  isolation review H3): the disk would hold both names and Frappe could serve the other file;
 - otherwise the content is written there.
 
 Remote URLs are restored as rows only. File contents in the source without a File row (B1's
@@ -132,7 +137,7 @@ The restore inserts nothing unless the report has no refusal. Each refusal is a 
 | `NotAClinic` | the Company has no Clinic Account |
 | `ClinicStatus` | the clinic is Archived (decision R5) |
 | `UnknownSource` | not a ZIP of format 1 with a `manifest.json` of kind `Clinic` or `Backup extract` |
-| `UnknownExport` | a `Clinic` ZIP whose SHA-256 is not recorded by a Clinic Data Export of the Company |
+| `UnknownExport` | a `Clinic` ZIP whose SHA-256 is not recorded by a Clinic Data Export of the Company. The check stops there: nothing of the ZIP is compared with the site (isolation review L4) |
 | `OtherCompany` | `manifest.company` isn't the target Company |
 | `MixedCompany` | a record whose `company` isn't the target (an unstamped `File` is accepted only if attached to a record of a clinic DocType in the source, review L3); a child row whose `company` is set to another Company |
 | `Malformed` | a record without a name, a name twice (also two names the database holds as one: case, accents, trailing spaces), a child row whose `parent`/`parenttype`/`parentfield` don't match its record, two ZIP members of one name |
@@ -143,6 +148,7 @@ The restore inserts nothing unless the report has no refusal. Each refusal is a 
 | `MissingGlobalLink` | a restored row links to a global or framework record that exists nowhere (report `missing_links`, per `DocType.field`), unless the dry run was requested with `allow_missing_links=True` (recorded on the log) |
 | `PortalUser` | a restored Patient's `user_id` doesn't exist exactly, or fails `tenancy.validate_patient_portal_user` (Administrator, Guest, platform or superuser roles, clinic staff, a member of another clinic; review M2) |
 | `PractitionerUser` | a restored Healthcare Practitioner's `user_id` doesn't exist exactly, or fails `provisioning._practitioner_user_allowed` (only staff of the practitioner's own clinic) |
+| `ForeignUser` | any user a restored row names (a Link-to-User field of the record or a child row, or a Dynamic Link of type User) is a member of another clinic or holds a platform, superuser or support role (isolation review M8; the rule of `user_links.has_permission`, spec 012). Report `foreign_users` per `DocType.field`; a user of no clinic is counted in `users_without_clinic`, not refused; Administrator and Guest are neither |
 | `PublicFile` | above |
 | `FileCollision` | above |
 | `KeyMismatch` | above |
