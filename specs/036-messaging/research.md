@@ -29,7 +29,7 @@ Proposed scopes for A3 to confirm, with the `istable` flags checked at the pinne
 | WhatsApp Account | Token (Password), `phone_id`, `business_id`, `app_id`, `webhook_verify_token` | `direct` (a `company` Custom Field) |
 | WhatsApp Message | Each message in or out: number, text, template, status, `reference_doctype` / `reference_name`, `whatsapp_account` | `direct` |
 | WhatsApp Templates | Templates per account (`whatsapp_account`) | `direct` |
-| WhatsApp Profiles | Number and profile name per contact, `whatsapp_account` | `direct` |
+| WhatsApp Profiles | Number and profile name per contact, one row per number for the whole site | `platform` (a client of two clinics has one row; review L3) |
 | WhatsApp Flow | Flows per account | `direct` |
 | Bulk WhatsApp Message | Broadcasts to a recipient list | `direct` |
 | WhatsApp Recipient List | Imported recipients | `direct` |
@@ -39,7 +39,8 @@ Proposed scopes for A3 to confirm, with the `istable` flags checked at the pinne
 | WhatsApp Button, WhatsApp Message Fields, WhatsApp Recipient, WhatsApp Flow Field, WhatsApp Flow Screen | Child tables | `via_parent` |
 
 Every DocType grants permissions to System Manager only, so clinic members get nothing from the
-DocType permissions themselves. The scope registry still has to classify each one (rule 4), and
+DocType permissions themselves. So a clinic's staff can't open an inbound WhatsApp Message either: the
+contract shows inbound text through its own Clinic Inbound Message page instead (review M4). The scope registry still has to classify each one (rule 4), and
 the isolation suite has to prove clinic A can't read clinic B's rows.
 
 ## The inbound webhook (`utils/webhook.py`)
@@ -53,8 +54,12 @@ the isolation suite has to prove clinic A can't read clinic B's rows.
   - **No idempotency.** A redelivered event inserts a second `WhatsApp Message`.
   - **Every raw payload is stored**, with numbers and message text, in a `WhatsApp Notification
     Log` row with no account or company (`webhook.py:41-45`).
-  - **Status events can't be traced to a clinic directly.** Message-status and template-status
-    events carry no `metadata.phone_number_id`. Upstream finds the message by `message_id`
+  - **Only the first event is read.** Upstream reads `entry[0]`, `changes[0]` and `statuses[0]`
+    (`webhook.py:49-51, 273-276, 298`), so a POST that batches several events loses the rest.
+  - **Status events do carry the number.** Meta's payload examples show `value.metadata`
+    (`display_phone_number`, `phone_number_id`) on message-status notifications too, and
+    `entry[].id` names the business account. (Corrected after review M1: an earlier draft said
+    they carried none.) Upstream ignores it and finds the message by `message_id`
     (`update_message_status`). It updates templates by id with raw SQL
     (`update_template_status`).
   - **Media is saved as a public `File`.** Incoming images, audio, video and documents are
@@ -82,13 +87,39 @@ So A3 doesn't use upstream's endpoint at all; see the contract, "Inbound".
     `frappe.get_doc` and checks no permission.
   - `whatsapp_templates.fetch`.
   - `send_read_receipt`.
-  - **`api.flow_endpoint.handle_flow_request`, `allow_guest`** (WhatsApp Flows data exchange).
+  - `whatsapp_notification.call_trigger_notifications`.
+  - Bulk messages: `bulk_messaging.get_progress`, `retry_failed`, `import_recipients` and
+    `schedule_bulk_messages`.
+  - Document methods, which arrive through `run_doc_method`: `WhatsAppAccount.subscribe_app` and
+    the WhatsApp Flow methods, including `send_test`.
+  - **`api.flow_endpoint.handle_flow_request`, `allow_guest`** (WhatsApp Flows data exchange). It
+    writes the whole request body to Error Log on every POST.
+- **A Script Report,** "Bulk WhatsApp Status", for System Manager and the role "WhatsApp
+  Manager".
 
   Lumen uses neither Flows nor Notifications at launch, so the contract closes all of these to
-  clinic members.
-- **Sending:** an Outgoing `WhatsApp Message` posts to the Graph API in `before_insert`
-  (`send_outgoing` → `send_template` → `notify`). It reads the account's token and fills template
-  parameters from `template_parameters` or from fields of `reference_doctype` /
-  `reference_name`. A send failure raises, so the provider can turn it into a retry.
+  everyone but class `all`, platform users included (ADR-005 §1).
+- **Sending:** an Outgoing `WhatsApp Message` posts to the Graph API in the controller's
+  `before_insert` (`send_outgoing` → `send_template` → `notify`), before any `doc_events` hook
+  runs (Frappe runs the controller method first). So a hook can stop the row being saved, but not
+  the message going out. (Corrected after review H1.)
+  - It builds parameters only when the template row has `sample_values`.
+  - It takes the values from `body_param` (a JSON object, values in order), else from
+    `flags.custom_ref_doc`, else from `frappe.get_doc(reference_doctype, reference_name)`, which
+    raises when both are empty.
+  - It overwrites `template_parameters` with what it sent: that field is output, not input.
+  - Quick-reply buttons always carry the button's static label as payload; there is no
+    per-message payload.
+  - A send failure raises. `notify` inserts a WhatsApp Notification Log with Meta's error body,
+    and Frappe's `make_request` writes an Error Log.
+- **Default accounts:** `utils.get_whatsapp_account()` falls back to the account flagged
+  `is_default_incoming` / `is_default_outgoing` when no `phone_id` matches, and WhatsApp Message
+  and WhatsApp Templates `validate` use it to fill a missing account.
+- **WhatsApp Profiles:** `number` is unique on the site, and `create_whatsapp_profile` runs on
+  every WhatsApp Message insert, outbound or inbound. `update_profile_name` writes with
+  `frappe.db.set_value`.
+- **WhatsApp Templates:** `template_name` is unique, autoname `{template_name}-{language_code}`,
+  and `after_insert` posts the template to Meta.
+- **WhatsApp Message `message_id`** is a plain Data field, not unique.
 - **Scheduler:** jobs run per frequency for notifications and scheduled bulk messages. They do
   nothing without rules or bulk messages.
