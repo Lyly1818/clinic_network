@@ -11,9 +11,33 @@ from unittest.mock import patch
 import frappe
 from frappe.automation.doctype.auto_repeat.auto_repeat import create_repeated_entries
 from frappe.tests import IntegrationTestCase
-from frappe.utils import today
+from frappe.utils import getdate, today
 
 from clinic_network.tests.suspension_harness import make_clinic_s, put_in
+
+
+def ensure_fiscal_year(company: str):
+	"""A Fiscal Year holding today for `company`. ERPNext applies a year that lists companies only to
+	those, so which year exists depended on the tests run before (CI of PR #50: "not in any active
+	Fiscal Year for Clinic S")."""
+	from erpnext.accounts.utils import FiscalYearError, get_fiscal_year
+
+	try:
+		get_fiscal_year(today(), company=company)
+		return
+	except FiscalYearError:
+		pass
+	year = getdate(today()).year
+	frappe.get_doc(
+		{
+			"doctype": "Fiscal Year",
+			"year": f"{year} {company}",
+			"year_start_date": f"{year}-01-01",
+			"year_end_date": f"{year}-12-31",
+			"companies": [{"company": company}],
+		}
+	).insert()
+	frappe.cache.delete_value("fiscal_years")
 
 
 def journal_entry(company: str, abbr: str) -> str:
@@ -39,6 +63,7 @@ class TestRecurringWhileSuspended(IntegrationTestCase):
 		super().setUpClass()
 		cls.s = make_clinic_s()
 		cls.abbr = frappe.db.get_value("Company", cls.s.company, "abbr")
+		ensure_fiscal_year(cls.s.company)
 
 	def tearDown(self):
 		put_in(self.s.company, "Active")
