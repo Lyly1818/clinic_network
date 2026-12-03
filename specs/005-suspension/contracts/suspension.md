@@ -165,6 +165,10 @@ platform users and anyone on the platform address get `None`.
   `clinic_write_capability` function must classify those DocTypes too, or the signing is refused.
 - Scheduled jobs run as Administrator and aren't restricted (appointment reminders for existing
   bookings keep going).
-  Except recurring documents (Auto Repeat, Subscription; see "Who is restricted"): while the
-  clinic can't `write`, each run is skipped and its schedule moves on as if it had run, so nothing
-  is backfilled after reactivation, and nothing is disabled (specs/030-suspension-recurring).
+  Except recurring documents (Auto Repeat, Subscription; see "Who is restricted") and
+  auto-emailed Process Statements Of Accounts: while the clinic can't `write`, each run is skipped
+  and nothing is disabled (specs/030-suspension-recurring). An Auto Repeat's schedule moves on as
+  if it had run, so nothing is backfilled. A Subscription resumes where it stopped: a period whose
+  invoice fell due during the suspension is invoiced on reactivation if it ended less than one
+  billing cycle earlier (ERPNext's `can_generate_new_invoice`); after a longer gap the period
+  restarts from that day. A statement is simply not sent while the clinic can't `write`.

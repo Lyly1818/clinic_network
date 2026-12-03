@@ -91,3 +91,67 @@ class TestRecurringWhileSuspended(IntegrationTestCase):
 				put_in(self.s.company, status)
 				doc.process(today())
 				self.assertEqual(upstream.called, runs)
+
+	def test_subscription_process_is_still_whitelisted(self):
+		"""The form's "Fetch Subscription Updates" calls it (PR #50 review M2)."""
+		frappe.new_doc("Subscription").is_whitelisted("process")
+
+
+PSOA = "Process Statement Of Accounts"
+PSOA_MODULE = "erpnext.accounts.doctype.process_statement_of_accounts.process_statement_of_accounts"
+
+
+class TestStatementsWhileSuspended(IntegrationTestCase):
+	"""ERPNext's daily send_auto_email emails every Process Statement Of Accounts set to auto-email,
+	listed as Administrator (PR #50 review M1)."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.s = make_clinic_s()
+
+	def tearDown(self):
+		put_in(self.s.company, "Active")
+		super().tearDown()
+
+	def _statement(self) -> str:
+		doc = frappe.new_doc(PSOA)
+		doc.update(
+			{
+				"name": f"psoa-{frappe.generate_hash(length=8)}",
+				"company": self.s.company,
+				"report": "Accounts Receivable",
+				"enable_auto_email": 1,
+				"posting_date": today(),
+			}
+		)
+		doc.db_insert()  # its validation needs customers and ledgers this test doesn't use
+		return doc.name
+
+	def _emailed(self) -> list[str]:
+		from erpnext.accounts.doctype.process_statement_of_accounts import process_statement_of_accounts
+
+		job = frappe._dict(method=f"{PSOA_MODULE}.send_auto_email")
+		with (
+			patch.object(process_statement_of_accounts, "send_emails") as send,
+			patch.object(frappe.local, "job", job, create=True),
+		):
+			process_statement_of_accounts.send_auto_email()
+		return [c.args[0] for c in send.call_args_list]
+
+	def test_no_statements_for_a_clinic_that_cannot_write(self):
+		statement = self._statement()
+		for status in ("Suspended", "Cancelled"):
+			with self.subTest(status=status):
+				put_in(self.s.company, status)
+				self.assertNotIn(statement, self._emailed())
+
+	def test_statements_for_an_active_clinic(self):
+		statement = self._statement()
+		put_in(self.s.company, "Active")
+		self.assertIn(statement, self._emailed())
+
+	def test_the_desk_still_lists_them(self):
+		statement = self._statement()
+		put_in(self.s.company, "Suspended")
+		self.assertEqual(frappe.get_list(PSOA, filters={"name": statement}, pluck="name"), [statement])

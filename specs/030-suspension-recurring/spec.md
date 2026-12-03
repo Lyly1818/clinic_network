@@ -31,27 +31,43 @@ never restricts. Two upstream features create documents from it on a clinic's be
 3. **Chosen:** skip the run at its entry point (`extend_doctype_class`, calling `super()` when
    allowed): `AutoRepeat.create_documents` and `Subscription.process` do nothing for a clinic
    whose status doesn't allow `write`. The schedule moves on as if the run had happened
-   (`create_repeated_entries` advances `next_schedule_date` after the call), nothing is disabled,
-   and nothing is backfilled after reactivation.
+   (`create_repeated_entries` advances `next_schedule_date` after the call) and nothing is
+   disabled. Auto Repeat backfills nothing after reactivation. A Subscription's period doesn't
+   move while it is skipped, so on reactivation ERPNext invoices a period that fell due during the
+   suspension if it ended less than one billing cycle earlier; after a longer gap it restarts the
+   period from that day (PR #50 review L1).
 
 ## The fix (`clinic_network/suspension.py`, hooks part `suspension`)
 
-- `recurring_allowed(company)`: `lifecycle.can(company, "write")` for a clinic, True for any
-  other Company or none.
+- `recurring_allowed(company)`: `lifecycle.can(company, "write")`, which is True for any other
+  Company or none and compares as the database does (PR #50 review L2).
 - `ClinicAutoRepeatMixin.create_documents`: the clinic is the reference document's `company`
   (`scope.company_of`), else the Auto Repeat's own.
 - `ClinicSubscriptionMixin.process`: the Subscription's `company`; returns False when skipped.
+  Whitelisted as upstream's is: Frappe resolves document methods on the extended class, so the
+  form's "Fetch Subscription Updates" needs it (PR #50 review M2).
+- Process Statement Of Accounts (PR #50 review M1): ERPNext's daily `send_auto_email` lists every
+  statement set to auto-email with `frappe.get_list`, as Administrator, and emails each. Inside
+  that job only, `suspension.query_conditions` hides the statements of clinics that can't
+  `write`; the desk still lists them. Hidden, not refused: `send_auto_email` has no try/except,
+  so one refusal would stop every later clinic's statements.
 
 ## Tests (`tests/test_suspension_recurring.py`, clinic S of the suspension harness)
 
 - An Auto Repeat (Daily, submit on creation) on a submitted Journal Entry of clinic S creates no
   Journal Entry while S is Suspended or Cancelled, and stays enabled; it creates one while Active.
-- `Subscription.process` reaches upstream only while S is Active.
+- `Subscription.process` reaches upstream only while S is Active, and stays whitelisted.
+- `send_auto_email` sends no statement of S while S is Suspended or Cancelled, sends it while
+  Active; the desk still lists it while Suspended.
+- `tests/test_extended_classes.py`: every `extend_doctype_class` override of a whitelisted
+  upstream method is whitelisted.
 
 ## Not covered (follow-ups)
 
-- Other scheduled upstream features that act on a clinic's records (ERPNext Process Statement of
-  Accounts emails, Process Deferred Accounting, Repost Item Valuation, Marley's reminders) were
-  not audited here; the contract keeps scheduled jobs unrestricted except these two.
+- Other scheduled upstream features that act on a clinic's records (Process Deferred Accounting,
+  Repost Item Valuation, Marley's reminders, Marley's `schedule_due_medications` and
+  `add_occupied_service_unit_in_ip_to_billables`, ERPNext's `post_depreciation_entries`) keep
+  running: the contract keeps scheduled clinical and maintenance jobs on purpose. Whether any of
+  them should stop is a policy decision (PR #50 review M1, "same class").
 - Auto Repeat "Notify by Email" for an existing, already-created document is not affected (it is
   sent only from `create_documents`, which is skipped).
