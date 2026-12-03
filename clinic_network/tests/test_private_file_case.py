@@ -9,6 +9,7 @@ B's bytes. Each test acts on the clinic's own address, as the request would.
 """
 
 from contextlib import contextmanager
+from unittest.mock import patch
 from urllib.parse import quote
 
 import frappe
@@ -19,7 +20,7 @@ from werkzeug.exceptions import Forbidden
 from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Request
 
-from clinic_network import file_guard
+from clinic_network import file_guard, scope
 from clinic_network.tests.data_helpers import on_host
 from clinic_network.tests.fixtures import make_two_clinics
 
@@ -74,7 +75,11 @@ class TestPrivateFileCase(IntegrationTestCase):
 			self.b_file = attach("Patient", self.f.B.patient, f"scan-{key}.txt", self.b_bytes)
 		self.b_url = frappe.db.get_value("File", self.b_file, "file_url")
 		self.a_bytes = f"synthetic clinic A upload {key}".encode()
-		with set_user(self.f.A.staff):
+		# a pair stored before uploads were renamed away from each other (PR #48 review M1)
+		with (
+			set_user(self.f.A.staff),
+			patch.object(scope.ClinicFileMixin, "_avoid_url_twins", lambda self: None),
+		):
 			self.a_file = attach("Patient", self.f.A.patient, f"Scan-{key}.txt", self.a_bytes)
 		self.a_url = frappe.db.get_value("File", self.a_file, "file_url")
 
@@ -122,3 +127,61 @@ class TestPrivateFileCase(IntegrationTestCase):
 			file_guard.check_private_file_request()
 		with set_user("Guest"), requesting(self.b_url):
 			file_guard.check_private_file_request()  # upstream refuses Guest itself
+
+	def test_h1_attaching_another_clinics_file_by_url_is_refused(self):
+		"""Upstream's check found A's own case-variant row and let A attach B's exact URL (PR #48
+		review H1); the guard then served it."""
+		# the upper-case URL is refused by upstream already ("Cannot access file path": it names no
+		# folder on a case-sensitive disk); B's exact URL by the clinic check
+		for url, refusal in (
+			(self.b_url, frappe.PermissionError),
+			(self.b_url.upper(), frappe.ValidationError),
+		):
+			with self.subTest(url=url), set_user(self.f.A.staff), self.assertRaises(refusal):
+				frappe.get_doc(
+					{
+						"doctype": "File",
+						"file_url": url,
+						"is_private": 1,
+						"attached_to_doctype": "Patient",
+						"attached_to_name": self.f.A.patient,
+					}
+				).insert()
+		# exact comparison: the database's own also finds A's case-variant row
+		self.assertFalse(
+			[
+				r
+				for r in frappe.get_all("File", filters={"owner": self.f.A.staff}, pluck="file_url")
+				if r in (self.b_url, self.b_url.upper())
+			]
+		)
+
+	def test_h1_attaching_ones_own_file_by_url_still_works(self):
+		with set_user(self.f.A.staff):
+			copy = frappe.get_doc(
+				{
+					"doctype": "File",
+					"file_url": self.a_url,
+					"is_private": 1,
+					"attached_to_doctype": "Patient",
+					"attached_to_name": self.f.A.patient,
+				}
+			).insert()
+		self.assertEqual(copy.file_url, self.a_url)
+
+	def test_m1_a_new_upload_never_twins_another_clinics_url(self):
+		"""Renamed away from any URL the database finds equal (PR #48 review M1), so neither the
+		download, attach-by-URL nor the PDF engines (review H2) can confuse the two."""
+		name = self.b_url.rsplit("/", 1)[1]
+		for variant in (name.upper(), name.swapcase(), name.capitalize()):
+			with self.subTest(variant=variant), set_user(self.f.A.staff):
+				url = frappe.db.get_value(
+					"File", attach("Patient", self.f.A.patient, variant, b"synthetic A twin"), "file_url"
+				)
+				self.assertNotEqual(url.casefold(), self.b_url.casefold())
+				self.assertEqual(scope.url_twins(url), [])
+
+	def test_l2_the_download_is_pinned_to_the_checked_row(self):
+		with on_host(self.f.A.company, self.f.A.staff), requesting(self.a_url):
+			file_guard.check_private_file_request()
+			self.assertEqual(frappe.form_dict.fid, self.a_file)

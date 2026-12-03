@@ -62,6 +62,9 @@ def check_private_file_request() -> None:
 	# the rows upstream's find_file_by_url considers (the database's comparison), then exactly
 	for name, file_url in frappe.get_all("File", filters=filters, fields=["name", "file_url"], as_list=True):
 		if file_url == path and frappe.get_doc("File", name).is_downloadable():
+			# upstream picks its own row from the database's match for the download and its access
+			# log; make it this one (PR #48 review L2)
+			frappe.form_dict.fid = name
 			return
 	from werkzeug.exceptions import Forbidden
 
