@@ -44,6 +44,33 @@ clinics) to three paths it didn't cover. No change to `clinic_network.api`.
   stored on the record stays. An explicit foreign value from a clinic member is still refused by
   spec 012's `has_permission` hook first.
 
+## Independent review of PR #47 (`reviews/pr47-user-enumeration-review-2b97283.md`)
+
+- **H1. Frappe's `create_contact` copies another clinic's account details into a Contact.** Every
+  User save queues `create_contact`, which writes the user's name, gender, phone and mobile into
+  the newest Contact with their email, site-wide, with permissions off, as whoever saved the User
+  (Guest after "forgot password" or an accepted invite, a platform user, Administrator). A Contact
+  a Clinic A member made with Clinic B's account's email received them.
+  Fix: `doc_events["Contact"]["validate"]` → `keep_foreign_user_details_out`. On an existing
+  Contact of a clinic, a save by someone who isn't acting for that clinic (not a member, not
+  `cross_clinic`) leaves the Contact as stored when it holds the email of an account that isn't a
+  member of exactly that clinic. Administrator is held to it only inside the `create_contact` job.
+  The Contact's own clinic's accounts still sync (a portal client's reset updates their Contact).
+- **M1. A leading space skipped the account check.** Frappe validates an email field stripped but
+  stores it as sent, and `User.autoname` strips and lower-cases it: `" x@b.test"` passed
+  `has_account` and the insert answered "User x already exists". Fix: the address is normalised
+  as `User.autoname` does, for the check and the insert; a duplicate refused anyway rolls back to
+  a savepoint and gets the same silent outcome.
+- **M2. `frappe.email.get_recipient_avatars` and `frappe.desk.form.load.get_user_info_for_viewers`**
+  returned any account's full name and time zone for an email. Fix: both overridden. A clinic
+  member learns of themselves; staff of their clinic's staff and clients; a portal client of their
+  clinic's staff. Hidden accounts are answered as addresses without an account (the contact image
+  the caller may read, if any). Platform users and Administrator keep upstream's answer.
+- **M3. The existence bit** stays a decision for a person (see "Remaining").
+- **L1–L3** (crafted @-mentions still notify other clinics' users; Contacts linked to foreign users
+  before this fix stay linked; no feedback when "Invite as User" does nothing): follow-ups, listed
+  in the task queue.
+
 ## Tests (`tests/test_user_enumeration.py`, two-clinic fixture)
 
 - H2: as Clinic A staff, a Patient with Invite as User and the email of B's staff, B's portal
@@ -56,6 +83,13 @@ clinics) to three paths it didn't cover. No change to `clinic_network.api`.
   clinic's or the platform admin; the platform admin keeps upstream's list.
 - M6: a Contact of A with the email of B's staff, B's client or the platform admin gets no
   `user`; with A's own client's email it is linked.
+- Review M1: the H2 test also sends B's staff email with a leading space, and with a tab, upper
+  case and a trailing space.
+- Review H1: `create_contact` for B's staff or client, run as Guest or as the platform admin,
+  leaves A's Contact with their email unchanged; for A's own client, run as Guest, it syncs.
+- Review M2: A's staff and A's client learn nothing of B's staff, B's client, the platform admin
+  or an unknown address from either endpoint; A's staff see A's staff and clients; A's client sees
+  A's staff but not another A client; the platform admin gets upstream's answer.
 
 ## Remaining (decisions for a person)
 

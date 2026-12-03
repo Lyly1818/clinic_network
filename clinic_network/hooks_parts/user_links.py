@@ -11,10 +11,21 @@ override_whitelisted_methods = {
 	"frappe.share.set_permission": "clinic_network.user_links.share_set_permission",
 	# every System User of every clinic, site-wide (review M5; specs/027)
 	"frappe.desk.search.get_names_for_mentions": "clinic_network.user_links.get_names_for_mentions",
+	# any account's full name for an email (PR #47 review M2; specs/027)
+	"frappe.email.get_recipient_avatars": "clinic_network.user_links.get_recipient_avatars",
+	"frappe.desk.form.load.get_user_info_for_viewers": "clinic_network.user_links.get_user_info_for_viewers",
 }
 
 # Marley's "Invite as User" named the account an email or mobile belongs to (review H2; specs/027).
 extend_doctype_class = {"Patient": "clinic_network.user_links.ClinicPatientMixin"}
 
 # Contact.validate links any User with the contact's email (review M6; specs/027).
-doc_events = {"Contact": {"validate": "clinic_network.user_links.clear_foreign_contact_user"}}
+# Frappe's create_contact copies a User's details into another clinic's Contact (PR #47 review H1).
+doc_events = {
+	"Contact": {
+		"validate": [
+			"clinic_network.user_links.clear_foreign_contact_user",
+			"clinic_network.user_links.keep_foreign_user_details_out",
+		]
+	}
+}
