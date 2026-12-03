@@ -34,7 +34,7 @@
 | `messaging` | Check | Feature |
 | `reminders` | Check | Feature |
 | `checkins` | Check | Feature |
-| `mental_health_clinical` | Check | Feature |
+| `clinical_records` | Check | Feature (the change spec's `mental_health_clinical`; ADR-005 renames it, since clinic_network names no app) |
 
 - **Features are one Check per name, not a list field.**
   - The form shows them as ticks.
@@ -76,7 +76,7 @@
 
 | Field | Type | Rule |
 | --- | --- | --- |
-| `plan_code` | Select: Profile, Practice, Clinic | Required. Set from the default plan at signup, unless the signup chose another on-sale plan. Read-only on the form; only `change_plan` (A1) writes it |
+| `plan_code` | Select: Profile, Practice, Clinic | Mandatory, default `Profile`. Set from the default plan at signup, unless the signup chose another on-sale plan. Read-only on the form; only `change_plan` (A1) and the patch write it |
 | `pending_plan_code` | Select (same options, may be empty) | A move down, waiting for the period end |
 | `plan_changes_on` | Date | When `pending_plan_code` applies |
 
@@ -89,7 +89,8 @@
   - **The other states stay**, so a free clinic can still be Cancelled and Archived.
 - **`has_feature(company, feature)`** (ADR-005 §2) returns the row's check, read through the
   account's `plan_code`. The answer is cached per company and cleared when the account or the
-  settings change. An account with no `plan_code` counts as Clinic.
+  settings change. After the patch, an account with no `plan_code` answers False and writes an
+  Error Log (ADR-005 §2). The patch, not `has_feature`, gives existing clinics the Clinic plan.
 
 ## Patch (A1): `v2_0.billing_plans`
 
