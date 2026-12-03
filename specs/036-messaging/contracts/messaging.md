@@ -14,50 +14,63 @@ until it is amended.
 
 ## 1. `send()` behaviour
 
-The signature is ADR-005's, plus `reference` (proposed as an amendment to ADR-005):
+The signature, the access-class rule, the order of checks and the content rule are ADR-005's
+(revised after its review):
 
 ```python
-api.send(company, patient, purpose, template, context, *, channel=None, key=None, reference=None) -> str
+api.send(company, to, purpose, template, context, *, channel=None, key=None, reference=None) -> str
 ```
 
-- **`reference`** is `(doctype, name)`, the record the message is about, for example
-  `("Patient Appointment", "PA-0001")`.
-  - It must belong to `company`, checked with `assert_same_clinic`.
-  - It is stored on the log and handed back with inbound replies (section 4). That is how a
-    "Confirm" reply reaches the appointment.
-- **Order of steps** (ADR-005 §3 explains why):
-  1. Check the arguments.
-  2. Check that the patient belongs to the clinic.
-  3. Return an existing log for the same `key`.
-  4. Insert a **Clinic Message Log** with status Queued.
-  5. Check lifecycle, then the feature, then consent, then that a channel exists. The first
-     failure sets Skipped with its reason.
-  6. Otherwise enqueue `clinic_network.messaging.deliver(log)` after commit, on the `short` queue.
-- **Return value:** the log's name, every time. `send()` raises only for bad arguments
-  (`ValueError`) or another clinic's patient or record (`frappe.PermissionError`).
+This contract adds only the details behind them.
+
+- **`to`** is `(doctype, name)`.
+  - **Patient:** WhatsApp from `Patient.mobile`, email from `Patient.email`, language from
+    `Patient.language`.
+  - **User:** `mobile_no`, `email`, `language`.
+  - **Other kinds:** whatever their `clinic_message_recipients` function returns.
+  - Numbers are normalised to E.164 with the clinic's country code.
+- **`purpose`** through `api` is `reminder`, `booking`, `checkin` or `followup`.
+  `clinic_network.messaging.send_account(company, to, template, context)` is the internal twin
+  for `account`: sign-in codes and receipts. It uses no consent gate, asks lifecycle capability
+  `sign_in`, uses email only, and stores no value (section 1, "Values").
+- **The delivery job** gets only the log's name. It runs as Administrator inside
+  `cross_clinic("messaging delivery")`, and re-checks lifecycle and consent before each attempt.
 
 ### Clinic Message Log (new DocType, `direct`)
 
 | Field | Type | Notes |
 | --- | --- | --- |
 | `company` | Link Company | Stamped; immutable |
-| `patient` | Link Patient | |
+| `recipient_doctype`, `recipient` | Link DocType, Dynamic Link | From `to` |
 | `purpose` | Select | reminder, booking, checkin, followup, account |
 | `template` | Data | A registered template name (section 2) |
-| `variables` | Small Text | The context **keys**, comma-separated. Never the values |
+| `variables` | Small Text | The context **keys**, comma-separated |
+| `values_encrypted` | Long Text | The context values as JSON, encrypted with `api.encrypt(…, company)`. Cleared when the status becomes final (Sent, Delivered, Read, Failed, Skipped). Never set for `account` |
 | `channel` | Select | whatsapp, email (set when a channel is chosen) |
 | `status` | Select | Queued, Sent, Delivered, Read, Failed, Skipped |
-| `reason` | Data | Why it was Skipped or Failed: `clinic_inactive`, `feature_off:<feature>`, `no_consent:<channel>`, `no_channel`, `provider_error`, ... |
+| `reason` | Data | Why it was Skipped or Failed: `lifecycle:<status>`, `feature_off:<feature>`, `no_consent:<channel>`, `no_channel`, `provider_error`, ... |
 | `attempts` | Int | 0 to 3 |
 | `next_attempt_at` | Datetime | |
 | `provider_message_id` | Data | WhatsApp `wamid`, or the Email Queue name |
 | `reference_doctype`, `reference_name` | Link DocType, Dynamic Link | From `reference` |
-| `key` | Data | Unique per company when set |
+| `key` | Data | Unique index on (`company`, `key`). Set to NULL when the log becomes Failed, so the key can be retried. A Skipped log keeps it |
 | `error` | Small Text | The provider's error code and short text. No message content |
 | `sent_at`, `delivered_at`, `read_at`, `failed_at` | Datetime | |
 
 - **Permissions:** Clinic Admin may read their clinic's logs; nobody may write them through the
-  desk. Rows are written only by `send()`, delivery and the webhook.
+  desk.
+  - Rows are written only by `send()`, delivery and the webhook, as class `all`.
+  - So suspension enforcement can't refuse the row that records a refusal. Clinic Message Log is
+    listed in the suspension exemptions, with a test.
+
+**Values:** the context values exist only in `values_encrypted` until the log is final, and in
+what the provider keeps:
+
+- WhatsApp Message's template parameters, which are `direct`, read like any clinic record.
+- The email body, which is redacted from Email Queue once the email is sent.
+
+The job catches its own exceptions and records only the log name, the error class and the
+provider's error code. That way Frappe's job error log never holds the arguments.
 - **Status moves forward only:** Queued → Sent → Delivered → Read. Any state before Read may move
   to Failed. Skipped is final.
 
@@ -109,19 +122,25 @@ api.send(company, patient, purpose, template, context, *, channel=None, key=None
 - **`where`** is "Online" with the join link, or the location's name.
 - **`account` templates** (sign-in codes, receipts) are email-only. A8 adds them, for example
   `sign_in_code`.
-- **More languages:** each is a new row per language, chosen from `Patient.language`, with
+- **More languages:** each is a new row per language, chosen from the recipient's language, with
   English as the fallback.
 
 ## 3. Consent
 
-The `clinic_messaging_consent` hook is ADR-005 §4. Each function is
-`fn(patient: str, channel: str, purpose: str) -> bool | None`.
+The semantics are ADR-005 §5. This section covers what clinic_network itself holds.
 
-- **Combining answers:** any False refuses; any True allows; all None falls back.
-- **Fallback:** the Patient custom field `communication_channels`, a Table MultiSelect of
-  `whatsapp`, `email`, `sms`, set at booking. Empty means no consent.
-- **`account` purpose:** consent isn't asked. The message answers something the client did
-  themselves, such as a sign-in code they requested. Email is the only channel.
+- **The hook:** `clinic_messaging_consent`, called as
+  `fn(to: tuple[str, str], channel: str, purpose: str) -> bool | None`.
+  - Any False refuses.
+  - Otherwise any True allows.
+  - All None falls back to the recipient's own channel field.
+- **The fallback:**
+  - Patient: the custom field `communication_channels`, a Table MultiSelect of `whatsapp`,
+    `email`, `sms`, set at booking. Empty means no consent.
+  - An app recipient kind: the `channels` its recipient function returns.
+- **`followup`:** the fallback never allows it. Only a hook's True does (an explicit POPIA
+  opt-in).
+- **`account`** (internal) isn't consent-gated: the person asked for the message themselves.
 - **Recorded reason:** a refused send records `no_consent:<channel>`. It doesn't record which
   app refused.
 
@@ -187,7 +206,7 @@ The interface is `clinic_network/messaging/providers/`:
 ```python
 class Provider:
 	channel: str
-	def available(self, company, patient) -> bool: ...
+	def available(self, company, recipient: dict) -> bool: ...  # recipient: the resolved contact fields
 	def deliver(self, log, rendered) -> str: ...  # provider message id; raises TemporaryError / PermanentError
 ```
 
@@ -242,7 +261,13 @@ class Provider:
 - [ ] **Isolation:** clinic A can't read clinic B's Clinic Message Log, WhatsApp Message,
   WhatsApp Templates or WhatsApp Account, and can't call any frappe_whatsapp method.
 - [ ] **Features and lifecycle:** a Profile clinic's `reminder` send is Skipped with
-  `feature_off:reminders`. A Suspended clinic's is Skipped with `clinic_inactive`.
+  `feature_off:reminders`. A Suspended clinic's is Skipped with `lifecycle:Suspended`, and its log
+  row is still written.
+- [ ] **Who may send:** a platform user's or a Guest's `send()` raises `PermissionError`; a member
+  naming another clinic raises it too.
+- [ ] **Idempotency:** two concurrent calls with one key make one log, and a Failed log frees its
+  key.
 - [ ] **Templates:** none contains a deny-listed clinical word.
-- [ ] **No message content stored:** no log or stored row holds template values or raw payloads.
-  The only text kept is a client's own inbound text in WhatsApp Message.
+- [ ] **No message content in logs:** after a final status, no Clinic Message Log, Error Log, RQ
+  job or Email Queue row holds a template value; no raw payload is stored. The only text kept is
+  the provider's WhatsApp Message row and a client's own inbound text.
