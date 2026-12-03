@@ -31,7 +31,8 @@ the purge removes the clinic's with its other records (`frappe.db.delete`, no ho
   `incident` never change after insert; on a record stored as `Platform` `source, incident, detected_on, aware_on, clinic_notified_on, description`
   don't change; `aware_on` defaults to the notice (Platform) or `detected_on` (Clinic);
   `authority_deadline` = `aware_on` + the country profile's `authority_notice_hours` (72 h without
-  a profile; specs/037-za-country), recomputed on every save; "Not required" needs `not_required_reason`; Closed with
+  a profile; specs/037-za-country), recomputed on every save until the record is closed or the
+  authority notified; "Not required" needs `not_required_reason`; Closed with
   "Required" needs `authority_notified_on`; `detected_on` not in the future.
 - **Processing Record**: inserted only by `ensure_processing_record`; `template_version` kept.
 - **Retention Rule**: `document_type` in `data.clinic_doctypes()`; years ≥ 0; one enabled rule per

@@ -527,8 +527,12 @@ def validate_breach(doc) -> None:
 		frappe.throw(_("A breach can't be detected in the future."))
 	if not doc.aware_on:
 		doc.aware_on = doc.clinic_notified_on if doc.source == PLATFORM_SOURCE else doc.detected_on
-	hours = countries.authority_hours(doc.company)
-	doc.authority_deadline = add_to_date(get_datetime(doc.aware_on), hours=hours)
+	if before and (before.status != "Open" or before.authority_notified_on):
+		# settled: a later profile change doesn't rewrite a past deadline (review L2)
+		doc.authority_deadline = before.authority_deadline
+	else:
+		hours = countries.authority_hours(doc.company)
+		doc.authority_deadline = add_to_date(get_datetime(doc.aware_on), hours=hours)
 	if doc.authority_notification == NOT_REQUIRED and not (doc.not_required_reason or "").strip():
 		frappe.throw(_("Record why the authority doesn't need to be notified."))
 	if doc.status == "Closed" and doc.authority_notification == REQUIRED and not doc.authority_notified_on:
@@ -686,6 +690,7 @@ def breach_notice(record: str, audience: str) -> str:
 		or not frappe.db.exists(BREACH, record)
 		or not frappe.has_permission(BREACH, "read", doc=record)
 	):
+		frappe.clear_messages()  # has_permission's own message would tell "exists" from "not found"
 		frappe.throw(_("Breach Record not found."), frappe.PermissionError)
 	doc = frappe.get_doc(BREACH, record)
 	profile = countries.profile_of(doc.company)
@@ -697,7 +702,7 @@ def breach_notice(record: str, audience: str) -> str:
 		people = f"{people or ''} {doc.people_description}".strip()
 	facts = [
 		(_("What happened"), doc.description),
-		(_("When it happened, as far as known"), frappe.utils.format_datetime(doc.detected_on)),
+		(_("Detected on"), frappe.utils.format_datetime(doc.detected_on)),
 		(_("Personal information involved"), doc.data_affected),
 		(_("Possible consequences"), doc.consequences),
 		(_("Measures taken"), doc.actions),

@@ -150,6 +150,9 @@ def retention_defaults(country: str) -> dict[str, dict]:
 			"legal_basis": row.get("legal_basis") or profile.law_name,
 		}
 	for row in profile.retention_defaults:
+		if row.document_type not in known:  # a DocType uninstalled since the row was saved (review L1)
+			frappe.log_error(title=f"Country profile row skipped for {country}: {row.document_type}")
+			continue
 		defaults[row.document_type] = {
 			"document_type": row.document_type,
 			"retention_years": cint(row.retention_years),
@@ -166,9 +169,10 @@ def apply_profile(company: str) -> list[str]:
 	defaults = retention_defaults(country)
 	if not defaults:
 		return []
-	existing = set(
-		frappe.get_all(RETENTION, filters={"company": company, "disabled": 0}, pluck="document_type")
-	)
+	# One apply at a time per clinic (two clicks on "Apply Country Profile": review L6).
+	frappe.db.get_value(ACCOUNT, company, "name", for_update=True)
+	# Any rule counts, disabled too: a rule the clinic turned off stays off (review M2).
+	existing = set(frappe.get_all(RETENTION, filters={"company": company}, pluck="document_type"))
 	made = []
 	with api.cross_clinic("retention rules from the clinic's country profile"):
 		for doctype, values in defaults.items():
@@ -183,6 +187,7 @@ def apply_profile(company: str) -> list[str]:
 					**values,
 				}
 			)
+			# A platform write: the clinic's admin may not have created it, and the rule is the clinic's.
 			rule.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
 			made.append(rule.name)
 	return made
@@ -269,16 +274,19 @@ def set_information_officer(user: str) -> str:
 	with api.cross_clinic("the clinic's admin names its Information Officer"):
 		account = frappe.get_doc(ACCOUNT, company)
 		account.information_officer = user
+		# Clinic Account is platform-only; the caller was checked as this clinic's admin above.
 		account.save(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
 	return user
 
 
 def information_officer(company: str) -> str | None:
 	"""Who acts as the clinic's Information Officer: the one named, while an enabled staff member of
-	the clinic; otherwise the primary contact."""
+	the clinic; otherwise the primary contact, on the same condition (a disabled or departed contact
+	is told nothing: review M1). None when neither is."""
 	values = frappe.db.get_value(ACCOUNT, company, ["information_officer", "primary_contact"], as_dict=True)
 	if not values:
 		return None
-	if values.information_officer and _staff_of(values.information_officer, company):
-		return values.information_officer
-	return values.primary_contact
+	for user in (values.information_officer, values.primary_contact):
+		if user and _staff_of(user, company):
+			return user
+	return None

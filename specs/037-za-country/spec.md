@@ -53,7 +53,8 @@ When a Clinic Account is inserted, the profile for its Company's country (if any
 clinic's Retention Rules from the defaults:
 
 - `country` set on each rule;
-- skipped for a DocType that already has an active rule;
+- skipped for a DocType that already has a rule, active or disabled, so a rule the clinic turned
+  off stays off;
 - done as a platform write inside `api.cross_clinic`.
 
 A Clinic Admin can still change or disable each rule. `countries.apply_profile(company)` is
@@ -75,15 +76,16 @@ logged and never blocks the clinic's creation.
     as with exports.
   - A Platform Admin sets it on the form.
 - **Who acts as Information Officer:** `countries.information_officer(company)` returns the field
-  when it names an enabled member of the clinic, and otherwise `primary_contact`. That way a
-  deactivated officer never leaves the clinic without one.
+  when it names an enabled staff member of the clinic, and otherwise `primary_contact` on the same
+  condition, or none. That way a deactivated officer never leaves the clinic without one, and a
+  disabled or departed contact is never told about a breach.
 
 ### 4. Breach Record: country deadline and notices
 
 - **Deadline:** `authority_deadline` = aware-on plus the company's country profile's
   `authority_notice_hours`. With no profile, 72 (GDPR Art. 33, unchanged). It is recomputed on
-  every save, as today, so the clinic can't set it, and a changed profile applies to open records
-  at their next save.
+  every save while the record is open and the authority not yet notified, so the clinic can't set
+  it and a changed profile applies at the next save. Once settled, it is kept.
 - **The platform's notice** to a clinic (`_tell_clinic`) names the country's regulator and
   deadline, and goes to the Information Officer as well as today's recipients.
 - **New fields** (all optional, written by the clinic): `consequences` (Text, possible

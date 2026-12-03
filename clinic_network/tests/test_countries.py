@@ -152,6 +152,22 @@ class TestApplyProfile(CountryTestCase):
 			(rule.retention_years, rule.counted_from, rule.country), (6, "Patient's last record", ZA)
 		)
 
+	def test_a_rule_the_clinic_disabled_stays_off(self):
+		rule = self.rules(self.z.company)["Clinical Procedure"]
+		self.addCleanup(frappe.db.set_value, gdpr.RETENTION, rule.name, "disabled", 0)
+		with on_host(self.z.company, self.admin["Z"]):
+			doc = frappe.get_doc(gdpr.RETENTION, rule.name)
+			doc.disabled = 1
+			doc.save()
+		countries.apply_profile(self.z.company)
+		self.assertNotIn("Clinical Procedure", self.rules(self.z.company))
+		self.assertEqual(
+			frappe.db.count(
+				gdpr.RETENTION, {"company": self.z.company, "document_type": "Clinical Procedure"}
+			),
+			1,
+		)
+
 	def test_applying_again_keeps_the_clinics_own_rules(self):
 		frappe.delete_doc(gdpr.RETENTION, self.rules(self.z.company)["Lab Test"].name)
 		own = _as_admin(
@@ -239,6 +255,28 @@ class TestInformationOfficer(CountryTestCase):
 		with set_user(self.f.platform), self.assertRaises(frappe.PermissionError):
 			countries.set_information_officer(self.staff_z)
 
+	def test_a_portal_client_of_the_clinic_is_refused(self):
+		client = make_user("client-z@clinic-z.test", [], user_type="Website User")
+		if not frappe.db.exists("Patient", {"user_id": client}):
+			frappe.get_doc(
+				{
+					"doctype": "Patient",
+					"first_name": "Portal Patient Z",
+					"sex": "Female",
+					"company": self.z.company,
+					"user_id": client,
+				}
+			).insert()
+		tenancy.clear_membership_cache()
+		self.assertEqual(tenancy.user_clinics(client), {self.z.company})
+		with self.assertRaises(frappe.ValidationError):
+			self.set_as_admin(client)
+
+	def test_a_disabled_primary_contact_acts_for_nobody(self):
+		frappe.db.set_value("User", self.admin["Z"], "enabled", 0)
+		self.addCleanup(frappe.db.set_value, "User", self.admin["Z"], "enabled", 1)
+		self.assertIsNone(countries.information_officer(self.z.company))
+
 	def test_a_deactivated_officer_falls_back_to_the_primary_contact(self):
 		self.set_as_admin(self.staff_z)
 		frappe.db.set_value("User", self.staff_z, "enabled", 0)
@@ -307,6 +345,29 @@ class TestBreachNotices(CountryTestCase):
 		self.assertIn("Synthetic: ignore calls about appointments", people)
 		with on_host(self.z.company, self.admin["Z"]), self.assertRaises(frappe.ValidationError):
 			gdpr.breach_notice(record.name, "press")
+
+	def test_the_regulator_and_officer_names_are_escaped(self):
+		self.set_profile(regulator_name="Synthetic <b>Regulator</b>")
+		frappe.db.set_value("User", self.staff_z, "first_name", "Officer <i>Z</i>")
+		with on_host(self.z.company, self.admin["Z"]):
+			countries.set_information_officer(self.staff_z)
+			html = gdpr.breach_notice(self.breach().name, "authority")
+		self.assertIn("Synthetic &lt;b&gt;Regulator&lt;/b&gt;", html)
+		self.assertNotIn("<b>", html)
+		self.assertNotIn("<i>", html)
+
+	def test_a_settled_deadline_isnt_rewritten(self):
+		record = self.breach(authority_notification="Required")
+		deadline = get_datetime(record.authority_deadline)
+		with on_host(self.z.company, self.admin["Z"]):
+			record.authority_notified_on = now_datetime()
+			record.save()
+		self.set_profile(authority_notice_hours=24)
+		with on_host(self.z.company, self.admin["Z"]):
+			record.reload()
+			record.authority_reference = "Synthetic-REF-1"
+			record.save()
+		self.assertEqual(get_datetime(record.authority_deadline), deadline)
 
 	def test_another_clinic_cant_have_the_notice(self):
 		record = self.breach()
