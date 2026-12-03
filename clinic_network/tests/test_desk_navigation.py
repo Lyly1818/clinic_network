@@ -10,6 +10,14 @@ longer get is a button on the rail that leads to it (M1).
 
 The curated `Clinic Network` sidebar lists every non-table DocType of the module, so none is cut by
 Frappe's 15-DocType limit on a computed sidebar (M2).
+
+A Workspace Manager also gets the entry, whatever their other roles: Frappe gives the role every
+workspace (`get_workspaces`). That is the platform operator who curates Marley's rail; the lists
+stay DocPerm- and clinic-gated (review of merged #53, Nit 1).
+
+Clinic members never see a platform DocType in their rendered sidebar. The names alone are not
+secret: the public `Sidebar` and `Workspace` records list them, as every app's do (review of merged
+#53, Nit 3).
 """
 
 import json
@@ -20,6 +28,7 @@ from frappe.boot import get_module_sidebars
 from frappe.tests import IntegrationTestCase
 
 from clinic_network import tenancy
+from clinic_network.staff import ASSIGNABLE_ROLES
 from clinic_network.tests.data_helpers import make_admin
 from clinic_network.tests.fixtures import grant_clinic, make_two_clinics, make_user
 
@@ -27,6 +36,8 @@ MODULE = "Clinic Network"
 WORKSPACE = "Clinic Network"
 ENTRY = ("Workspace", WORKSPACE)
 HOST = "healthcare"
+# the entry as #52 shipped it; stored as a site-added row it carries its own icon and title
+FORMER = {"link_type": "Sidebar", "link_to": "Clinic Network", "icon": "network", "title": "Clinic Network"}
 ROLES = {"Clinic Admin", "Clinic Auditor", "Platform Admin", "Platform Billing", "System Manager"}
 
 
@@ -41,6 +52,22 @@ def shipped_doctypes() -> set[str]:
 		if meta.get("doctype") == "DocType" and not meta.get("istable"):
 			shipped.add(meta["name"])
 	return shipped
+
+
+def platform_only_doctypes() -> set[str]:
+	"""The module's shipped DocTypes on which no role a clinic member can hold has a DocPerm."""
+	clinic_roles = {*ASSIGNABLE_ROLES, *frappe.get_hooks("clinic_staff_roles"), "All", "Desk User", "Guest"}
+	platform_only = set()
+	for name in shipped_doctypes():
+		meta = json.loads(doctype_file(name).read_text())
+		if not {p["role"] for p in meta.get("permissions", [])} & clinic_roles:
+			platform_only.add(name)
+	return platform_only
+
+
+def doctype_file(name: str) -> Path:
+	folder = frappe.scrub(name)
+	return Path(frappe.get_module_path(MODULE), "doctype", folder, f"{folder}.json")
 
 
 def clear_request_caches():
@@ -97,6 +124,25 @@ class TestShippedNavigation(IntegrationTestCase):
 		self.assertEqual((workspace.module, workspace.public), (MODULE, 1))
 		self.assertEqual({r.role for r in workspace.roles}, ROLES)
 
+	def test_the_home_sends_no_one_to_a_dead_end(self):
+		"""Review of merged #53, L2. Each reader sees only the shortcuts they can open, but every reader
+		sees every heading, and the billing page refuses all but the clinic's admin: so no headings,
+		no Billing tile (clinic admins have it in the sidebar), and the auditor's log is on the home."""
+		workspace = frappe.get_doc("Workspace", WORKSPACE)
+		blocks = json.loads(workspace.content)
+		self.assertEqual([b["type"] for b in blocks if b["type"] == "header"], [])
+		self.assertNotIn(("Page", "clinic-billing"), [(s.type, s.link_to) for s in workspace.shortcuts])
+		self.assertIn(("DocType", "Clinic Audit Log"), [(s.type, s.link_to) for s in workspace.shortcuts])
+		placed = {b["data"]["shortcut_name"] for b in blocks if b["type"] == "shortcut"}
+		self.assertEqual(
+			placed, {s.label for s in workspace.shortcuts}, "a shortcut is not placed on the page"
+		)
+
+	def test_installing_puts_the_entry_on_an_arranged_rail(self):
+		"""The patch alone never runs on install (dock reviews of 2026-12-03, L4 and Nit 1)."""
+		value = frappe.get_hooks("after_install", app_name="clinic_network")
+		self.assertIn("clinic_network.desk.add_to_site_dock", value)
+
 	def test_the_billing_page_stays_open_to_a_primary_contact(self):
 		"""The page keeps no roles: the server decides (`_clinic_for_admin`), and a primary contact
 		without Clinic Admin must reach it, Stripe's return included."""
@@ -147,8 +193,15 @@ class TestWhoGetsTheEntry(IntegrationTestCase):
 		self.assertIn("Clinic Account", sidebar_doctypes_for(self.f.platform))
 		self.assertIn("Clinic Billing Event", sidebar_doctypes_for(self.billing))
 
+	def test_a_workspace_manager_gets_the_entry(self):
+		"""Accepted (review of merged #53, Nit 1): Frappe gives a Workspace Manager every workspace."""
+		user = make_user("workspace-manager@platform.test", ["Workspace Manager"])
+		self.assertIn(ENTRY, rail_for(user))
+		self.assertEqual(sidebar_doctypes_for(user), set(), "a Workspace Manager reads no module DocType")
+
 	def test_clinic_members_never_see_a_platform_doctype(self):
-		platform_only = {"Clinic Account", "Clinic Domain", "Support Access Grant", "Clinic Billing Event"}
+		platform_only = platform_only_doctypes()
+		self.assertIn("Clinic Purge Log", platform_only, "the shipped permissions weren't read")
 		for user in (self.f.A.staff, self.admin, self.auditor):
 			with self.subTest(user=user):
 				self.assertFalse(sidebar_doctypes_for(user) & platform_only)
@@ -177,7 +230,7 @@ class TestSiteDockPatch(IntegrationTestCase):
 		if not get_dock(HOST):
 			return []
 		return [
-			(e["link_type"], e["link_to"], e["hidden"])
+			(e["link_type"], e["link_to"] or e["url"], e["hidden"])
 			for e in resolve_app_dock(HOST, upto="site", gated=False)
 		]
 
@@ -208,6 +261,97 @@ class TestSiteDockPatch(IntegrationTestCase):
 
 		self.run_patch()
 		self.assertEqual(self.site_rail(), after, "a second run changed the arrangement")
+
+	def store_as_reference(self, link_type: str, link_to: str):
+		"""Store a row as a reference, as a layer saved while the base still held it would."""
+		from frappe.desk.doctype.dock.dock import get_dock
+
+		child = frappe.get_meta("Dock").get_field("items").options
+		parent = get_dock(HOST).name
+		frappe.db.set_value(child, {"parent": parent, "link_type": link_type, "link_to": link_to}, "added", 0)
+		# the layer is read through the document cache, which the dock caches don't cover
+		frappe.clear_document_cache("Dock", parent)
+		clear_request_caches()
+
+	def stored(self) -> list[tuple[str, str, int]]:
+		from frappe.desk.doctype.dock.dock import get_site_dock
+
+		clear_request_caches()
+		return [(r["link_type"], r["link_to"] or r["url"], r["hidden"]) for r in get_site_dock(HOST)]
+
+	def test_the_former_entry_hid_it_keeps_its_place_and_flag(self):
+		"""A layer saved under #52 named `Sidebar → Clinic Network` (review of merged #53, L1)."""
+		self.arrange(
+			[
+				{"link_type": "Sidebar", "link_to": "Outpatient", "hidden": 0},
+				{**FORMER, "hidden": 1},
+				{"link_type": "Sidebar", "link_to": "Healthcare", "hidden": 0},
+			]
+		)
+		self.store_as_reference("Sidebar", "Clinic Network")
+		self.assertEqual(self.site_rail(), [("Sidebar", "Outpatient", 0), ("Sidebar", "Healthcare", 0)])
+
+		self.run_patch()
+		expected = [("Sidebar", "Outpatient", 0), (*ENTRY, 1), ("Sidebar", "Healthcare", 0)]
+		self.assertEqual(self.site_rail(), expected)
+		self.assertEqual(self.stored(), expected, "the former row is still stored")
+
+	def test_a_former_entry_the_site_added_is_replaced_in_place(self):
+		"""Added before #52 shipped a dock, it showed to every desk user (review of merged #53, L1)."""
+		self.arrange(
+			[
+				{"link_type": "Sidebar", "link_to": "Outpatient", "hidden": 0},
+				{**FORMER, "hidden": 0},
+				{"link_type": "Sidebar", "link_to": "Healthcare", "hidden": 0},
+			]
+		)
+		self.assertIn(("Sidebar", "Clinic Network", 0), self.site_rail())
+
+		self.run_patch()
+		self.assertEqual(
+			self.site_rail(), [("Sidebar", "Outpatient", 0), (*ENTRY, 0), ("Sidebar", "Healthcare", 0)]
+		)
+
+	def test_a_former_entry_beside_the_new_one_is_dropped(self):
+		self.arrange(
+			[
+				{"link_type": ENTRY[0], "link_to": ENTRY[1], "hidden": 1},
+				{**FORMER, "hidden": 0},
+			]
+		)
+		self.run_patch()
+		self.assertEqual(self.stored(), [(*ENTRY, 1)])
+
+	def test_other_entries_keep_their_place_flag_and_label(self):
+		"""A re-save keeps another companion app's entry (hidden, in place) and a row the site added
+		itself, with its icon and title (dock reviews of 2026-12-03, L2)."""
+		from frappe.desk.doctype.dock.dock import get_app_dock, get_site_dock, mounted_apps
+
+		others = sorted(
+			app for app, host in mounted_apps().items() if host == HOST and app != "clinic_network"
+		)
+		if not others:
+			self.skipTest("no other app is mounted on Marley's dock")
+		other = get_app_dock(others[0])[0]
+		other = (other["link_type"], other["link_to"])
+		docs = {"link_type": "URL", "url": "https://example.test/docs", "icon": "book", "title": "Docs"}
+		self.arrange(
+			[
+				{"link_type": "Sidebar", "link_to": "Outpatient", "hidden": 0},
+				{"link_type": other[0], "link_to": other[1], "hidden": 1},
+				{**docs, "hidden": 0},
+			]
+		)
+		before = self.site_rail()
+		self.assertEqual(before, [("Sidebar", "Outpatient", 0), (*other, 1), ("URL", docs["url"], 0)])
+
+		self.run_patch()
+		self.assertEqual(self.site_rail(), [*before, (*ENTRY, 0)])
+		stored = [r for r in get_site_dock(HOST) if r["link_type"] == "URL"]
+		self.assertEqual(
+			[(r["url"], r["added"], r["icon"], r["title"]) for r in stored],
+			[(docs["url"], 1, docs["icon"], docs["title"])],
+		)
 
 	def test_an_entry_the_site_hid_stays_hidden(self):
 		self.arrange(
