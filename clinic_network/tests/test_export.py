@@ -963,8 +963,14 @@ class TestPurgeNotices(ExportTestCase):
 		)
 		self.assertEqual(recipients, {self.n.admin, self.n.staff})
 		self.assertNotIn(self.n.client, recipients)
+		# this notice's alerts only: another alert to the admin made the test flaky (CI of #47, #49, #50)
 		alerts = frappe.get_all(
-			"Notification Log", filters={"for_user": ["in", [self.n.admin, self.n.staff]]}, pluck="for_user"
+			"Notification Log",
+			filters={
+				"for_user": ["in", [self.n.admin, self.n.staff]],
+				"subject": ["like", "%your clinic's data will be deleted on%"],
+			},
+			pluck="for_user",
 		)
 		self.assertEqual(sorted(alerts), sorted([self.n.admin, self.n.staff]))
 		purge_due = frappe.db.get_value("Clinic Account", self.n.company, "purge_due_on")

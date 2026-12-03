@@ -10,6 +10,8 @@ Actors of access class `all` (Administrator, scheduler jobs, `api.cross_clinic`)
 aren't clinics are never restricted.
 """
 
+import datetime
+
 import frappe
 from frappe import _
 from frappe.utils import date_diff, formatdate, getdate, today
@@ -371,6 +373,9 @@ DOC_EVENTS = {
 
 
 def query_conditions(user: str | None = None, doctype: str | None = None) -> str:
+	if doctype == STATEMENTS:
+		if conditions := statements_job_conditions():
+			return conditions
 	clinic = _member_clinic(user)
 	if not clinic or not doctype or lifecycle.can(clinic, "read"):
 		return ""
@@ -614,3 +619,62 @@ def export_page_context() -> dict:
 	if context["is_staff"] and methods and lifecycle.can(company, "export"):
 		context["download_url"] = f"/api/method/{methods[0]}"
 	return context
+
+
+# --- recurring jobs (wave 2 isolation review M2; specs/030-suspension-recurring) -------------------
+# Frappe's Auto Repeat and ERPNext's Subscription create documents from the scheduler, which runs as
+# Administrator (access class `all`), so none of the checks above restrict them: an Auto Repeat set
+# up while Active kept creating (and submitting, and emailing) Journal Entries, Service Requests and
+# Medication Requests after the clinic was Suspended, and a Subscription kept invoicing. A clinic
+# that can't `write` gets no new recurring documents and nothing is disabled. An Auto Repeat's
+# schedule moves on as if the run had happened; a Subscription resumes where it stopped (see
+# specs/030).
+
+
+def recurring_allowed(company: str | None) -> bool:
+	"""lifecycle.can answers True for a non-clinic, comparing as the database does (PR #50 review L2)."""
+	return lifecycle.can(company, "write")
+
+
+class ClinicAutoRepeatMixin:
+	"""Auto Repeat (extend_doctype_class). Its clinic is the reference document's, else its own."""
+
+	def create_documents(self):
+		from clinic_network.scope import company_of
+
+		company = company_of(self.reference_doctype, self.reference_document) or self.get("company")
+		if not recurring_allowed(company):
+			return None
+		return super().create_documents()
+
+
+class ClinicSubscriptionMixin:
+	"""Subscription (extend_doctype_class): no invoices, period changes or status changes for a
+	clinic that can't `write`."""
+
+	@frappe.whitelist()  # as upstream: the form's "Fetch Subscription Updates" (PR #50 review M2)
+	def process(self, posting_date: str | datetime.date | None = None) -> bool:  # upstream's hint
+		if not recurring_allowed(self.get("company")):
+			return False
+		return super().process(posting_date)
+
+
+# ERPNext's daily send_auto_email lists every Process Statement Of Accounts set to auto-email, as
+# Administrator, and emails each customer's statement: one a clinic set up while Active kept
+# emailing after suspension (PR #50 review M1). In that job only, a clinic that can't `write` has
+# none. Hidden rather than refused: send_auto_email has no try/except, so one refusal would stop
+# every later clinic's statements.
+STATEMENTS = "Process Statement Of Accounts"
+STATEMENTS_JOB = (
+	"erpnext.accounts.doctype.process_statement_of_accounts.process_statement_of_accounts.send_auto_email"
+)
+
+
+def statements_job_conditions() -> str:
+	if (getattr(frappe.local, "job", None) or {}).get("method") != STATEMENTS_JOB:
+		return ""
+	blocked = sorted(c for c in tenancy.clinic_companies() if not recurring_allowed(c))
+	if not blocked:
+		return ""
+	names = ", ".join(frappe.db.escape(c) for c in blocked)
+	return f"`tab{STATEMENTS}`.`company` not in ({names})"
