@@ -73,6 +73,25 @@ def make_user(email: str, roles: list[str], user_type: str = "System User") -> s
 	return email
 
 
+def give_role_past_guards(user: str, role: str):
+	"""A role the User guards refuse through a normal save (e.g. a platform role on a clinic member,
+	specs/029), written directly: the state a row left from before the guards would leave."""
+	frappe.get_doc(
+		{
+			"doctype": "Has Role",
+			"name": frappe.generate_hash(length=10),
+			"parent": user,
+			"parenttype": "User",
+			"parentfield": "roles",
+			"role": role,
+		}
+	).db_insert()
+	frappe.clear_cache(user=user)
+	from clinic_network import tenancy
+
+	tenancy.clear_membership_cache()
+
+
 def grant_clinic(user: str, company: str):
 	if not frappe.db.exists("User Permission", {"user": user, "allow": "Company", "for_value": company}):
 		frappe.get_doc(

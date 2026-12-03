@@ -27,7 +27,12 @@ from clinic_network.tests.data_helpers import (
 	on_host,
 	throwaway_clinic,
 )
-from clinic_network.tests.fixtures import ensure_master_key, make_company, make_two_clinics
+from clinic_network.tests.fixtures import (
+	ensure_master_key,
+	give_role_past_guards,
+	make_company,
+	make_two_clinics,
+)
 
 SHARED = b"synthetic content stored once for both restore clinics"
 LOG = "Clinic Restore Log"
@@ -593,7 +598,7 @@ class TestRestoreProcedure(RestoreCase):
 
 	def test_review_l2_a_clinic_member_or_support_user_with_a_platform_role_is_refused(self):
 		source = self.extract(self.r)
-		frappe.get_doc("User", self.r.staff).add_roles("Platform Admin")
+		give_role_past_guards(self.r.staff, "Platform Admin")  # the User guards refuse it (specs/029)
 		with on_host(self.r.company, self.r.staff):
 			with self.assertRaises(frappe.PermissionError):
 				restore.request_dry_run(self.r.company, source)

@@ -391,7 +391,7 @@ def remove_domain(domain: str) -> None:
 @frappe.whitelist(methods=["POST"])
 def set_tls_status(domain: str, status: str) -> None:
 	"""Platform Admin: record a certificate installed by hand (the default issuer's path)."""
-	frappe.only_for(PLATFORM_ADMIN_ROLES)
+	tenancy.only_platform(PLATFORM_ADMIN_ROLES)
 	if status not in TLS_STATUSES:
 		frappe.throw(_("Unknown TLS status."))
 	domain = normalise(domain)
@@ -1121,7 +1121,7 @@ def notify_platform_admins(subject: str, doctype: str, name: str) -> None:
 	users = frappe.get_all(
 		"Has Role", filters={"role": "Platform Admin", "parenttype": "User"}, pluck="parent"
 	)
-	notify_users(users, subject, doctype, name)
+	notify_users(tenancy.platform_staff(users), subject, doctype, name)
 
 
 def _clinic_admins(company: str) -> list[str]:
