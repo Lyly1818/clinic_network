@@ -167,13 +167,19 @@ class `all`. So suspension enforcement can't refuse the log row that records a r
   `cross_clinic("messaging delivery")`.
 - **Before each attempt** it re-runs the lifecycle and consent checks. If either now fails, the
   log ends Skipped.
-- **Retries:** temporary failures are retried 3 times with backoff. Then the log is Failed and
-  joins the clinic admin's dead-letter list (spec 8).
+- **Retries:** a temporary failure is retried 3 times with backoff (4 attempts in all). Then the
+  log is Failed and joins the clinic admin's dead-letter list (spec 8). A failure the provider
+  reports later (a WhatsApp `failed` status after Sent) is handled like a permanent failure at
+  send time: with `channel=None`, one email fallback inside the same log.
 - **The job catches its own exceptions** and records only the log name and the error class and
   code. Frappe's job error log would otherwise store the job's arguments.
 - **`key`:**
-  - It is stored in a column with a unique index on `(company, key)`. The column is set to NULL
-    when the log becomes Failed, so a failed send can be retried under the same key.
+  - It is stored in a column with a unique index on `(company, key)`, and **every log keeps its
+    key**, Failed included. A job that runs again (A7's reminder job runs every 5 minutes) gets
+    the Failed log back and sends nothing. Retries are the log's own attempts. A person's retry
+    from the dead-letter list reuses the log. A caller that really wants a new attempt passes a
+    new key. (Changed after the messaging contract's review, H3: freeing the key on Failed made
+    a late failure send again on every run.)
   - Two runs racing on one key: the second hits the unique index and gets the first log.
   - A call with the same key but a different recipient, purpose or template raises `ValueError`.
   - **A Skipped log keeps its key.** The event was decided: a reminder refused for lack of consent
@@ -184,7 +190,8 @@ class `all`. So suspension enforcement can't refuse the log row that records a r
 - **Content:**
   - **The Clinic Message Log** keeps the template name and variable keys. The values are kept on
     the log, encrypted with the clinic's key (`api.encrypt`), only until the log reaches a final
-    status (Sent, Delivered, Read, Failed, Skipped). Then they are cleared.
+    status: Delivered, Read, Failed or Skipped, or 72 hours after Sent with no later status. Sent
+    alone isn't final, because a later `failed` needs the values for the email fallback.
   - **Providers:**
     - frappe_whatsapp's WhatsApp Message row stores the parameters sent. It is classified
       `direct`, so it is read like any clinic record.
