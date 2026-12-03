@@ -1,0 +1,24 @@
+{
+ "app": "clinic_network",
+ "creation": "2026-12-03 21:07:56.621727",
+ "docstatus": 0,
+ "doctype": "Dock",
+ "idx": 0,
+ "items": [
+  {
+   "added": 0,
+   "hidden": 0,
+   "icon": "network",
+   "link_to": "Clinic Network",
+   "link_type": "Sidebar",
+   "title": "Clinic Network"
+  }
+ ],
+ "modified": "2026-12-03 21:07:56.621727",
+ "modified_by": "Administrator",
+ "mount_on": "healthcare",
+ "name": "clinic_network",
+ "owner": "Administrator",
+ "standard": 1,
+ "user": ""
+}
