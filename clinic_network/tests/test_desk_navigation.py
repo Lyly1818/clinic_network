@@ -12,6 +12,9 @@ The curated `Clinic Network` sidebar lists every non-table DocType of the module
 Frappe's 15-DocType limit on a computed sidebar (M2).
 """
 
+import json
+from pathlib import Path
+
 import frappe
 from frappe.boot import get_module_sidebars
 from frappe.tests import IntegrationTestCase
@@ -25,6 +28,19 @@ WORKSPACE = "Clinic Network"
 ENTRY = ("Workspace", WORKSPACE)
 HOST = "healthcare"
 ROLES = {"Clinic Admin", "Clinic Auditor", "Platform Admin", "Platform Billing", "System Manager"}
+
+
+def shipped_doctypes() -> set[str]:
+	"""The module's non-table DocTypes as the app ships them: its JSON files, not the site's database,
+	so a custom DocType a site or a test run left behind doesn't change the expected set."""
+	shipped = set()
+	for path in Path(frappe.get_module_path(MODULE), "doctype").glob("*/*.json"):
+		if path.stem != path.parent.name:
+			continue
+		meta = json.loads(path.read_text())
+		if meta.get("doctype") == "DocType" and not meta.get("istable"):
+			shipped.add(meta["name"])
+	return shipped
 
 
 def clear_request_caches():
@@ -68,8 +84,7 @@ def remove_site_arrangement():
 
 class TestShippedNavigation(IntegrationTestCase):
 	def test_every_doctype_of_the_module_is_in_the_sidebar(self):
-		# custom DocTypes (a test's probe, a site's own) aren't shipped, so no shipped sidebar lists them
-		doctypes = set(frappe.get_all("DocType", {"module": MODULE, "istable": 0, "custom": 0}, pluck="name"))
+		doctypes = shipped_doctypes()
 		rows = frappe.get_doc("Sidebar", MODULE).items
 		listed = {r.link_to for r in rows if r.type == "Link" and r.link_type == "DocType"}
 		self.assertEqual(listed, doctypes, "a DocType is missing from the sidebar (or listed and gone)")
@@ -179,7 +194,13 @@ class TestSiteDockPatch(IntegrationTestCase):
 				{"link_type": "Sidebar", "link_to": "Diagnostics", "hidden": 1},
 			]
 		)
-		before = [e for e in self.site_rail() if e[:2] != ENTRY]
+		before = self.site_rail()
+		# a row whose sidebar is gone is dropped on save, and an empty layer falls back to the base,
+		# which already ends with Clinic Network: check the arrangement holds before patching
+		self.assertEqual(
+			before,
+			[("Sidebar", "Outpatient", 0), ("Sidebar", "Healthcare", 0), ("Sidebar", "Diagnostics", 1)],
+		)
 		self.run_patch()
 		after = self.site_rail()
 		self.assertEqual(after[-1], (*ENTRY, 0))
