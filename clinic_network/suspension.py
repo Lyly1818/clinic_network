@@ -10,6 +10,8 @@ Actors of access class `all` (Administrator, scheduler jobs, `api.cross_clinic`)
 aren't clinics are never restricted.
 """
 
+import datetime
+
 import frappe
 from frappe import _
 from frappe.utils import date_diff, formatdate, getdate, today
@@ -651,7 +653,7 @@ class ClinicSubscriptionMixin:
 	clinic that can't `write`."""
 
 	@frappe.whitelist()  # as upstream: the form's "Fetch Subscription Updates" (PR #50 review M2)
-	def process(self, posting_date=None):
+	def process(self, posting_date: str | datetime.date | None = None) -> bool:  # upstream's hint
 		if not recurring_allowed(self.get("company")):
 			return False
 		return super().process(posting_date)
