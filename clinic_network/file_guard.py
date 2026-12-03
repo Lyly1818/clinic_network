@@ -1,5 +1,14 @@
-"""A File row can't be used to delete a file it doesn't own (spec 3.4 and 11: one clinic never
-touches another's data). Contract: specs/013-file-delete-guard/spec.md.
+"""A File row can't be used to delete a file it doesn't own, nor to download one it doesn't name
+exactly (spec 3.4 and 11: one clinic never touches another's data). Contracts:
+specs/013-file-delete-guard/spec.md, specs/028-private-file-case/spec.md.
+
+Downloads (`check_private_file_request`, specs/028): Frappe serves `/private/files/<path>` when
+`find_file_by_url` finds a readable File row for it, then sends the requested path. That lookup is a
+database filter, and the database compares without case, accents or trailing spaces, while the
+disk is case-sensitive. So with Clinic B's `/private/files/scan.pdf` stored, a Clinic A member who
+uploads `Scan.pdf` (kept as its own file) and requests `/private/files/scan.pdf` matched their own
+row and was sent B's file (wave 2 isolation review H3). The guard runs first and lets the request
+through only when a row the caller may read has exactly the requested `file_url`.
 
 Upstream deletes stored content when a File row goes: `File.on_trash` queues
 `_delete_file_on_disk` for after the commit (and a rolled-back insert runs it too). That calls
@@ -32,6 +41,31 @@ import frappe
 from frappe import _
 
 REMOTE = ("http://", "https://")
+PRIVATE_FILES = "/private/files/"
+
+
+def check_private_file_request() -> None:
+	"""auth_hooks: a `/private/files/` download goes ahead only if a File row the caller may read
+	has a `file_url` equal to the requested path, character for character. Otherwise the answer is
+	upstream's for a file it doesn't find. An auth hook rather than `before_request`: it runs once
+	the request is authenticated whatever the method (cookie, API key, OAuth), as the download
+	itself does (`frappe.app.application`, after `validate_auth`)."""
+	request = getattr(frappe.local, "request", None)
+	if not request or request.method == "OPTIONS" or frappe.form_dict.cmd:
+		return  # upstream doesn't serve a file for these (frappe.app.application)
+	path = request.path
+	if not path.startswith(PRIVATE_FILES) or frappe.session.user == "Guest":
+		return  # upstream refuses Guest itself
+	filters = {"file_url": path}
+	if fid := frappe.form_dict.fid:
+		filters["name"] = str(fid)
+	# the rows upstream's find_file_by_url considers (the database's comparison), then exactly
+	for name, file_url in frappe.get_all("File", filters=filters, fields=["name", "file_url"], as_list=True):
+		if file_url == path and frappe.get_doc("File", name).is_downloadable():
+			return
+	from werkzeug.exceptions import Forbidden
+
+	raise Forbidden(_("You don't have permission to access this file"))
 
 
 def _control(url: str | None) -> bool:
