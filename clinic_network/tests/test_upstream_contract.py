@@ -1,8 +1,8 @@
 """Upstream contract (spec section 11): fails when a Marley/ERPNext DocType or field that
 clinic_network relies on is renamed, removed or changes type.
 
-Facts checked against Marley v16.9.0. When one of these fails after an upstream update, read the
-upstream change before editing the expectation here.
+Facts checked against Marley v16.9.0 and Frappe v16.61.0 (the dock mount). When one of these fails
+after an upstream update, read the upstream change before editing the expectation here.
 """
 
 import frappe
@@ -144,3 +144,22 @@ class TestWave1UpstreamBehaviour(IntegrationTestCase):
 				target = frappe.override_whitelisted_method(path)
 				self.assertNotEqual(target, path, f"{path} is whitelisted and not wrapped")
 				self.assertTrue(target.startswith("clinic_network."))
+
+	def test_marley_ships_the_dock_clinic_network_mounts_on(self):
+		"""A Marley bump that drops its dock leaves clinic_network with no desk entry point: a mount
+		takes effect only on a host that ships a dock (`frappe.desk.doctype.dock.dock.mounted_apps`),
+		and this app has no apps-screen tile of its own."""
+		from frappe.desk.doctype.dock.dock import get_app_dock
+
+		self.assertTrue(
+			frappe.db.exists("Dock", {"app": "healthcare", "standard": 1, "user": ""}),
+			"Marley (healthcare) no longer ships a dock",
+		)
+		self.assertTrue(get_app_dock("healthcare"), "Marley's dock has no entries")
+
+	def test_clinic_network_is_mounted_on_marleys_dock(self):
+		from frappe.desk.doctype.dock.dock import docked_apps, drop_dock_caches, mounted_apps
+
+		drop_dock_caches(None)
+		self.assertEqual(mounted_apps().get("clinic_network"), "healthcare")
+		self.assertNotIn("clinic_network", docked_apps(), "mounted apps get no rail of their own")

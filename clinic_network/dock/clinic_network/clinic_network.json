@@ -10,11 +10,11 @@
    "hidden": 0,
    "icon": "network",
    "link_to": "Clinic Network",
-   "link_type": "Sidebar",
+   "link_type": "Workspace",
    "title": "Clinic Network"
   }
  ],
- "modified": "2026-12-03 21:07:56.621727",
+ "modified": "2026-12-03 22:16:21.122654",
  "modified_by": "Administrator",
  "mount_on": "healthcare",
  "name": "clinic_network",
