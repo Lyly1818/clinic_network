@@ -41,3 +41,9 @@ before `clinic_network/data/restore.py` existed (commit f9b663d).
 
 - [X] T017 Ruff, import-linter, Semgrep (architecture and Frappe rules), hooks-parts test
 - [X] T018 Full app suite on the dev bench
+
+## Phase 6: Wave 2 isolation review (reviews/wave2-isolation-review.md)
+
+- [X] T019 H3, restore half: test first (`TestWave2IsolationReview` in `tests/test_restore.py`; failed before the fix): a source holding `/private/files/scan-<x>.txt` while another clinic stores `Scan-<x>.txt` or `scan-<x>.txt ` is refused (`FileCollision`) and writes nothing; without the variant the same source writes the file
+- [X] T020 H3: `restore._Plan._files` asks the database which rows name the path under any spelling (`files.usage_alike`); `files.usage` stays exact (the purge and the drill wipe delete a stored file only when no row names it exactly). Contract updated (spec 3.4, 3.5, 11)
+- [ ] T021 M8 and L4 of the same review (not in this change)

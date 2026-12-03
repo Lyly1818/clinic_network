@@ -111,7 +111,10 @@ else the row is not restored (counted: `unsafe_url`, `missing_content`). Then:
   content once);
 - it exists with other content, or doesn't exist but a live File row of another Company (or an
   unstamped one not in the source) names it → refused (`FileCollision`): never write into or point
-  at another clinic's file;
+  at another clinic's file. "Names it" is the database's comparison of `file_url` and
+  `thumbnail_url` (utf8mb4_unicode_ci: no case, accents or trailing spaces; `data.files.usage_alike`),
+  not the disk's: `scan.pdf` restored while another clinic stores `Scan.pdf` or `scan.pdf ` is a
+  `FileCollision` (wave 2 isolation review H3), because a download of either URL finds both rows;
 - otherwise the content is written there.
 
 Remote URLs are restored as rows only. File contents in the source without a File row (B1's
@@ -144,7 +147,7 @@ The restore inserts nothing unless the report has no refusal. Each refusal is a 
 | `PortalUser` | a restored Patient's `user_id` doesn't exist exactly, or fails `tenancy.validate_patient_portal_user` (Administrator, Guest, platform or superuser roles, clinic staff, a member of another clinic; review M2) |
 | `PractitionerUser` | a restored Healthcare Practitioner's `user_id` doesn't exist exactly, or fails `provisioning._practitioner_user_allowed` (only staff of the practitioner's own clinic) |
 | `PublicFile` | above |
-| `FileCollision` | above |
+| `FileCollision` | above; another clinic's stored URL matched exactly or only as the database compares it (review H3) |
 | `KeyMismatch` | above |
 | `BadSignature`, `TooLarge` | above |
 | `ExportWithoutFields`, `PlantedCiphertext` | above |

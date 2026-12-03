@@ -77,6 +77,20 @@ def usage(paths) -> dict[str, list[dict]]:
 	return {path: list(rows.values()) for path, rows in found.items()}
 
 
+def usage_alike(path: str) -> list[dict]:
+	"""The File rows (name, company) whose file_url or thumbnail_url the database holds equal to a URL
+	of `path`: exactly, or only as it compares them (case, accents, trailing spaces; review H3).
+	Unlike `usage`, a row under another spelling is kept: on a case-sensitive disk it names another
+	stored file, and a download of either URL finds both rows (specs/028-private-file-case). The
+	database's own answer, not an approximation of its collation. Same caller rule as `usage`."""
+	urls = urls_for(path)
+	rows: dict[str, dict] = {}
+	for field in ("file_url", "thumbnail_url"):
+		for row in _query_urls(field, urls) if urls else []:
+			rows[row["name"]] = row
+	return list(rows.values())
+
+
 def _query_urls(field: str, urls: list[str]) -> list[dict]:
 	return frappe.qb.get_query("File", fields=["name", "company", field], filters={field: ["in", urls]}).run(
 		as_dict=True

@@ -894,10 +894,13 @@ class _Plan:
 				else:
 					self._file_collision()
 				continue
+			# Another clinic's row naming this path, exactly or only as the database compares
+			# `file_url` (`Scan.pdf` for `scan.pdf`, a trailing space): either way a download of
+			# one URL finds the other's row (wave 2 review H3).
 			source_files = self.names.get("File", set())
 			others = [
 				u
-				for u in files.usage({path})[path]
+				for u in files.usage_alike(path)
 				if u["company"] != self.company and not (not u["company"] and u["name"] in source_files)
 			]
 			if others:
