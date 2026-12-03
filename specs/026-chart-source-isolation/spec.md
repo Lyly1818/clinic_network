@@ -39,8 +39,15 @@ from `get_list`, items from a permission-applying query) and `account_balance_ti
     (labels, datasets, `type: bar`). A caller without read on the DocType gets upstream's
     `PermissionError` from `get_list` instead of counts.
   - The other four run upstream's function unwrapped (`inspect.unwrap`), so the site-wide key is
-    never read.
-  - For a clinic member, `company` in the filters is always their clinic (dict or list filters).
+    never read. When the caller sends no filters, the chart's saved `filters_json` is used first,
+    as upstream does, then the clinic member's `company` is applied (PR #46 review L2).
+  - A user who sees every clinic (access class `all`: Administrator, a System Manager outside
+    clinics, everyone on a site without clinics) gets Marley's own department and admissions
+    sources, unwrapped, so their answer is exactly upstream's (PR #46 review M1).
+  - For a clinic member, `company` in the filters is always their clinic, and the claims and
+    admissions charts count that clinic, whatever the shape of the filters (PR #46 review L1;
+    list filters counted the site's default company). The department chart drops `department`
+    and `status` from list filters too.
   - A chart named by `chart_name` needs read on the Dashboard Chart record.
 - `tenancy.check_arguments` (M7): a Company named in a request is refused when the Company the
   database finds for that name is another clinic, or when it equals another clinic's name ignoring
@@ -72,10 +79,21 @@ from `get_list`, items from a permission-applying query) and `account_balance_ti
   - M7: `check_arguments` refuses B's company in five case/spacing variants, at top level and in
     `filters`; A's own company passes in any case.
 - `tests/test_upstream_contract.py`: `test_every_upstream_chart_source_is_wrapped`.
+- Independent review of PR #46 (`reviews/pr46-chart-source-isolation-review-90b25f6.md`):
+  - M1: a System Manager without a healthcare role gets exactly upstream's outcome from both
+    sources: the admissions counts, and upstream's own `PermissionError` for the department chart
+    (upstream lists Medical Departments with permissions; the review's "counts on main" holds for
+    the admissions chart only);
+  - L1: `source_company` returns the member's clinic for list, dict and empty filters;
+  - L2: empty filters (`None`, `""`, `"{}"`, `{}`) fall back to the chart's saved filters, with
+    the member's clinic as `company`.
 
 ## Not covered (follow-ups)
 
 - Number Card methods of type Custom (`number_card.method`) were not audited here.
+- `tenancy.check_arguments` inspects only `=` and list `in` on `company` (PR #46 review L3,
+  pre-existing): no endpoint relies on it alone for `company` after this PR. Follow-up in the
+  task queue.
 - Dashboard Chart and Number Card records themselves are `framework` and shared by every clinic
   (review M3): a classification decision for a person.
 - A clinical app's own chart sources: the contract test scans only frappe, erpnext and

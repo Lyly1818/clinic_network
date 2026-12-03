@@ -129,6 +129,7 @@ def heatmap(chart, filters: list, heatmap_year) -> dict:
 # frappe.get_list; the others already read through get_list or behind a permission check and run
 # unwrapped, never reading that key. For a clinic member the `company` filter is always their clinic.
 
+MARLEY_SOURCE = "healthcare.healthcare.dashboard_chart_source.{0}.{0}.get"
 APPOINTMENT_STATUSES = ("Open", "Scheduled", "Closed", "Cancelled")
 ADMISSION_STATUSES = {
 	"admitted": "Admitted",
@@ -152,15 +153,46 @@ def source_filters(filters) -> dict | list:
 
 
 def _names_company(condition) -> bool:
+	return _names_any(condition, ("company",))
+
+
+def _names_any(condition, fields) -> bool:
 	if isinstance(condition, dict):
-		return "company" in condition
-	return isinstance(condition, list | tuple) and len(condition) >= 3 and condition[-3] == "company"
+		return any(f in condition for f in fields)
+	return isinstance(condition, list | tuple) and len(condition) >= 3 and condition[-3] in fields
 
 
 def source_company(filters) -> str | None:
-	"""The company a source counts: the caller's clinic for a clinic member, else the filter's."""
-	filters = source_filters(filters)
+	"""The company a source counts: the caller's clinic for a clinic member, whatever the shape of
+	the filters (PR #46 review L1), else the filter's."""
+	from clinic_network import tenancy
+
+	kind, clinic = tenancy.access()
+	if kind == tenancy.CLINIC:
+		return clinic
+	filters = frappe.parse_json(filters) or {}
 	return filters.get("company") if isinstance(filters, dict) else None
+
+
+def caller_filters(filters, chart_name: str | None):
+	"""Upstream's `parse_json(filters) or parse_json(chart.filters_json)`, then source_filters: a
+	clinic member's forced `company` mustn't hide the chart's saved filters (PR #46 review L2)."""
+	parsed = (frappe.parse_json(filters) if filters else None) or None
+	if not parsed and chart_name:
+		parsed = frappe.parse_json(frappe.db.get_value("Dashboard Chart", chart_name, "filters_json"))
+	return source_filters(parsed)
+
+
+def unrestricted() -> bool:
+	"""Administrator, a System Manager outside clinics, everyone on a site without clinics: they see
+	every clinic, so Marley's own count answers them exactly as upstream (PR #46 review M1)."""
+	from clinic_network import tenancy
+
+	return tenancy.access()[0] == tenancy.ALL
+
+
+def upstream_source(name: str, **kwargs):
+	return inspect.unwrap(frappe.get_attr(MARLEY_SOURCE.format(name)))(**kwargs)
 
 
 def _check_saved_chart(chart_name) -> None:
@@ -188,7 +220,7 @@ def passthrough_source(path: str):
 		return inspect.unwrap(frappe.get_attr(path))(
 			chart_name=chart_name or None,
 			chart=chart or None,
-			filters=source_filters(filters) or None,
+			filters=caller_filters(filters, chart_name) or None,
 			from_date=from_date or None,
 			to_date=to_date or None,
 			timespan=timespan or None,
@@ -230,9 +262,16 @@ def department_wise_patient_appointments(
 	"""Marley's source, counted from the Patient Appointments the caller may read: the ten Medical
 	Departments with the most appointments, by status."""
 	_check_saved_chart(chart_name)
+	if unrestricted():
+		return upstream_source(
+			"department_wise_patient_appointments", chart_name=chart_name, chart=chart, filters=filters
+		)
 	filters = source_filters(filters)
-	if isinstance(filters, dict):  # upstream sets both per department and per status
+	# upstream sets both per department and per status
+	if isinstance(filters, dict):
 		filters = {k: v for k, v in filters.items() if k not in ("department", "status")}
+	else:
+		filters = [f for f in filters if not _names_any(f, ("department", "status"))]
 	counts = {}
 	for row in frappe.get_list(
 		"Patient Appointment",
@@ -303,6 +342,10 @@ def service_unit_type_wise_admission_status(
 ):
 	"""Marley's source, counted from the Inpatient Records the caller may read."""
 	_check_saved_chart(chart_name)
+	if unrestricted():
+		return upstream_source(
+			"service_unit_type_wise_admission_status", chart_name=chart_name, chart=chart, filters=filters
+		)
 	company = source_company(filters) or frappe.db.get_single_value("Global Defaults", "default_company")
 	counts: dict[str, dict[str, int]] = {}
 	for row in frappe.get_list(
