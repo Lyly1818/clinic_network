@@ -838,3 +838,122 @@ class TestReviewFindings(RestoreCase):
 			crypto.tenancy.local_cache("clinic_data_keys").pop(self.r.company, None)
 			self.assertFalse(restore.key_check(self.r.company)["unwraps"])
 		crypto.tenancy.local_cache("clinic_data_keys").pop(self.r.company, None)
+
+
+class TestWave2IsolationReview(RestoreCase):
+	"""Wave 2 isolation review H3, restore half (spec 3.4, 3.5, 11; specs/010-restore). The database
+	compares `file_url` without case, accents or trailing spaces (utf8mb4_unicode_ci); the disk is
+	case-sensitive. A restored row whose URL the database holds equal to another clinic's stored file
+	is the setup for downloading that file (specs/028-private-file-case): refused as `FileCollision`,
+	and nothing is written, on disk or in the database."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.source = restore.extract(cls.r.company, f"class-h3-{frappe.generate_hash(length=6)}.zip")
+		cls.addClassCleanup(os.remove, restore.inbox_path(cls.source))
+
+	def setUp(self):
+		super().setUp()
+		key = frappe.generate_hash(length=8)
+		self.url = f"/private/files/scan-{key}.txt"  # what R's source restores
+		self.path = files.stored_path(self.url)
+		self.addCleanup(self.remove, self.path)
+
+	@staticmethod
+	def remove(path: str):
+		if os.path.lexists(path):
+			os.remove(path)
+
+	def store_for_s(self, url: str) -> str:
+		"""S stores a file under `url` (its row and its content on disk); returns its row's name."""
+		name = attach_file("Patient", self.s.patient, f"s-{frappe.generate_hash(length=8)}.txt", b"S's scan")
+		stored_at = stored(name)
+		target = files.stored_path(url)
+		self.addCleanup(self.remove, stored_at)
+		self.addCleanup(self.remove, target)
+		os.replace(stored_at, target)
+		# the URL of a file stored before the case guard of specs/028, or by another route
+		frappe.db.set_value("File", name, "file_url", url, update_modified=False)
+		return name
+
+	def with_scan(self, m, rec, c):
+		row = dict(rec["File"][0], name=f"restoretst{frappe.generate_hash(length=6)}", file_url=self.url)
+		row.update(attached_to_doctype="Patient", attached_to_name=self.r.patient, is_private=1)
+		row.update(file_name=os.path.basename(self.url), content_hash=None)
+		rec["File"].append(row)
+		c[f"files/{row['name']}/{os.path.basename(self.url)}"] = b"synthetic R scan"
+
+	def refused_writing_nothing(self, variant: str):
+		self.store_for_s(variant)
+		self.assertTrue(os.path.isfile(files.stored_path(variant)))
+		if os.path.lexists(self.path):
+			self.skipTest("the site's files folder is case-insensitive: the variant is the same file")
+		source = rewrite(self.source, self.with_scan)
+		before = self.fingerprints()
+		out = self.check(self.r, source)
+		self.assertRefused(out, "FileCollision")
+		self.assertGreaterEqual(out["report"]["files"]["collisions"], 1)
+		self.assertEqual(out["report"]["files"]["write"], 0)
+		with self.assertRaises(frappe.ValidationError):
+			restore.request_restore(out["log"])
+		self.nothing_inserted(before)
+		self.assertFalse(os.path.lexists(self.path))
+
+	def test_h3_a_case_variant_of_another_clinics_stored_file(self):
+		prefix, name = self.url.rsplit("/", 1)
+		self.refused_writing_nothing(f"{prefix}/{name[0].upper()}{name[1:]}")  # Scan-<key>.txt
+
+	def test_h3_a_trailing_space_variant_of_another_clinics_stored_file(self):
+		self.refused_writing_nothing(f"{self.url} ")
+
+	def test_h3_an_accented_variant_of_another_clinics_stored_file(self):
+		"""PR #51 review L2: the column's collation ignores accents too (`scán` for `scan`)."""
+		prefix, name = self.url.rsplit("/", 1)
+		self.refused_writing_nothing(f"{prefix}/scán{name[4:]}")
+
+	def test_h3_an_identical_file_already_on_disk_does_not_skip_the_check(self):
+		"""PR #51 review M1: the orphan of a deleted R row, with the same content, sits at the path;
+		reusing it would still insert a URL the database holds equal to S's."""
+		prefix, name = self.url.rsplit("/", 1)
+		variant = f"{prefix}/{name[0].upper()}{name[1:]}"
+		self.store_for_s(variant)
+		if os.path.lexists(self.path):
+			self.skipTest("the site's files folder is case-insensitive: the variant is the same file")
+		with open(self.path, "wb") as orphan:
+			orphan.write(b"synthetic R scan")
+		before = self.fingerprints()
+		out = self.check(self.r, rewrite(self.source, self.with_scan))
+		self.assertRefused(out, "FileCollision")
+		self.assertEqual(out["report"]["files"]["reuse"], 0)
+		self.nothing_inserted(before)
+
+	def test_h3_an_identical_file_already_on_disk_is_reused_without_a_variant(self):
+		"""The control for M1: same content at the same path, no other spelling, is reused."""
+		with open(self.path, "wb") as orphan:
+			orphan.write(b"synthetic R scan")
+		out = self.check(self.r, rewrite(self.source, self.with_scan))
+		self.assertEqual(out["status"], "Ready", out["report"])
+		self.assertEqual(out["report"]["files"]["reuse"], 1)
+
+	def test_h3_a_variant_stored_after_the_dry_run_is_refused_at_restore(self):
+		"""PR #51 review L1: the restore job checks again; a variant stored since the dry run makes
+		the plan differ, and nothing is written."""
+		out = self.check(self.r, rewrite(self.source, self.with_scan))
+		self.assertEqual(out["status"], "Ready", out["report"])
+		prefix, name = self.url.rsplit("/", 1)
+		self.store_for_s(f"{prefix}/{name[0].upper()}{name[1:]}")
+		if os.path.lexists(self.path):
+			self.skipTest("the site's files folder is case-insensitive: the variant is the same file")
+		before = self.fingerprints()
+		done = restore.restore_now(out["log"])
+		self.assertEqual(done["status"], "Refused")
+		self.assertEqual(frappe.db.get_value(LOG, out["log"], "error"), "ChangedSinceDryRun")
+		self.nothing_inserted(before)
+		self.assertFalse(os.path.lexists(self.path))
+
+	def test_h3_without_the_variant_the_same_source_writes_the_file(self):
+		"""The control: the refusal above comes from the variant alone."""
+		out = self.check(self.r, rewrite(self.source, self.with_scan))
+		self.assertEqual(out["status"], "Ready", out["report"])
+		self.assertEqual(out["report"]["files"]["write"], 1)

@@ -9,6 +9,8 @@ URL counts only when it names a direct child of the site's `private/files` or `p
 folder, resolved with `realpath`; and a stored file counts as used by another row only when that
 row names it by its canonical URL (all Frappe writes). What a save or delete of a File may do to
 these URLs is guarded by `clinic_network.file_guard` (specs/013-file-delete-guard).
+`usage_alike` is the exception: it also finds rows that name the file only as the database compares
+URLs (case, accents, trailing spaces), for the restore's collision check (review H3).
 """
 
 import hashlib
@@ -75,6 +77,25 @@ def usage(paths) -> dict[str, list[dict]]:
 				if (path := by_url.get(row[field])) is not None:
 					found[path][row["name"]] = row
 	return {path: list(rows.values()) for path, rows in found.items()}
+
+
+def usage_alike(path: str) -> list[dict]:
+	"""The File rows (name, company, `spelled_otherwise`) whose file_url or thumbnail_url the database
+	holds equal to a URL of `path`: exactly, or only as it compares them (case, accents, trailing
+	spaces; review H3). `spelled_otherwise` is true when a matching URL of the row isn't one of
+	`urls_for(path)` character for character. Unlike `usage`, such a row is kept: on a case-sensitive
+	disk it names another stored file, and a download of either URL finds both rows
+	(specs/028-private-file-case). The database's own answer, not an approximation of its collation.
+	Same caller rule as `usage`."""
+	urls = urls_for(path)
+	rows: dict[str, dict] = {}
+	for field in ("file_url", "thumbnail_url"):
+		for row in _query_urls(field, urls) if urls else []:
+			found = rows.setdefault(
+				row["name"], {"name": row["name"], "company": row["company"], "spelled_otherwise": False}
+			)
+			found["spelled_otherwise"] |= row[field] not in urls
+	return list(rows.values())
 
 
 def _query_urls(field: str, urls: list[str]) -> list[dict]:
