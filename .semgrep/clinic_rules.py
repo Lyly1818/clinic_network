@@ -122,3 +122,10 @@ def test_stand_in_not_whitelisted(patient):
 def whitelist_by_call(fn):
 	# ruleid: clinic-whitelist-in-tests
 	frappe.whitelist()(fn)
+
+
+def platform_action():
+	# ruleid: clinic-only-for-outside-tenancy
+	frappe.only_for(["Platform Admin"])
+	# ok: clinic-only-for-outside-tenancy
+	tenancy.only_platform(["Platform Admin"])

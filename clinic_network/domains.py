@@ -1121,7 +1121,7 @@ def notify_platform_admins(subject: str, doctype: str, name: str) -> None:
 	users = frappe.get_all(
 		"Has Role", filters={"role": "Platform Admin", "parenttype": "User"}, pluck="parent"
 	)
-	notify_users(users, subject, doctype, name)
+	notify_users(tenancy.platform_staff(users), subject, doctype, name)
 
 
 def _clinic_admins(company: str) -> list[str]:

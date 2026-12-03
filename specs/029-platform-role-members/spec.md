@@ -63,7 +63,24 @@ to purge starts). The same role check alone guarded `provisioning.retry`, `relea
   `resend_activation`, `release`, `domains.set_tls_status`).
 - **FR-003**: `support_access.SUPPORT_ROLE` is `tenancy.SUPPORT_ROLE` (one name for the role).
 
+## Independent review of PR #49 (`reviews/pr49-platform-role-members-review-512c9d1.md`)
+
+Approved; its Lows are fixed here:
+
+- **L1.** A member holding a platform role anyway is stopped at the six actions only, not
+  everywhere: platform alerts went to every Platform Admin role holder. `tenancy.platform_staff`
+  keeps only recipients acting as platform staff (access class `platform` or `all`);
+  `domains.notify_platform_admins` and the export failure alert use it. Other code that trusts the
+  role alone (`staff._platform_or_superuser`) refuses rather than discloses.
+- **L2.** A User rename-merge moves the old account's links without any validate hook. On a site
+  that hosts clinics, a clinic member's account is never merged (User `before_rename`,
+  `tenancy.refuse_member_merge`); deactivate it instead.
+- **L3.** Semgrep rule `clinic-only-for-outside-tenancy`: `frappe.only_for` only inside
+  `tenancy.only_platform`. `gdpr.notify_breach` uses `only_platform` instead of its deny-list.
+- **L4.** `plan.md` no longer describes a Platform Admin under a support grant (it can't hold one).
+
 ## Out of scope
 
 - A patch for members who already hold a platform role: none exist on any deployment yet (no clinic
-  is live); the second layer (FR-002) also stops them. See "Decisions" in the PR.
+  is live). The second layer (FR-002) stops them at the platform actions and L1's fix keeps
+  platform alerts from them; nothing else does. See "Decisions" in the PR.

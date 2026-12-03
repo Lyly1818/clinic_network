@@ -355,7 +355,9 @@ def _alert_platform(company: str, gave_up: bool = False) -> None:
 		"Has Role", fields=["parent"], filters={"role": PLATFORM_ADMIN, "parenttype": "User"}
 	).run(pluck=True)
 	admins = (
-		frappe.get_all("User", filters={"name": ["in", holders], "enabled": 1}, pluck="name")
+		tenancy.platform_staff(
+			frappe.get_all("User", filters={"name": ["in", holders], "enabled": 1}, pluck="name")
+		)
 		if holders
 		else []
 	)

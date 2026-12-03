@@ -578,8 +578,7 @@ def _refuse_clinic_names(doc) -> None:
 def notify_breach(incident: str) -> list[str]:
 	"""Platform: give each listed clinic not yet told its own Breach Record, and tell its admins.
 	Each clinic sees only its own record. Returns the Breach Records made now."""
-	if not (set(frappe.get_roles()) & PLATFORM_ROLES) or tenancy.access()[0] == tenancy.CLINIC:
-		frappe.throw(_("Only the platform notifies clinics of a breach."), frappe.PermissionError)
+	tenancy.only_platform(PLATFORM_ROLES)  # access class too, not a deny-list (PR #49 review L3)
 	if not isinstance(incident, str) or not frappe.db.exists(INCIDENT, incident):
 		frappe.throw(_("Breach incident not found."), frappe.PermissionError)
 	frappe.db.get_value(INCIDENT, incident, "name", for_update=True)

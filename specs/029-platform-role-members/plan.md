@@ -15,8 +15,8 @@ Two layers, both in `tenancy.py`, the module that owns membership and access cla
    hooks treat as a clinic's. All six `only_for` calls in the app move to it; a test fails if one
    of them goes back to bare `only_for`.
 
-A Platform Admin acting on a clinic's address under a support grant has access class `clinic`
-there, so platform actions are refused on that address; they stay available on the platform host.
+A Platform Admin can't hold a support grant (`support_access.eligible_support_user`) and is kept
+off clinic hosts (`tenancy._refusal`), so platform actions are reached from the platform host only.
 
 ## Files
 

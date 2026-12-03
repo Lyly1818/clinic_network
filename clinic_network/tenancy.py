@@ -260,6 +260,25 @@ def only_platform(roles) -> None:
 		frappe.throw(_("This action is for platform staff."), frappe.PermissionError)
 
 
+def platform_staff(users) -> list[str]:
+	"""Of these users, the ones acting as platform staff (access class `platform` or `all`). A role
+	alone isn't enough: a clinic member who holds a platform role anyway (a row left from before
+	the guards, or written past them) mustn't receive alerts that name other clinics (PR #49
+	review L1)."""
+	return [u for u in users if access(u)[0] in (PLATFORM, ALL)]
+
+
+def refuse_member_merge(doc, method=None, old=None, new=None, merge=False):
+	"""User before_rename. A merge moves the old account's links (User Permissions, Patient.user_id)
+	onto the other one without running any validate hook, so it could make a platform account a
+	clinic member while it keeps its role, or a member of two clinics (PR #49 review L2). On a
+	site that hosts clinics, a clinic member's account is never merged; deactivate it instead."""
+	if not merge or not clinic_companies():
+		return
+	if user_clinics(old or doc.name) or (new and user_clinics(new)):
+		frappe.throw(_("A clinic member's account can't be merged with another account."))
+
+
 def check_agent_callback():
 	"""Frappe Flow's daemon calls back (as Guest, authenticated by a shared secret) to run each tool
 	of a run as the session's owner, so no request check sees those calls. Refuse the callback for

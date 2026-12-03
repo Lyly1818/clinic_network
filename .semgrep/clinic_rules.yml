@@ -64,6 +64,19 @@ rules:
       - pattern: frappe.whitelist(...)($FN)
       - pattern: whitelist(...)($FN)
 
+  - id: clinic-only-for-outside-tenancy
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A platform action checks the access class too: use clinic_network.tenancy.only_platform(roles).
+      frappe.only_for checks roles alone, and a clinic member given a platform role would pass it
+      (wave 2 isolation review M1; PR #49 review L3).
+    paths:
+      exclude: ["**/tests/**", "**/test_*.py", "**/tenancy.py"]
+    pattern-either:
+      - pattern: frappe.only_for(...)
+      - pattern: only_for(...)
+
   - id: clinic-network-names-mental-health
     languages: [generic]
     severity: ERROR

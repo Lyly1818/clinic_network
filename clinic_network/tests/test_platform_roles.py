@@ -118,3 +118,37 @@ class TestPlatformActionsNeedPlatformAccess(IntegrationTestCase):
 				source = inspect.getsource(inspect.unwrap(fn))
 				self.assertIn("tenancy.only_platform(", source)
 				self.assertNotIn("frappe.only_for(", source)
+
+
+class TestReviewLows(IntegrationTestCase):
+	"""PR #49 review L1 (alerts naming other clinics) and L2 (User merge)."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.f = make_two_clinics()
+
+	def test_a_member_holding_a_platform_role_gets_no_platform_alert(self):
+		from clinic_network import domains
+
+		frappe.db.savepoint("l1_platform_alert")
+		try:
+			give_role_past_guards(self.f.A.staff, "Platform Admin")
+			subject = f"synthetic alert {frappe.generate_hash(length=6)}"
+			domains.notify_platform_admins(subject, "Company", self.f.B.company)
+			sent_to = frappe.get_all("Notification Log", filters={"subject": subject}, pluck="for_user")
+			self.assertNotIn(self.f.A.staff, sent_to)
+		finally:
+			frappe.db.rollback(save_point="l1_platform_alert")
+			frappe.clear_cache(user=self.f.A.staff)
+			tenancy.clear_membership_cache()
+
+	def test_platform_staff_still_get_them(self):
+		self.assertEqual(tenancy.platform_staff([self.f.platform, self.f.A.staff]), [self.f.platform])
+
+	def test_a_clinic_members_account_is_never_merged(self):
+		for old, new in ((self.f.A.staff, self.f.platform), (self.f.platform, self.f.A.staff)):
+			with self.subTest(old=old, new=new), self.assertRaises(frappe.ValidationError):
+				frappe.rename_doc("User", old, new, merge=True)
+		self.assertEqual(tenancy.user_clinics(self.f.A.staff), {self.f.A.company})
+		self.assertFalse(tenancy.user_clinics(self.f.platform))

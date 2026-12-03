@@ -27,5 +27,8 @@ doc_events = {
 	"Patient": {"validate": "clinic_network.tenancy.validate_patient_portal_user", **_MEMBERSHIP_CHANGED},
 	"Company": {"before_rename": "clinic_network.tenancy.refuse_clinic_company_rename"},
 	"Clinic Account": dict(_MEMBERSHIP_CHANGED),
-	"User": {"validate": "clinic_network.tenancy.validate_user_roles"},
+	"User": {
+		"validate": "clinic_network.tenancy.validate_user_roles",
+		"before_rename": "clinic_network.tenancy.refuse_member_merge",
+	},
 }
