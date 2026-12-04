@@ -587,6 +587,22 @@ class TestRequestGate(SuspensionCase):
 		self.assertEqual(self.gate(self.s.staff, "/api/resource/Patient"), "refused")
 		self.assertEqual(self.gate(self.s.staff, "/desk", method="POST"), "refused")
 
+	def test_sending_auto_emailed_statements_needs_write(self):
+		"""ERPNext's send_auto_email is a whitelisted POST that queues mail, adds a Comment and moves the
+		statement's date with db.set_value (through send_emails). Called directly it runs in no job, so
+		the scheduler-only hiding doesn't apply (PR #50 post-merge review L1)."""
+		path = (
+			"/api/method/erpnext.accounts.doctype.process_statement_of_accounts."
+			"process_statement_of_accounts.send_auto_email"
+		)
+		for status, allowed in self.each_status():
+			outcome = self.gate(self.s.staff, path, method="POST")
+			if "sign_in" not in allowed:
+				expected = "signed out"
+			else:
+				expected = "ok" if "write" in allowed else "refused"
+			self.assertEqual(outcome, expected, status)
+
 	def test_others_pass_the_gate(self):
 		put_in(self.s.company, "Archived")
 		for user in (self.f.A.staff, self.f.platform, "Administrator", "Guest"):

@@ -173,5 +173,6 @@ platform users and anyone on the platform address get `None`.
   billing cycle earlier (ERPNext's `can_generate_new_invoice`); after a longer gap the period
   restarts from that day. A statement is simply not sent while the clinic can't `write`: in
   ERPNext's `send_auto_email` job, recognised behind Frappe's `run_scheduled_job` wrapper by its
-  Scheduled Job Type (`suspension.job_method`). Called outside a job (a POST, `bench execute`),
-  it isn't restricted.
+  Scheduled Job Type (`suspension.job_method`). A member's POST to it needs `write`
+  at the request gate (`WRITES_WITHOUT_HOOKS`); platform staff calling it outside a job are not
+  restricted.
