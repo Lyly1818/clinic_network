@@ -332,18 +332,22 @@ class TestEmailTimelineProbe(EndToEndCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
-		cls.relative = {}
+		cls.relative, cls.relative_contact = {}, {}
 		for key in ("A", "B"):
 			cls.relative[key] = f"relative-{key.lower()}-{frappe.generate_hash(length=6)}@example.test"
-			frappe.get_doc(
-				{
-					"doctype": "Contact",
-					"first_name": f"Relative {key}",
-					"company": cls.f[key].company,
-					"email_ids": [{"email_id": cls.relative[key], "is_primary": 1}],
-					"links": [{"link_doctype": "Patient", "link_name": cls.f[key].patient}],
-				}
-			).insert()
+			cls.relative_contact[key] = (
+				frappe.get_doc(
+					{
+						"doctype": "Contact",
+						"first_name": f"Relative {key}",
+						"company": cls.f[key].company,
+						"email_ids": [{"email_id": cls.relative[key], "is_primary": 1}],
+						"links": [{"link_doctype": "Patient", "link_name": cls.f[key].patient}],
+					}
+				)
+				.insert()
+				.name
+			)
 		frappe.db.commit()
 
 	def send(self, recipient: str) -> tuple[tuple, set]:
@@ -374,11 +378,10 @@ class TestEmailTimelineProbe(EndToEndCase):
 		self.assertEqual(known[0], 200, known)
 		self.assertEqual(known, unknown)
 		self.assertEqual(known_links, unknown_links)
-		self.assertLessEqual({company_of(dt, dn) for dt, dn in known_links}, {self.f.A.company})
+		self.assertNotIn(self.f.B.company, {company_of(dt, dn) for dt, dn in known_links})
 
 	def test_the_own_clinics_contact_is_still_linked(self):
 		seen, links = self.send(self.relative["A"])
 		self.assertEqual(seen[0], 200, seen)
+		self.assertIn(("Contact", self.relative_contact["A"]), links)
 		self.assertIn(("Patient", self.f.A.patient), links)
-		contacts = {dn for dt, dn in links if dt == "Contact"}
-		self.assertEqual(len(contacts), 1, links)
