@@ -72,6 +72,8 @@ WRITES_WITHOUT_HOOKS = frozenset(
 		"erpnext.accounts.doctype.process_payment_reconciliation.process_payment_reconciliation.trigger_job_for_doc",
 		"erpnext.accounts.doctype.process_period_closing_voucher.process_period_closing_voucher.schedule_next_date",
 		"erpnext.accounts.doctype.process_statement_of_accounts.process_statement_of_accounts.send_emails",
+		# calls send_emails(from_scheduler=True) for every auto-email statement (PR #50 post-merge L1)
+		"erpnext.accounts.doctype.process_statement_of_accounts.process_statement_of_accounts.send_auto_email",
 		"erpnext.accounts.doctype.repost_payment_ledger.repost_payment_ledger.start_payment_ledger_repost",
 		"erpnext.accounts.doctype.sales_invoice.sales_invoice.get_loyalty_programs",
 		"erpnext.accounts.utils.update_cost_center",

@@ -59,6 +59,11 @@ never restricts. Two upstream features create documents from it on a clinic's be
   (`scheduled_job_type`; upstream marks `job_type` "not actually used, kept for logging"). This
   covers the daily run, a System Manager's "Execute" on the Scheduled Job Type and
   `bench trigger-scheduler-event`, which all go through `ScheduledJobType.enqueue`.
+- A member's direct call (PR #50 post-merge review L1): `send_auto_email` is a whitelisted POST
+  that writes through `send_emails` (queued mail, a Comment, `db.set_value` of the next date) and
+  runs in no job, so the hiding above doesn't apply. It is in `WRITES_WITHOUT_HOOKS`, so the
+  request gate needs `write`: a member of a Suspended or Cancelled clinic is refused at the
+  request, not only by the Comment insert failing.
 
 ## Tests (`tests/test_suspension_recurring.py`, clinic S of the suspension harness)
 
@@ -71,6 +76,8 @@ never restricts. Two upstream features create documents from it on a clinic's be
   `execute_job` (only the queue, the commits and the mail are faked), and must log Complete.
   The first version of this test set `frappe.local.job.method` by hand to `send_auto_email`, a
   value the worker never sets, so it passed while production failed.
+- `tests/test_suspension.py` (`TestRequestGate`): a member's POST to `send_auto_email` passes the
+  request gate only in statuses that allow `write` (refused while Suspended or Cancelled).
 - `tests/test_extended_classes.py`: every `extend_doctype_class` override of a whitelisted
   upstream method is whitelisted.
 
@@ -87,9 +94,7 @@ never restricts. Two upstream features create documents from it on a clinic's be
   new period. Fixing it needs a billing policy (which missed periods to invoice on
   reactivation, and whether periods spent Suspended are billed) and a reactivation hook; a
   person decides the policy first.
-- `send_auto_email` called directly (a POST to the whitelisted method, `bench execute`) runs
-  in no job, so nothing is hidden. A Suspended member's POST fails today only because the
-  "Emails sent on" Comment is refused (PR #50 post-merge review L1: add `send_auto_email` to
-  `WRITES_WITHOUT_HOOKS`).
+- `send_auto_email` run outside a job by platform staff (`bench execute`, or a System
+  Manager's POST) sends every clinic's statements: platform staff are access class `all`.
 - Auto Repeat "Notify by Email" for an existing, already-created document is not affected (it is
   sent only from `create_documents`, which is skipped).
