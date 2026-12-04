@@ -24,7 +24,10 @@
   "not_required_reason",
   "people_notified_on",
   "actions_section",
-  "actions"
+  "actions",
+  "consequences",
+  "recommendations",
+  "unauthorised_party"
  ],
  "fields": [
   {
@@ -159,10 +162,28 @@
    "fieldname": "actions",
    "fieldtype": "Text",
    "label": "Actions Taken"
+  },
+  {
+   "fieldname": "consequences",
+   "fieldtype": "Text",
+   "label": "Possible Consequences",
+   "description": "For the people affected."
+  },
+  {
+   "fieldname": "recommendations",
+   "fieldtype": "Text",
+   "label": "Recommendations",
+   "description": "What the people affected should do."
+  },
+  {
+   "fieldname": "unauthorised_party",
+   "fieldtype": "Small Text",
+   "label": "Unauthorised Party",
+   "description": "Who got the data, if known."
   }
  ],
  "links": [],
- "modified": "2026-12-01 18:00:00.000000",
+ "modified": "2026-12-03 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Breach Record",

@@ -1,0 +1,135 @@
+{
+ "actions": [],
+ "creation": "2026-12-03 12:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "country",
+  "law_name",
+  "regulator_name",
+  "regulator_contact",
+  "authority_notice_hours",
+  "column_break_1",
+  "currency",
+  "time_zone",
+  "minor_age",
+  "consent_template_set",
+  "retention_section",
+  "retention_defaults"
+ ],
+ "fields": [
+  {
+   "fieldname": "country",
+   "fieldtype": "Link",
+   "label": "Country",
+   "options": "Country",
+   "reqd": 1,
+   "unique": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "law_name",
+   "fieldtype": "Data",
+   "label": "Law",
+   "reqd": 1,
+   "in_list_view": 1,
+   "description": "The data protection law, as named in notices (e.g. POPIA, GDPR)."
+  },
+  {
+   "fieldname": "regulator_name",
+   "fieldtype": "Data",
+   "label": "Regulator",
+   "reqd": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "regulator_contact",
+   "fieldtype": "Small Text",
+   "label": "How to Notify the Regulator",
+   "description": "Shown in the breach notice. Set after the country review."
+  },
+  {
+   "fieldname": "authority_notice_hours",
+   "fieldtype": "Int",
+   "label": "Hours to Notify the Regulator",
+   "reqd": 1,
+   "default": "72",
+   "description": "From when the clinic became aware of a breach. An internal deadline where the law sets none."
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "currency",
+   "fieldtype": "Link",
+   "label": "Currency",
+   "options": "Currency",
+   "reqd": 1
+  },
+  {
+   "fieldname": "time_zone",
+   "fieldtype": "Data",
+   "label": "Time Zone",
+   "reqd": 1,
+   "description": "An IANA time zone, e.g. Africa/Johannesburg."
+  },
+  {
+   "fieldname": "minor_age",
+   "fieldtype": "Int",
+   "label": "Minor Age",
+   "default": "18",
+   "description": "Under this age, a guardian consents."
+  },
+  {
+   "fieldname": "consent_template_set",
+   "fieldtype": "Data",
+   "label": "Consent Template Set",
+   "description": "The code clinical apps use to pick their consent wording for the country."
+  },
+  {
+   "fieldname": "retention_section",
+   "fieldtype": "Section Break",
+   "label": "Retention Defaults",
+   "description": "New clinics in this country get a Retention Rule for each row. A row here wins over an app's default for the same DocType."
+  },
+  {
+   "fieldname": "retention_defaults",
+   "fieldtype": "Table",
+   "label": "Retention Defaults",
+   "options": "Clinic Country Retention Default"
+  }
+ ],
+ "links": [],
+ "modified": "2026-12-03 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Clinic Country Profile",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "Platform Admin",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "report": 1,
+   "print": 1,
+   "export": 1
+  },
+  {
+   "role": "System Manager",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "report": 1,
+   "export": 1
+  }
+ ],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "autoname": "field:country",
+ "naming_rule": "By fieldname",
+ "track_changes": 1,
+ "title_field": "country"
+}
