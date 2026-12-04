@@ -1,0 +1,153 @@
+{
+ "actions": [],
+ "allow_bulk_edit": 1,
+ "allow_rename": 1,
+ "creation": "2026-12-05 04:32:58.334527",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "plan_code",
+  "label",
+  "monthly_price",
+  "currency",
+  "subscription_plan",
+  "gateway",
+  "column_break_sale",
+  "on_sale",
+  "is_default_for_signup",
+  "trial_days",
+  "features_section",
+  "directory_profile",
+  "booking_page",
+  "messaging",
+  "reminders",
+  "checkins",
+  "clinical_records"
+ ],
+ "fields": [
+  {
+   "fieldname": "plan_code",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Plan",
+   "options": "Profile\nPractice\nClinic",
+   "reqd": 1
+  },
+  {
+   "fieldname": "label",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Label",
+   "reqd": 1
+  },
+  {
+   "fieldname": "monthly_price",
+   "fieldtype": "Currency",
+   "in_list_view": 1,
+   "label": "Monthly Price",
+   "options": "currency"
+  },
+  {
+   "fieldname": "currency",
+   "fieldtype": "Link",
+   "label": "Currency",
+   "options": "Currency"
+  },
+  {
+   "fieldname": "subscription_plan",
+   "fieldtype": "Link",
+   "label": "Subscription Plan",
+   "options": "Subscription Plan",
+   "read_only": 1
+  },
+  {
+   "description": "For new clinics on this plan; existing clinics keep their own.",
+   "fieldname": "gateway",
+   "fieldtype": "Select",
+   "label": "Gateway",
+   "options": "Test"
+  },
+  {
+   "fieldname": "column_break_sale",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "0",
+   "description": "Offered at signup and when changing plan. An off-sale plan keeps its current clinics.",
+   "fieldname": "on_sale",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "On Sale"
+  },
+  {
+   "default": "0",
+   "fieldname": "is_default_for_signup",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "Default for Signup"
+  },
+  {
+   "description": "Days in Trial after signup; 0 means Active at once.",
+   "fieldname": "trial_days",
+   "fieldtype": "Int",
+   "label": "Trial Days"
+  },
+  {
+   "fieldname": "features_section",
+   "fieldtype": "Section Break",
+   "label": "Features"
+  },
+  {
+   "default": "0",
+   "fieldname": "directory_profile",
+   "fieldtype": "Check",
+   "label": "Directory Profile"
+  },
+  {
+   "default": "0",
+   "fieldname": "booking_page",
+   "fieldtype": "Check",
+   "label": "Booking Page"
+  },
+  {
+   "default": "0",
+   "fieldname": "messaging",
+   "fieldtype": "Check",
+   "label": "Messaging"
+  },
+  {
+   "default": "0",
+   "fieldname": "reminders",
+   "fieldtype": "Check",
+   "label": "Reminders"
+  },
+  {
+   "default": "0",
+   "fieldname": "checkins",
+   "fieldtype": "Check",
+   "label": "Checkins"
+  },
+  {
+   "default": "0",
+   "fieldname": "clinical_records",
+   "fieldtype": "Check",
+   "label": "Clinical Records"
+  }
+ ],
+ "grid_page_length": 50,
+ "index_web_pages_for_search": 1,
+ "istable": 1,
+ "link_display_mode": "Search",
+ "links": [],
+ "modified": "2026-12-05 04:32:58.334527",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Clinic Billing Plan",
+ "owner": "Administrator",
+ "permissions": [],
+ "row_format": "Dynamic",
+ "rows_threshold_for_grid_search": 20,
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}

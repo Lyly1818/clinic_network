@@ -35,6 +35,7 @@ class TestPublicInterface(IntegrationTestCase):
 					"current_clinic",
 					"decrypt",
 					"encrypt",
+					"has_feature",  # v1.1, ADR-005
 					"log_access",
 					"registered_modules",
 					"same_clinic_has_permission",

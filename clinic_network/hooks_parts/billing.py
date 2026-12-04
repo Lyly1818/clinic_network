@@ -14,3 +14,7 @@ doc_events = {
 }
 
 scheduler_events = {"daily": ["clinic_network.billing.daily"]}
+
+# The plan rows (A1a; specs/034-solo-plans): Profile, Practice and Clinic, never changed once there.
+after_install = "clinic_network.billing.ensure_plans_seeded"
+after_migrate = "clinic_network.billing.ensure_plans_seeded"

@@ -1,7 +1,7 @@
 {
  "actions": [],
  "autoname": "field:company",
- "creation": "2026-11-28 12:00:00.000000",
+ "creation": "2026-11-28 12:00:00",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -14,6 +14,11 @@
   "information_officer",
   "created_on",
   "wrapped_data_key",
+  "plan_section",
+  "plan_code",
+  "column_break_plan",
+  "pending_plan_code",
+  "plan_changes_on",
   "lifecycle_section",
   "status_since",
   "trial_ends_on",
@@ -32,32 +37,32 @@
   {
    "fieldname": "clinic_name",
    "fieldtype": "Data",
+   "in_list_view": 1,
    "label": "Clinic Name",
-   "reqd": 1,
-   "in_list_view": 1
+   "reqd": 1
   },
   {
    "fieldname": "company",
    "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
    "label": "Company",
    "options": "Company",
    "reqd": 1,
-   "unique": 1,
    "set_only_once": 1,
-   "in_list_view": 1,
-   "in_standard_filter": 1
+   "unique": 1
   },
   {
+   "default": "Trial",
+   "description": "Changed only through the lifecycle (Change Status button).",
    "fieldname": "status",
    "fieldtype": "Select",
-   "label": "Status",
-   "default": "Trial",
-   "options": "Trial\nActive\nPast due\nSuspended\nCancelled\nArchived",
    "in_list_view": 1,
    "in_standard_filter": 1,
-   "read_only": 1,
+   "label": "Status",
    "no_copy": 1,
-   "description": "Changed only through the lifecycle (Change Status button)."
+   "options": "Trial\nActive\nPast due\nSuspended\nCancelled\nArchived",
+   "read_only": 1
   },
   {
    "fieldname": "column_break_1",
@@ -76,29 +81,29 @@
    "options": "User"
   },
   {
+   "description": "Named by the clinic's admin, one of its staff. While empty, the primary contact acts as Information Officer.",
    "fieldname": "information_officer",
    "fieldtype": "Link",
    "label": "Information Officer",
-   "options": "User",
-   "description": "Named by the clinic's admin, one of its staff. While empty, the primary contact acts as Information Officer."
+   "options": "User"
   },
   {
+   "default": "Now",
    "fieldname": "created_on",
    "fieldtype": "Datetime",
    "label": "Created On",
-   "default": "Now",
    "read_only": 1
   },
   {
    "fieldname": "wrapped_data_key",
    "fieldtype": "Small Text",
-   "label": "Wrapped Data Key",
    "hidden": 1,
+   "label": "Wrapped Data Key",
    "no_copy": 1,
-   "print_hide": 1,
-   "report_hide": 1,
    "permlevel": 1,
-   "read_only": 1
+   "print_hide": 1,
+   "read_only": 1,
+   "report_hide": 1
   },
   {
    "fieldname": "lifecycle_section",
@@ -109,98 +114,129 @@
    "fieldname": "status_since",
    "fieldtype": "Datetime",
    "label": "Status Since",
-   "read_only": 1,
-   "no_copy": 1
+   "no_copy": 1,
+   "read_only": 1
   },
   {
+   "depends_on": "trial_ends_on",
    "fieldname": "trial_ends_on",
    "fieldtype": "Date",
    "label": "Trial Ends On",
-   "read_only": 1,
    "no_copy": 1,
-   "depends_on": "trial_ends_on"
+   "read_only": 1
   },
   {
+   "depends_on": "past_due_since",
    "fieldname": "past_due_since",
    "fieldtype": "Date",
    "label": "Past Due Since",
-   "read_only": 1,
    "no_copy": 1,
-   "depends_on": "past_due_since"
+   "read_only": 1
   },
   {
+   "depends_on": "grace_ends_on",
+   "description": "End of the grace period: the clinic is suspended on this day if it still hasn't paid.",
    "fieldname": "grace_ends_on",
    "fieldtype": "Date",
    "label": "Suspension Due On",
-   "read_only": 1,
    "no_copy": 1,
-   "depends_on": "grace_ends_on",
-   "description": "End of the grace period: the clinic is suspended on this day if it still hasn't paid."
+   "read_only": 1
   },
   {
+   "depends_on": "suspended_on",
    "fieldname": "suspended_on",
    "fieldtype": "Date",
    "label": "Suspended On",
-   "read_only": 1,
    "no_copy": 1,
-   "depends_on": "suspended_on"
+   "read_only": 1
   },
   {
    "fieldname": "column_break_lifecycle",
    "fieldtype": "Column Break"
   },
   {
+   "depends_on": "cancelled_on",
    "fieldname": "cancelled_on",
    "fieldtype": "Date",
    "label": "Cancelled On",
-   "read_only": 1,
    "no_copy": 1,
-   "depends_on": "cancelled_on"
+   "read_only": 1
   },
   {
+   "depends_on": "purge_due_on",
+   "description": "The clinic can export until the day before; only ever postponed.",
    "fieldname": "purge_due_on",
    "fieldtype": "Date",
    "label": "Purge Due On",
-   "read_only": 1,
    "no_copy": 1,
-   "depends_on": "purge_due_on",
-   "description": "The clinic can export until the day before; only ever postponed."
+   "read_only": 1
   },
   {
+   "depends_on": "purge_notice_30_on",
    "fieldname": "purge_notice_30_on",
    "fieldtype": "Date",
    "label": "30-Day Purge Notice On",
-   "read_only": 1,
    "no_copy": 1,
-   "depends_on": "purge_notice_30_on"
+   "read_only": 1
   },
   {
+   "depends_on": "purge_notice_7_on",
    "fieldname": "purge_notice_7_on",
    "fieldtype": "Date",
    "label": "7-Day Purge Notice On",
-   "read_only": 1,
    "no_copy": 1,
-   "depends_on": "purge_notice_7_on"
+   "read_only": 1
   },
   {
+   "depends_on": "archived_on",
    "fieldname": "archived_on",
    "fieldtype": "Date",
    "label": "Archived On",
-   "read_only": 1,
    "no_copy": 1,
-   "depends_on": "archived_on"
+   "read_only": 1
   },
   {
+   "depends_on": "purged_on",
    "fieldname": "purged_on",
    "fieldtype": "Date",
    "label": "Purged On",
-   "read_only": 1,
    "no_copy": 1,
-   "depends_on": "purged_on"
+   "read_only": 1
+  },
+  {
+   "fieldname": "plan_section",
+   "fieldtype": "Section Break",
+   "label": "Plan"
+  },
+  {
+   "fieldname": "plan_code",
+   "fieldtype": "Select",
+   "in_standard_filter": 1,
+   "label": "Plan",
+   "options": "\nProfile\nPractice\nClinic",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_plan",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "pending_plan_code",
+   "fieldtype": "Select",
+   "label": "Pending Plan",
+   "options": "\nProfile\nPractice\nClinic",
+   "read_only": 1
+  },
+  {
+   "fieldname": "plan_changes_on",
+   "fieldtype": "Date",
+   "label": "Plan Changes On",
+   "read_only": 1
   }
  ],
+ "link_display_mode": "Search",
  "links": [],
- "modified": "2026-12-03 12:00:00.000000",
+ "modified": "2026-12-05 04:32:58.852545",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Account",
@@ -208,26 +244,27 @@
  "owner": "Administrator",
  "permissions": [
   {
-   "role": "System Manager",
    "create": 1,
-   "write": 1,
-   "read": 1,
-   "report": 1,
+   "email": 1,
    "export": 1,
    "print": 1,
-   "email": 1
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "write": 1
   },
   {
-   "role": "Platform Admin",
    "create": 1,
-   "write": 1,
-   "read": 1,
-   "report": 1,
+   "email": 1,
    "export": 1,
    "print": 1,
-   "email": 1
+   "read": 1,
+   "report": 1,
+   "role": "Platform Admin",
+   "write": 1
   }
  ],
+ "row_format": "Dynamic",
  "sort_field": "modified",
  "sort_order": "DESC",
  "states": [],

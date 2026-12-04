@@ -13,11 +13,15 @@ class ClinicBillingSettings(Document):
 	(specs/004-billing data-model.md). The webhook secret lives in site config, not here."""
 
 	def validate(self):
-		if flt(self.monthly_price) <= 0:
+		from clinic_network.billing import plans
+
+		# Before the plan rows (A1a), the one price; afterwards each row has its own.
+		if not self.get("plans") and flt(self.monthly_price) <= 0:
 			frappe.throw(_("The monthly price must be above zero."))
 		if not 30 <= cint(self.webhook_tolerance) <= 3600:
 			frappe.throw(_("The webhook tolerance must be between 30 and 3600 seconds."))
 		self.validate_currency()
+		plans.validate_settings(self)
 		if self.platform_company:
 			self.validate_platform_company()
 		if self.enabled:
@@ -67,7 +71,9 @@ class ClinicBillingSettings(Document):
 			frappe.throw(_("The Test gateway is for developer and staging sites only."))
 
 	def on_update(self):
-		if self.enabled and self.platform_company:
-			from clinic_network import billing
+		from clinic_network import billing
+		from clinic_network.billing import plans
 
-			billing.ensure_plan(self)
+		if self.enabled and self.platform_company:
+			billing.ensure_plans(self)
+		plans.clear_feature_cache()

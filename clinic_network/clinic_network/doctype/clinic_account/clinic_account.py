@@ -6,6 +6,7 @@ from frappe import _
 from frappe.model.document import Document
 
 from clinic_network import crypto, lifecycle
+from clinic_network.billing import plans
 
 
 class ClinicAccount(Document):
@@ -17,11 +18,16 @@ class ClinicAccount(Document):
 		self.set_onload("allowed_next", lifecycle.allowed_next(self.status) if self.status else ())
 
 	def validate(self):
+		# the plan fields change only through billing (A1a), before the lifecycle reads the plan's trial
+		plans.guard_account(self)
 		# status and lifecycle dates change only through clinic_network.lifecycle (spec 3.6)
 		lifecycle.guard(self)
 
 	def after_insert(self):
 		lifecycle.record_creation(self)
+
+	def on_update(self):
+		plans.clear_feature_cache()
 
 	def db_set(self, fieldname, value=None, *args, **kwargs):
 		# db_set skips validate (and so lifecycle.guard); lifecycle.py itself never calls it
@@ -31,6 +37,7 @@ class ClinicAccount(Document):
 				_("A clinic's status and lifecycle dates change only through the lifecycle (Change Status)."),
 				frappe.PermissionError,
 			)
+		plans.refuse_db_set(self, fields)
 		return super().db_set(fieldname, value, *args, **kwargs)
 
 	def on_trash(self):
