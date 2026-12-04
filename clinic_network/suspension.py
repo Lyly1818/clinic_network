@@ -652,11 +652,14 @@ class ClinicAutoRepeatMixin:
 
 class ClinicSubscriptionMixin:
 	"""Subscription (extend_doctype_class): no invoices, period changes or status changes for a
-	clinic that can't `write`."""
+	clinic that can't `write`. Its clinic is the company ERPNext invoices under: its own, else the
+	default company (create_invoice; PR #50 post-merge review L2)."""
 
 	@frappe.whitelist()  # as upstream: the form's "Fetch Subscription Updates" (PR #50 review M2)
 	def process(self, posting_date: str | datetime.date | None = None) -> bool:  # upstream's hint
-		if not recurring_allowed(self.get("company")):
+		import erpnext
+
+		if not recurring_allowed(self.get("company") or erpnext.get_default_company()):
 			return False
 		return super().process(posting_date)
 
