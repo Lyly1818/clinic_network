@@ -1010,7 +1010,11 @@ class TestReadOnly(SupportAccessCase):
 			self.assertEqual(email.status_code, 403, email.data)
 		self.assertEqual(len(queued), 7, queued)  # each attempt is in the clinic's audit trail
 		frappe.db.commit()
-		self.assertFalse(frappe.db.exists("Communication", {"reference_name": name, "subject": "Synthetic"}))
+		self.assertFalse(
+			frappe.db.exists(
+				"Communication", {"reference_name": name, "subject": "Synthetic", "owner": self.support}
+			)
+		)
 
 	def test_the_support_user_still_signs_in_and_ends_their_grant(self):
 		cookie = self.session(self.support, SUBDOMAIN["A"])  # the sign-in writes the session

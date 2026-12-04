@@ -332,6 +332,10 @@ class TestEmailTimelineProbe(EndToEndCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
+		# Its own subject, and everything removed in tearDownClass: the requests commit on their own
+		# connection, and other classes look for Communications on the same fixture Patient.
+		cls.subject = f"Timeline probe {frappe.generate_hash(length=8)}"
+		cls.sent = []
 		cls.relative, cls.relative_contact = {}, {}
 		for key in ("A", "B"):
 			cls.relative[key] = f"relative-{key.lower()}-{frappe.generate_hash(length=6)}@example.test"
@@ -350,6 +354,19 @@ class TestEmailTimelineProbe(EndToEndCase):
 			)
 		frappe.db.commit()
 
+	@classmethod
+	def tearDownClass(cls):
+		communications = frappe.get_all("Communication", filters={"subject": cls.subject}, pluck="name")
+		for name in set(communications) | set(cls.sent):
+			frappe.db.delete("Communication Link", {"parent": name})
+			frappe.db.delete("Communication", {"name": name})
+		for name in cls.relative_contact.values():
+			for child in ("Contact Email", "Contact Phone", "Dynamic Link"):
+				frappe.db.delete(child, {"parenttype": "Contact", "parent": name})
+			frappe.db.delete("Contact", {"name": name})
+		frappe.db.commit()
+		super().tearDownClass()
+
 	def send(self, recipient: str) -> tuple[tuple, set]:
 		"""(what the caller sees, (doctype, name) of each timeline link stored)."""
 		auth = {"Authorization": f"token {self.api_key}:{self.api_secret}"}
@@ -357,7 +374,7 @@ class TestEmailTimelineProbe(EndToEndCase):
 			"doctype": "Patient",
 			"name": self.f.A.patient,
 			"recipients": recipient,
-			"subject": "Synthetic",
+			"subject": self.subject,
 			"content": "Synthetic",
 			"send_email": 0,
 		}
@@ -366,6 +383,8 @@ class TestEmailTimelineProbe(EndToEndCase):
 		)
 		seen = outcome(response)
 		name = ((response.json or {}).get("message") or {}).get("name")
+		if name:
+			self.sent.append(name)
 		frappe.db.commit()
 		links = frappe.get_all(
 			"Communication Link", filters={"parent": name}, fields=["link_doctype", "link_name"]
