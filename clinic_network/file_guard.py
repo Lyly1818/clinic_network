@@ -66,9 +66,24 @@ def check_private_file_request() -> None:
 			# log; make it this one (PR #48 review L2)
 			frappe.form_dict.fid = name
 			return
+	_log_under_support_access()
 	from werkzeug.exceptions import Forbidden
 
 	raise Forbidden(_("You don't have permission to access this file"))
+
+
+def _log_under_support_access() -> None:
+	"""A refused request under a support grant is logged for the clinic too. Hook parts merge in
+	alphabetical order, so this guard runs before `support_access.log_request`; its refusal used to
+	end the request unlogged (post-merge review of PR #48, L1). The row is queued at once, so it
+	stays when the request fails."""
+	from clinic_network import support_access
+
+	messages = len(frappe.local.message_log)
+	try:
+		support_access.log_request()
+	except frappe.PermissionError:
+		del frappe.local.message_log[messages:]  # refused either way, with the guard's own answer
 
 
 def _control(url: str | None) -> bool:

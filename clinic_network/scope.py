@@ -321,18 +321,28 @@ class ClinicFileMixin:
 
 	def validate(self):
 		self._keep_private()  # unticking Private would move the file to the public /files folder
+		if tenancy.clinic_companies():
+			self._refuse_a_move_to_a_twin()
 		super().validate()
+		if tenancy.clinic_companies():
+			self._refuse_url_twin()
 
 	def validate_private_file_access(self):
 		"""Upstream lets a new row name an existing private `file_url` if the caller owns or may read
 		any row the database finds for it. The database compares without case, accents or trailing
 		spaces and the disk doesn't, so a clinic member's own `Scan.pdf` let them attach another
 		clinic's `scan.pdf` and then download it (PR #48 review H1). On a site that hosts clinics,
-		only rows with exactly this `file_url` count."""
-		if not tenancy.clinic_companies():
-			return super().validate_private_file_access()
-		if not self.file_url:
-			return
+		a URL the database confuses with another row's is refused, and only rows with exactly this
+		`file_url` count; upstream's own check runs after (it can only refuse more)."""
+		if tenancy.clinic_companies() and self.file_url:
+			self._check_exact_private_file_access()
+		return super().validate_private_file_access()
+
+	def _check_exact_private_file_access(self):
+		refused = _("You do not have permission to access this file")
+		if url_twins(self.file_url):
+			# the same answer as for another clinic's file: says nothing about what is stored
+			frappe.throw(refused, frappe.PermissionError)
 		filters = {"file_url": self.file_url, "is_private": 1}
 		if not self.is_new():
 			filters["name"] = ["!=", self.name]
@@ -349,7 +359,29 @@ class ClinicFileMixin:
 				"File", "read", frappe.get_doc("File", row.name), user=user
 			):
 				return
-		frappe.throw(_("You do not have permission to access this file"), frappe.PermissionError)
+		frappe.throw(refused, frappe.PermissionError)
+
+	def _refuse_a_move_to_a_twin(self):
+		"""Upstream's private/public move (`handle_is_private_changed`) gives the row
+		`<the other folder><its file name>` after checking only the case-sensitive disk, so a public
+		`/files/Scan.png` made private became a twin of another clinic's `/private/files/scan.png`
+		(post-merge review of PR #48, M1). Refused here, before the file moves."""
+		if self.is_new() or self.is_folder or not self.has_value_changed("is_private"):
+			return
+		if (self.file_url or "").startswith(("http://", "https://")):
+			return
+		folder = "/private/files/" if self.is_private else "/files/"
+		if url_twins(folder + (self.file_url or "").rsplit("/", 1)[-1]):
+			frappe.throw(_twin_refusal(), frappe.ValidationError)
+
+	def _refuse_url_twin(self):
+		"""Whatever wrote the file (this app's rename covers `save_file_on_filesystem`; a site's
+		`write_file` hook bypasses it), a row never keeps a `file_url` the database confuses with
+		another row's. Upstream's rollback removes a refused upload's file and undoes a move."""
+		if self.is_folder or not self.file_url or self.file_url.startswith(("http://", "https://")):
+			return
+		if self.has_value_changed("file_url") and url_twins(self.file_url):
+			frappe.throw(_twin_refusal(), frappe.ValidationError)
 
 	def save_file_on_filesystem(self):
 		if tenancy.clinic_companies():
@@ -370,6 +402,12 @@ class ClinicFileMixin:
 			base, ext = os.path.splitext(self.file_name)
 			self.file_name = f"{base}-{frappe.generate_hash(length=6)}{ext}"
 		frappe.throw(_("Couldn't find a free name for this file. Rename it and try again."))
+
+
+def _twin_refusal() -> str:
+	return _(
+		"Another file's name differs from this one only in case, accents or spaces. Rename it and try again."
+	)
 
 
 def url_twins(file_url: str) -> list[str]:

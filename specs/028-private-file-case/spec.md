@@ -47,14 +47,51 @@ after `validate_auth`.
   a new upload never gets a `file_url` the database finds equal to another row's without being
   identical; its name gets a random 6-character suffix, as upstream does for a name already on
   disk. This also closes the Chrome and PlutoPrint PDF engines' lookup (review H2) for new files.
-  The section above ("Not done here") was wrong: `save_file_on_filesystem` is the hook point.
-- **Pairs stored before this change** (H2): patch `v2_0.report_file_url_twins` lists them in the
-  Error Log for a person to rename; it changes nothing. The download guard covers them meanwhile;
-  the PDF engines don't (follow-up in the task queue).
+  `save_file_on_filesystem` is the hook point (an earlier version of this spec said there was none).
 - **L2**: when the guard passes without `fid`, it sets `fid` to the row it checked, so the download
   is logged against that row.
-- **L1** (the guard runs before `tenancy.check_request`, so a support user's refused file request
-  isn't logged there): follow-up in the task queue; hook order across features.
+- **L1**: see the post-merge review fixes below.
+
+## Post-merge review fixes (`reviews/pr48-private-file-case-post-merge-review-a766251.md`)
+
+PR #48 merged before the fixes above (commit `ee6d3b9`); they land with these, in one PR.
+
+- **H1, with upstream's check kept (L2)**: the override refuses a URL the database confuses with
+  another row's (`url_twins`, the same answer as for another clinic's file), then counts only
+  rows with the identical URL, then calls `super()` (CLAUDE.md rule 6). Upstream's check can only
+  refuse more.
+- **H2, PDF engines, for every pair**: Chrome and PlutoPrint (`read_local_resource`) and Typst
+  (`_read_site_file`) find a readable row by the database's comparison and read the requested
+  path from disk, inside the render, where no auth hook runs. The fix is the invariant: no two
+  File rows hold `file_url`s the database confuses. Then every lookup by URL finds only the exact
+  file, whatever reads it. The invariant is kept at every point a `file_url` is set:
+  - a new upload is renamed (`_avoid_url_twins`, above);
+  - attach by URL (and `create_attachment_copy`) to a confusable URL is refused (H1);
+  - the private/public move to a confusable URL is refused before the file moves
+    (`ClinicFileMixin._refuse_a_move_to_a_twin`; upstream checks only the case-sensitive disk);
+  - any other writer (a site's `write_file` hook never calls `save_file_on_filesystem`) is refused
+    in `validate`, after upstream's (`_refuse_url_twin`); upstream's rollback removes the file;
+  - pairs stored before: patch `v2_0.rename_file_url_twins` renames, in each group the database
+    confuses, every spelling but the one stored first (so the earlier clinic keeps its URL). The
+    file moves on disk, every row with exactly that URL gets the new one, and so does the
+    attached document's field (`attached_to_field`) when it held the old URL. Each rename is
+    committed with its move. The groups come from one grouped query (`COUNT(DISTINCT MD5(file_url))
+    > 1` per `file_url` group: the database's own grouping, not an approximation; review L4).
+    The renames are listed in the Error Log: a link to the old URL inside HTML needs a person.
+  Private files only: a public file is served by the web server from the disk, not looked up.
+- **L1**: a support user's refused file request is logged. The guard's hook runs before
+  `support_access.log_request` (hook parts merge alphabetically), so the guard calls it before
+  refusing. The row is queued at once, so a refused request keeps it.
+- **L5 (part)**: accent variants (`á` for `a`) in the download, attach and upload tests.
+
+Not done here (listed in the PR):
+
+- L3 (upload names as a cross-clinic oracle; content-hash reuse across clinics): outside H3.
+- L5 (rest): a test through `frappe.app.application` with a werkzeug client for the file guard
+  (the L1 test goes through it; the H3 tests call the guard and the download directly).
+- Restore (`restore._place_unique`, `_insert`) writes File rows without `validate`; #51 refuses a
+  collision with another clinic's row, so a pair it could leave is within one clinic.
+- The review's leads outside H3: `pdf_to_base64` in the safe globals, `email_body` embeds.
 - The restore half of H3: PR #51 (`031-restore-file-case`).
 
 ## Acceptance (tests: `tests/test_private_file_case.py`)
@@ -64,9 +101,16 @@ after `validate_auth`.
 - Through the guard, A's request for B's exact path is refused with the same answer as a missing
   file, with or without `fid` naming A's row.
 - Each clinic still downloads its own file (with and without `fid`).
-- Paths that match a row only in the database (trailing space, other case) are refused.
+- Paths that match a row only in the database (trailing space, other case, an accent) are refused.
 - The guard is registered in `auth_hooks`; other paths and Guest are left to upstream.
-- H1: A can't attach B's exact URL or its upper-case spelling; A still attaches their own file by URL.
+- H1: A can't attach B's exact URL, its upper-case or accented spelling; A still attaches their
+  own file by URL; upstream's own check still runs (L2 of the post-merge review).
 - M1: an upload named as B's file in another case gets another URL (no twin left).
 - L2: the guard pins `fid` to the row it checked.
+- H2: for a pair stored before, the Chrome/PlutoPrint and Typst readers give A B's file without
+  the rename (kept as a test); after the patch, they give A nothing for B's URL and A's own file at
+  its new URL, B still gets B's file, the attached field follows, and a second run changes nothing.
+- M1: a public file can't be made private onto a confusable URL (the file stays where it was); an
+  upload that skips the rename (a `write_file` hook) is refused.
+- L1 (`tests/test_support_access.py`): a refused `/private/files/` request under a grant is logged.
 - Each of these fails with its fix taken out.
