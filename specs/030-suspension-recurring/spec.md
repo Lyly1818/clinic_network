@@ -51,6 +51,14 @@ never restricts. Two upstream features create documents from it on a clinic's be
   that job only, `suspension.query_conditions` hides the statements of clinics that can't
   `write`; the desk still lists them. Hidden, not refused: `send_auto_email` has no try/except,
   so one refusal would stop every later clinic's statements.
+- Which job is running (PR #50 post-merge review H1): the scheduler queues every
+  `scheduler_events` method through Frappe's `run_scheduled_job` wrapper, so the worker's
+  `frappe.local.job.method` is the wrapper, never `send_auto_email`, and the first version of
+  the check never fired in production. `suspension.job_method()` answers the method a job runs:
+  for the wrapper, the `method` of the Scheduled Job Type named in the job's `kwargs`
+  (`scheduled_job_type`; upstream marks `job_type` "not actually used, kept for logging"). This
+  covers the daily run, a System Manager's "Execute" on the Scheduled Job Type and
+  `bench trigger-scheduler-event`, which all go through `ScheduledJobType.enqueue`.
 
 ## Tests (`tests/test_suspension_recurring.py`, clinic S of the suspension harness)
 
@@ -58,7 +66,11 @@ never restricts. Two upstream features create documents from it on a clinic's be
   Journal Entry while S is Suspended or Cancelled, and stays enabled; it creates one while Active.
 - `Subscription.process` reaches upstream only while S is Active, and stays whitelisted.
 - `send_auto_email` sends no statement of S while S is Suspended or Cancelled, sends it while
-  Active; the desk still lists it while Suspended.
+  Active; the desk still lists it while Suspended. The job runs as the scheduler runs it: the
+  real Scheduled Job Type's `enqueue`, Frappe's `run_scheduled_job` and the worker's
+  `execute_job` (only the queue, the commits and the mail are faked), and must log Complete.
+  The first version of this test set `frappe.local.job.method` by hand to `send_auto_email`, a
+  value the worker never sets, so it passed while production failed.
 - `tests/test_extended_classes.py`: every `extend_doctype_class` override of a whitelisted
   upstream method is whitelisted.
 
@@ -69,5 +81,15 @@ never restricts. Two upstream features create documents from it on a clinic's be
   `add_occupied_service_unit_in_ip_to_billables`, ERPNext's `post_depreciation_entries`) keep
   running: the contract keeps scheduled clinical and maintenance jobs on purpose. Whether any of
   them should stop is a policy decision (PR #50 review M1, "same class").
+- A Subscription suspended for longer than one billing cycle (PR #50 post-merge review M1):
+  on reactivation ERPNext's one-cycle catch-up window has passed, so the period served while
+  Active is never invoiced, and with `cancel_at_period_end` the cancellation can then bill a
+  new period. Fixing it needs a billing policy (which missed periods to invoice on
+  reactivation, and whether periods spent Suspended are billed) and a reactivation hook; a
+  person decides the policy first.
+- `send_auto_email` called directly (a POST to the whitelisted method, `bench execute`) runs
+  in no job, so nothing is hidden. A Suspended member's POST fails today only because the
+  "Emails sent on" Comment is refused (PR #50 post-merge review L1: add `send_auto_email` to
+  `WRITES_WITHOUT_HOOKS`).
 - Auto Repeat "Notify by Email" for an existing, already-created document is not affected (it is
   sent only from `create_documents`, which is skipped).

@@ -668,10 +668,26 @@ STATEMENTS = "Process Statement Of Accounts"
 STATEMENTS_JOB = (
 	"erpnext.accounts.doctype.process_statement_of_accounts.process_statement_of_accounts.send_auto_email"
 )
+# Frappe's scheduler queues every scheduler_events method through this wrapper, so the worker sets
+# frappe.local.job.method to the wrapper's name; the method it runs is the Scheduled Job Type's
+# (frappe ScheduledJobType.enqueue / run_scheduled_job; PR #50 post-merge review H1).
+SCHEDULED_JOB = "frappe.core.doctype.scheduled_job_type.scheduled_job_type.run_scheduled_job"
+
+
+def job_method() -> str | None:
+	"""The method the current background job runs; for a scheduled job, its Scheduled Job Type's.
+	`frappe.local.job` is set by the worker (execute_job) and can't come from a request."""
+	job = getattr(frappe.local, "job", None)
+	if not job:
+		return None
+	if job.get("method") != SCHEDULED_JOB:
+		return job.get("method")
+	scheduled = (job.get("kwargs") or {}).get("scheduled_job_type")
+	return frappe.db.get_value("Scheduled Job Type", scheduled, "method") if scheduled else None
 
 
 def statements_job_conditions() -> str:
-	if (getattr(frappe.local, "job", None) or {}).get("method") != STATEMENTS_JOB:
+	if job_method() != STATEMENTS_JOB:
 		return ""
 	blocked = sorted(c for c in tenancy.clinic_companies() if not recurring_allowed(c))
 	if not blocked:
