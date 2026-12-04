@@ -154,14 +154,38 @@ class TestStatementsWhileSuspended(IntegrationTestCase):
 		return doc.name
 
 	def _emailed(self) -> list[str]:
+		"""Run send_auto_email as the scheduler does (PR #50 post-merge review H1): its Scheduled Job
+		Type queues Frappe's run_scheduled_job wrapper, and the worker's execute_job sets
+		frappe.local.job from what was queued. Only the queue, the commits and the mail are faked."""
 		from erpnext.accounts.doctype.process_statement_of_accounts import process_statement_of_accounts
+		from frappe.core.doctype.scheduled_job_type import scheduled_job_type
+		from frappe.utils.background_jobs import execute_job
 
-		job = frappe._dict(method=f"{PSOA_MODULE}.send_auto_email")
+		def worker(method, queue=None, job_id=None, **kwargs):  # frappe.enqueue, then the worker
+			execute_job(
+				frappe.local.site, method, None, method, kwargs, user=frappe.session.user, is_async=False
+			)
+
+		statuses = []
+		job_type = frappe.get_doc("Scheduled Job Type", {"method": f"{PSOA_MODULE}.send_auto_email"})
 		with (
 			patch.object(process_statement_of_accounts, "send_emails") as send,
-			patch.object(frappe.local, "job", job, create=True),
+			patch.object(scheduled_job_type, "enqueue", side_effect=worker),
+			patch.object(scheduled_job_type.ScheduledJobType, "is_job_in_queue", return_value=False),
+			patch.object(
+				scheduled_job_type.ScheduledJobType,
+				"log_status",
+				autospec=True,
+				side_effect=lambda _doc, status: statuses.append(status),
+			),
+			patch.object(frappe.db, "commit"),
+			patch.object(frappe.db, "rollback") as rollback,
+			patch.object(frappe.local, "job", None, create=True),
 		):
-			process_statement_of_accounts.send_auto_email()
+			self.assertTrue(job_type.enqueue(force=True))
+		# the job ran to the end: a failure is caught and logged by run_scheduled_job, not raised
+		self.assertEqual(statuses, ["Start", "Complete"])
+		self.assertFalse(rollback.called)
 		return [c.args[0] for c in send.call_args_list]
 
 	def test_no_statements_for_a_clinic_that_cannot_write(self):

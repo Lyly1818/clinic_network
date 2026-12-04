@@ -10,7 +10,7 @@ Phase 2. Builds on [export-purge](../../006-export-purge/contracts/export-purge.
 | DocType | Scope | Who | Key fields |
 | --- | --- | --- | --- |
 | Data Subject Request | direct | Clinic Admin create/write; Clinic Auditor read; no delete | requester, requester_email, patient, right (Access, Rectification, Erasure, Restriction, Portability, Objection), details, received_on, due_on, status (Open, In Progress, Completed, Refused), handled_by, response, completed_on, export, disclosed_on, erasure_review, erasure_reviewed_on, erased_on |
-| Breach Record | direct | as above | source (Clinic, Platform), incident, detected_on, aware_on, clinic_notified_on, description, data_affected, people_affected, people_description, status, authority_deadline, authority_notification (To be assessed, Required, Not required), authority_notified_on, authority_reference, not_required_reason, people_notified_on, actions |
+| Breach Record | direct | as above | source (Clinic, Platform), incident, detected_on, aware_on, clinic_notified_on, description, data_affected, people_affected, people_description, status, authority_deadline, authority_notification (To be assessed, Required, Not required), authority_notified_on, authority_reference, not_required_reason, people_notified_on, actions, consequences, recommendations, unauthorised_party (specs/037) |
 | Processing Record | direct | Clinic Admin write (no create); Clinic Auditor read | company (unique), template_version, last_reviewed_on, controller, dpo_contact, purposes, data_subjects, personal_data, recipients, processors, transfers, retention, security_measures |
 | Retention Rule | direct | Clinic Admin create/write; Clinic Auditor read | document_type, retention_years, counted_from (Record created, Patient's last record), country, legal_basis, notes, disabled |
 | Clinic GDPR Settings | platform (single) | Platform Admin, System Manager | template_version, due_soon_days, the Processing Record fields as template |
@@ -30,7 +30,9 @@ the purge removes the clinic's with its other records (`frappe.db.delete`, no ho
 - **Breach Record**: a new record is `Clinic`-sourced unless made by `notify_breach`; `source` and
   `incident` never change after insert; on a record stored as `Platform` `source, incident, detected_on, aware_on, clinic_notified_on, description`
   don't change; `aware_on` defaults to the notice (Platform) or `detected_on` (Clinic);
-  `authority_deadline` = `aware_on` + 72 h; "Not required" needs `not_required_reason`; Closed with
+  `authority_deadline` = `aware_on` + the country profile's `authority_notice_hours` (72 h without
+  a profile; specs/037-za-country), recomputed on every save until the record is closed or the
+  authority notified; "Not required" needs `not_required_reason`; Closed with
   "Required" needs `authority_notified_on`; `detected_on` not in the future.
 - **Processing Record**: inserted only by `ensure_processing_record`; `template_version` kept.
 - **Retention Rule**: `document_type` in `data.clinic_doctypes()`; years ≥ 0; one enabled rule per
@@ -49,6 +51,7 @@ gdpr.request_export(request) -> str          # whitelisted POST; clinic admin on
 gdpr.review_erasure(request) -> list[dict]   # whitelisted POST; clinic admin; needs `write`
 gdpr.erase(request) -> list[dict]            # whitelisted POST; clinic admin; needs `write`
 gdpr.notify_breach(incident) -> list[str]    # whitelisted POST; Platform Admin / System Manager
+gdpr.breach_notice(record, audience) -> str  # whitelisted; read permission on the record (037)
 gdpr.erasure_plan(company, patient) -> list[dict]
 gdpr.ensure_processing_record(company) -> str | None
 gdpr.on_lifecycle_event(event)               # doc_events: Clinic Lifecycle Event after_insert
@@ -87,7 +90,8 @@ gdpr.daily()                                 # scheduler
   `api.cross_clinic("breach notification to an affected clinic")`, inserts the clinic's Breach
   Record (source Platform, `clinic_notified_on` = `aware_on` = now, description plus the
   platform's actions) and tells the clinic: email and Notification Log to `notices.recipients`
-  (Clinic Admins of that clinic only, primary contact). Sets the row's `breach_record` and
+  (Clinic Admins of that clinic only, primary contact) and the Information Officer
+  (specs/037), naming the country's regulator and hours. Sets the row's `breach_record` and
   `notified_on`; incident Open → Notified. Idempotent.
 - **ensure_processing_record**: if the clinic has none, inserts one from `template()`
   (Clinic GDPR Settings, else `DEFAULT_TEMPLATE`), `{clinic_name}` replaced by plain string

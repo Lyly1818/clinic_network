@@ -171,4 +171,7 @@ platform users and anyone on the platform address get `None`.
   if it had run, so nothing is backfilled. A Subscription resumes where it stopped: a period whose
   invoice fell due during the suspension is invoiced on reactivation if it ended less than one
   billing cycle earlier (ERPNext's `can_generate_new_invoice`); after a longer gap the period
-  restarts from that day. A statement is simply not sent while the clinic can't `write`.
+  restarts from that day. A statement is simply not sent while the clinic can't `write`: in
+  ERPNext's `send_auto_email` job, recognised behind Frappe's `run_scheduled_job` wrapper by its
+  Scheduled Job Type (`suspension.job_method`). Called outside a job (a POST, `bench execute`),
+  it isn't restricted.

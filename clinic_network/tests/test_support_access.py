@@ -1056,6 +1056,16 @@ class TestAudit(SupportAccessCase):
 		self.assertEqual(reasons[0], "Support access: POST /api/method/login args=usr")
 		self.assertIn(f"Support access: GET /api/resource/Patient/{self.f.B.patient}", reasons[3])
 
+	def test_a_refused_file_request_is_logged_too(self):
+		"""The file guard's auth hook runs before this one (hook parts merge alphabetically); its
+		refusal used to end the request unlogged (post-merge review of PR #48, L1)."""
+		grant = self.live_grant("A")
+		path = f"/private/files/no-such-file-{frappe.generate_hash(length=8)}.txt"
+		with self.audit_queue(grant) as queued:
+			refused = self.as_(self.support, "get", path, SUBDOMAIN["A"])
+		self.assertEqual(refused.status_code, 403)
+		self.assertEqual([e["reason"] for e in queued], [f"Support access: GET {path}"])
+
 	def test_rows_name_the_records_a_request_touches(self):
 		grant = self.live_grant("A")
 		getdoc = "/api/method/frappe.desk.form.load.getdoc"

@@ -1,5 +1,7 @@
 """Scope registry and generic clinic isolation (spec 3.3, 3.4; research R4-R7)."""
 
+import os
+
 import frappe
 from frappe import _
 from frappe.model.document import Document
@@ -319,4 +321,97 @@ class ClinicFileMixin:
 
 	def validate(self):
 		self._keep_private()  # unticking Private would move the file to the public /files folder
+		if tenancy.clinic_companies():
+			self._refuse_a_move_to_a_twin()
 		super().validate()
+		if tenancy.clinic_companies():
+			self._refuse_url_twin()
+
+	def validate_private_file_access(self):
+		"""Upstream lets a new row name an existing private `file_url` if the caller owns or may read
+		any row the database finds for it. The database compares without case, accents or trailing
+		spaces and the disk doesn't, so a clinic member's own `Scan.pdf` let them attach another
+		clinic's `scan.pdf` and then download it (PR #48 review H1). On a site that hosts clinics,
+		a URL the database confuses with another row's is refused, and only rows with exactly this
+		`file_url` count; upstream's own check runs after (it can only refuse more)."""
+		if tenancy.clinic_companies() and self.file_url:
+			self._check_exact_private_file_access()
+		return super().validate_private_file_access()
+
+	def _check_exact_private_file_access(self):
+		refused = _("You do not have permission to access this file")
+		if url_twins(self.file_url):
+			# the same answer as for another clinic's file: says nothing about what is stored
+			frappe.throw(refused, frappe.PermissionError)
+		filters = {"file_url": self.file_url, "is_private": 1}
+		if not self.is_new():
+			filters["name"] = ["!=", self.name]
+		rows = [
+			r
+			for r in frappe.get_all("File", filters=filters, fields=["name", "owner", "file_url"])
+			if r.file_url == self.file_url
+		]
+		user = frappe.session.user
+		if not rows or user == "Administrator":
+			return
+		for row in rows:
+			if user == row.owner or frappe.has_permission(
+				"File", "read", frappe.get_doc("File", row.name), user=user
+			):
+				return
+		frappe.throw(refused, frappe.PermissionError)
+
+	def _refuse_a_move_to_a_twin(self):
+		"""Upstream's private/public move (`handle_is_private_changed`) gives the row
+		`<the other folder><its file name>` after checking only the case-sensitive disk, so a public
+		`/files/Scan.png` made private became a twin of another clinic's `/private/files/scan.png`
+		(post-merge review of PR #48, M1). Refused here, before the file moves."""
+		if self.is_new() or self.is_folder or not self.has_value_changed("is_private"):
+			return
+		if (self.file_url or "").startswith(("http://", "https://")):
+			return
+		folder = "/private/files/" if self.is_private else "/files/"
+		if url_twins(folder + (self.file_url or "").rsplit("/", 1)[-1]):
+			frappe.throw(_twin_refusal(), frappe.ValidationError)
+
+	def _refuse_url_twin(self):
+		"""Whatever wrote the file (this app's rename covers `save_file_on_filesystem`; a site's
+		`write_file` hook bypasses it), a row never keeps a `file_url` the database confuses with
+		another row's. Upstream's rollback removes a refused upload's file and undoes a move."""
+		if self.is_folder or not self.file_url or self.file_url.startswith(("http://", "https://")):
+			return
+		if self.has_value_changed("file_url") and url_twins(self.file_url):
+			frappe.throw(_twin_refusal(), frappe.ValidationError)
+
+	def save_file_on_filesystem(self):
+		if tenancy.clinic_companies():
+			self._avoid_url_twins()
+		return super().save_file_on_filesystem()
+
+	def _avoid_url_twins(self):
+		"""A new file never gets a `file_url` the database finds equal to another row's but that isn't
+		identical (`Scan.pdf` beside `scan.pdf`): Frappe's lookups by URL (downloads, attach by URL,
+		the Chrome and PlutoPrint PDF engines) would take one for the other (PR #48 review H2, M1).
+		The name gets a random suffix, as upstream's does for a name already on disk."""
+		from frappe.core.doctype.file.utils import get_safe_file_name
+
+		for _attempt in range(10):
+			folder = "/private/files/" if self.is_private else "/files/"
+			if not url_twins(folder + get_safe_file_name(self.file_name)):
+				return
+			base, ext = os.path.splitext(self.file_name)
+			self.file_name = f"{base}-{frappe.generate_hash(length=6)}{ext}"
+		frappe.throw(_("Couldn't find a free name for this file. Rename it and try again."))
+
+
+def _twin_refusal() -> str:
+	return _(
+		"Another file's name differs from this one only in case, accents or spaces. Rename it and try again."
+	)
+
+
+def url_twins(file_url: str) -> list[str]:
+	"""Stored `file_url`s the database finds equal to this one that aren't identical to it."""
+	return [
+		u for u in frappe.get_all("File", filters={"file_url": file_url}, pluck="file_url") if u != file_url
+	]

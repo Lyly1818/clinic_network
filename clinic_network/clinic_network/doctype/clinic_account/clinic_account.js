@@ -5,8 +5,19 @@
 
 frappe.ui.form.on("Clinic Account", {
 	refresh(frm) {
+		const platform = frappe.user.has_role(["Platform Admin", "System Manager"]);
+		if (!frm.is_new() && platform) {
+			// Retention Rules from the country profile; the clinic's own rules are kept (specs/037).
+			frm.add_custom_button(__("Apply Country Profile"), () =>
+				frappe
+					.xcall("clinic_network.countries.reapply_profile", { company: frm.doc.name })
+					.then((made) =>
+						frappe.show_alert(__("{0} Retention Rules added.", [made.length]))
+					)
+			);
+		}
 		const next = (frm.doc.__onload && frm.doc.__onload.allowed_next) || [];
-		if (frm.is_new() || !next.length || !frappe.user.has_role(["Platform Admin", "System Manager"])) {
+		if (frm.is_new() || !next.length || !platform) {
 			return;
 		}
 		frm.add_custom_button(__("Change Status"), () => {
