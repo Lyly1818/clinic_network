@@ -13,7 +13,7 @@ from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
 
 from clinic_network import tenancy
-from clinic_network.tests.fixtures import STAFF_ROLES, make_two_clinics
+from clinic_network.tests.fixtures import STAFF_ROLES, make_two_clinics, whitelisted_for_test
 
 MARLEY = "healthcare.healthcare.dashboard_chart_source.{0}.{0}.get"
 DEPARTMENT = "CN Chart Source Dept (Test)"
@@ -260,7 +260,7 @@ def _marleys_admissions_vs_discharges():
 		}
 
 	get.__module__ = module.__name__
-	module.get = frappe.whitelist()(cache_source(get))
+	module.get = cache_source(get)  # whitelisted only while the tests run (setUpClass)
 	return module
 
 
@@ -285,6 +285,7 @@ class TestAdmissionsVsDischarges(IntegrationTestCase):
 		except ImportError:  # the pinned Marley: put v16.10.0's source in place
 			module = _marleys_admissions_vs_discharges()
 			cls.enterClassContext(patch.dict(sys.modules, {module.__name__: module}))
+			cls.enterClassContext(whitelisted_for_test(module.get))
 		if not frappe.db.exists("Dashboard Chart", cls.CHART):
 			frappe.get_doc(
 				{
