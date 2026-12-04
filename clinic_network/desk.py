@@ -20,7 +20,10 @@ Where it goes. Under #52 the entry was the module's `Sidebar`, so a site that sa
 then holds a `Sidebar → Clinic Network` row: a reference the resolved rail no longer shows, or a
 row the site added itself before #52, which it still shows to every desk user. The entry takes that
 row's place and its hidden flag, and the old row is dropped; with no such row it goes at the end
-(review of merged #53, L1).
+(review of merged #53, L1). A layer in which nothing but the old row still resolves has no opinion,
+so the rail is the base; it is left alone rather than saved, which would freeze the base as the
+site's arrangement (review of #58, Nit 1). The patch is registered twice in `patches.txt`, so that
+sites which ran it under #53, before the carry-over existed, run it again (review of #58, L1).
 
 The dock caches are dropped first. `mounted_apps()` is memoised per process, and only a `Dock`
 save resets it, so an install of several apps in one process could otherwise read a memo taken
@@ -57,7 +60,8 @@ def add_to_site_dock() -> None:
 	rail = [e for e in resolve_app_dock(host, upto="site", gated=False) if dock_key(e) != FORMER_KEY]
 
 	if any(dock_key(e) == dock_key(ENTRY) for e in rail):
-		if former is not None:
+		named = {dock_key(row) for row in stored} - {FORMER_KEY}
+		if former is not None and any(dock_key(e) in named for e in rail):
 			save_site_dock(host, rail)
 		return
 

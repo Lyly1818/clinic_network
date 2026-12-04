@@ -36,6 +36,8 @@ MODULE = "Clinic Network"
 WORKSPACE = "Clinic Network"
 ENTRY = ("Workspace", WORKSPACE)
 HOST = "healthcare"
+# a link the site added to the rail itself
+DOCS = {"link_type": "URL", "url": "https://example.test/docs", "icon": "book", "title": "Docs"}
 # the entry as #52 shipped it; stored as a site-added row it carries its own icon and title
 FORMER = {"link_type": "Sidebar", "link_to": "Clinic Network", "icon": "network", "title": "Clinic Network"}
 ROLES = {"Clinic Admin", "Clinic Auditor", "Platform Admin", "Platform Billing", "System Manager"}
@@ -322,10 +324,35 @@ class TestSiteDockPatch(IntegrationTestCase):
 		self.run_patch()
 		self.assertEqual(self.stored(), [(*ENTRY, 1)])
 
-	def test_other_entries_keep_their_place_flag_and_label(self):
-		"""A re-save keeps another companion app's entry (hidden, in place) and a row the site added
-		itself, with its icon and title (dock reviews of 2026-12-03, L2)."""
-		from frappe.desk.doctype.dock.dock import get_app_dock, get_site_dock, mounted_apps
+	def test_a_row_the_site_added_keeps_its_place_and_label(self):
+		"""A re-save keeps a row the site added itself, with its icon and title (dock reviews of
+		2026-12-03, L2; runs without a companion app, review of #58, Nit 2)."""
+		from frappe.desk.doctype.dock.dock import get_site_dock
+
+		self.arrange(
+			[
+				{"link_type": "Sidebar", "link_to": "Outpatient", "hidden": 0},
+				{**DOCS, "hidden": 0},
+				{"link_type": "Sidebar", "link_to": "Diagnostics", "hidden": 1},
+			]
+		)
+		before = self.site_rail()
+		self.assertEqual(
+			before, [("Sidebar", "Outpatient", 0), ("URL", DOCS["url"], 0), ("Sidebar", "Diagnostics", 1)]
+		)
+
+		self.run_patch()
+		self.assertEqual(self.site_rail(), [*before, (*ENTRY, 0)])
+		stored = [r for r in get_site_dock(HOST) if r["link_type"] == "URL"]
+		self.assertEqual(
+			[(r["url"], r["added"], r["icon"], r["title"]) for r in stored],
+			[(DOCS["url"], 1, DOCS["icon"], DOCS["title"])],
+		)
+
+	def test_another_companions_entry_keeps_its_place_and_flag(self):
+		"""Needs another app mounted on Marley's dock, so it skips in this repo's CI (dock reviews of
+		2026-12-03, L2)."""
+		from frappe.desk.doctype.dock.dock import get_app_dock, mounted_apps
 
 		others = sorted(
 			app for app, host in mounted_apps().items() if host == HOST and app != "clinic_network"
@@ -334,24 +361,36 @@ class TestSiteDockPatch(IntegrationTestCase):
 			self.skipTest("no other app is mounted on Marley's dock")
 		other = get_app_dock(others[0])[0]
 		other = (other["link_type"], other["link_to"])
-		docs = {"link_type": "URL", "url": "https://example.test/docs", "icon": "book", "title": "Docs"}
 		self.arrange(
 			[
 				{"link_type": "Sidebar", "link_to": "Outpatient", "hidden": 0},
 				{"link_type": other[0], "link_to": other[1], "hidden": 1},
-				{**docs, "hidden": 0},
 			]
 		)
 		before = self.site_rail()
-		self.assertEqual(before, [("Sidebar", "Outpatient", 0), (*other, 1), ("URL", docs["url"], 0)])
+		self.assertEqual(before, [("Sidebar", "Outpatient", 0), (*other, 1)])
 
 		self.run_patch()
 		self.assertEqual(self.site_rail(), [*before, (*ENTRY, 0)])
-		stored = [r for r in get_site_dock(HOST) if r["link_type"] == "URL"]
-		self.assertEqual(
-			[(r["url"], r["added"], r["icon"], r["title"]) for r in stored],
-			[(docs["url"], 1, docs["icon"], docs["title"])],
-		)
+
+	def test_a_layer_naming_only_the_former_entry_is_left_alone(self):
+		"""Nothing else resolves, so the layer has no opinion and the rail is the base: saving it would
+		freeze the base as the site's arrangement (review of #58, Nit 1)."""
+		self.arrange([{**FORMER, "hidden": 1}])
+		self.store_as_reference("Sidebar", "Clinic Network")
+		stored = self.stored()
+
+		self.run_patch()
+		self.assertEqual(self.stored(), stored)
+
+	def test_the_patch_runs_again_on_sites_that_ran_it_under_53(self):
+		"""Frappe runs a `patches.txt` line once, keyed on the whole line, so the carry-over needs a
+		second line to reach sites migrated under #53 (review of #58, L1)."""
+		lines = Path(frappe.get_app_path("clinic_network", "patches.txt")).read_text().splitlines()
+		module = "clinic_network.patches.v2_0.add_clinic_network_to_site_dock"
+		self.assertIn(module, lines)
+		self.assertIn(f"{module} #2", lines)
+		self.assertLess(lines.index(module), lines.index(f"{module} #2"))
 
 	def test_an_entry_the_site_hid_stays_hidden(self):
 		self.arrange(

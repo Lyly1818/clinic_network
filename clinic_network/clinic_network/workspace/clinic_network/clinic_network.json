@@ -13,7 +13,7 @@
  "label": "Clinic Network",
  "link_type": "DocType",
  "links": [],
- "modified": "2026-12-03 23:45:47.122559",
+ "modified": "2026-12-04 06:55:48.304721",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Network",
@@ -77,7 +77,7 @@
   },
   {
    "color": "Grey",
-   "doc_view": "",
+   "doc_view": "List",
    "label": "Audit Log",
    "link_to": "Clinic Audit Log",
    "type": "DocType"
