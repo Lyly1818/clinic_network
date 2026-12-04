@@ -16,6 +16,8 @@ from clinic_network.classification import (
 )
 from clinic_network.tenancy import ALL, CLINIC, PLATFORM
 
+PRIVATE_FILES = "/private/files/"
+
 DIRECT, VIA_PARENT, GLOBAL, PLATFORM_SCOPE, FRAMEWORK = (
 	"direct",
 	"via_parent",
@@ -334,13 +336,13 @@ class ClinicFileMixin:
 		clinic's `scan.pdf` and then download it (PR #48 review H1). On a site that hosts clinics,
 		a URL the database confuses with another row's is refused, and only rows with exactly this
 		`file_url` count; upstream's own check runs after (it can only refuse more)."""
-		if tenancy.clinic_companies() and self.file_url:
+		if tenancy.clinic_companies() and (self.file_url or "").startswith(PRIVATE_FILES):
 			self._check_exact_private_file_access()
 		return super().validate_private_file_access()
 
 	def _check_exact_private_file_access(self):
 		refused = _("You do not have permission to access this file")
-		if url_twins(self.file_url):
+		if private_twins(self.file_url):
 			# the same answer as for another clinic's file: says nothing about what is stored
 			frappe.throw(refused, frappe.PermissionError)
 		filters = {"file_url": self.file_url, "is_private": 1}
@@ -366,22 +368,42 @@ class ClinicFileMixin:
 		`<the other folder><its file name>` after checking only the case-sensitive disk, so a public
 		`/files/Scan.png` made private became a twin of another clinic's `/private/files/scan.png`
 		(post-merge review of PR #48, M1). Refused here, before the file moves."""
-		if self.is_new() or self.is_folder or not self.has_value_changed("is_private"):
+		if self.is_new() or self.is_folder or not self.is_private or not self.has_value_changed("is_private"):
 			return
 		if (self.file_url or "").startswith(("http://", "https://")):
 			return
-		folder = "/private/files/" if self.is_private else "/files/"
-		if url_twins(folder + (self.file_url or "").rsplit("/", 1)[-1]):
+		if private_twins(PRIVATE_FILES + (self.file_url or "").rsplit("/", 1)[-1]):
 			frappe.throw(_twin_refusal(), frappe.ValidationError)
 
 	def _refuse_url_twin(self):
 		"""Whatever wrote the file (this app's rename covers `save_file_on_filesystem`; a site's
 		`write_file` hook bypasses it), a row never keeps a `file_url` the database confuses with
 		another row's. Upstream's rollback removes a refused upload's file and undoes a move."""
-		if self.is_folder or not self.file_url or self.file_url.startswith(("http://", "https://")):
+		if self.is_folder or not self.file_url:
 			return
-		if self.has_value_changed("file_url") and url_twins(self.file_url):
+		if self.has_value_changed("file_url") and private_twins(self.file_url):
 			frappe.throw(_twin_refusal(), frappe.ValidationError)
+
+	def on_trash(self):
+		super().on_trash()
+		if not self.is_folder and tenancy.clinic_companies():
+			frappe.db.after_commit.add(self._delete_unnamed_private_file)
+
+	def _delete_unnamed_private_file(self):
+		"""Upstream keeps a deleted row's file while any row has the same content, under any URL (a
+		public copy, say). No row names it then, but a row whose URL the database confuses with its
+		own would let the PDF engines read it (review of PR #60, finding 3). After upstream's delete,
+		on the commit: the private file goes unless a row still names it exactly. `file_url` is read
+		now: the file guard's `on_trash` clears a URL that wasn't this row's own file."""
+		url = self.file_url or ""
+		if not url.startswith(PRIVATE_FILES):
+			return
+		if url in frappe.get_all("File", filters={"file_url": url}, pluck="file_url"):
+			return
+		folder = os.path.realpath(frappe.get_site_path("private", "files"))
+		path = os.path.realpath(os.path.join(folder, url[len(PRIVATE_FILES) :]))
+		if os.path.dirname(path) == folder and os.path.isfile(path):
+			os.remove(path)
 
 	def save_file_on_filesystem(self):
 		if tenancy.clinic_companies():
@@ -389,15 +411,16 @@ class ClinicFileMixin:
 		return super().save_file_on_filesystem()
 
 	def _avoid_url_twins(self):
-		"""A new file never gets a `file_url` the database finds equal to another row's but that isn't
+		"""A new private file never gets a `file_url` the database finds equal to another row's but that isn't
 		identical (`Scan.pdf` beside `scan.pdf`): Frappe's lookups by URL (downloads, attach by URL,
 		the Chrome and PlutoPrint PDF engines) would take one for the other (PR #48 review H2, M1).
 		The name gets a random suffix, as upstream's does for a name already on disk."""
 		from frappe.core.doctype.file.utils import get_safe_file_name
 
+		if not self.is_private:
+			return  # a public file is served from the disk by the web server, not looked up
 		for _attempt in range(10):
-			folder = "/private/files/" if self.is_private else "/files/"
-			if not url_twins(folder + get_safe_file_name(self.file_name)):
+			if not private_twins(PRIVATE_FILES + get_safe_file_name(self.file_name)):
 				return
 			base, ext = os.path.splitext(self.file_name)
 			self.file_name = f"{base}-{frappe.generate_hash(length=6)}{ext}"
@@ -408,6 +431,13 @@ def _twin_refusal() -> str:
 	return _(
 		"Another file's name differs from this one only in case, accents or spaces. Rename it and try again."
 	)
+
+
+def private_twins(file_url: str) -> list[str]:
+	"""`url_twins` for a private URL: only private files are found by the database's comparison and
+	read from disk (a public one is served by the web server). None for any other URL (review of
+	PR #60, finding 2)."""
+	return url_twins(file_url) if file_url.startswith(PRIVATE_FILES) else []
 
 
 def url_twins(file_url: str) -> list[str]:

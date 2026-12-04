@@ -83,7 +83,11 @@ def _log_under_support_access() -> None:
 	try:
 		support_access.log_request()
 	except frappe.PermissionError:
-		del frappe.local.message_log[messages:]  # refused either way, with the guard's own answer
+		pass  # refused either way, with the guard's own answer
+	except Exception:
+		# the answer stays the guard's whatever the log raises (review of PR #60, finding 6)
+		frappe.log_error(title="clinic_network: support access log of a refused file request")
+	del frappe.local.message_log[messages:]
 
 
 def _control(url: str | None) -> bool:

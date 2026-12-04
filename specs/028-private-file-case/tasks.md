@@ -9,4 +9,5 @@
 - [x] T7 Post-merge review H1: `ee6d3b9` brought onto main; the override calls `super()` (L2)
 - [x] T8 Post-merge review H2: no confusable pair at any write point, rename patch for stored pairs
 - [x] T9 Post-merge review L1: refused file requests under a support grant are logged
-- [ ] T10 Full suite on CI for this PR
+- [x] T10 Full suite on CI for this PR
+- [x] T11 Review of PR #60: findings 1-6 (patch, private-only checks, unnamed files, tests, guard)

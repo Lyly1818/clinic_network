@@ -29,6 +29,8 @@ from clinic_network.patches.v2_0 import rename_file_url_twins
 from clinic_network.tests.data_helpers import on_host
 from clinic_network.tests.fixtures import make_two_clinics
 
+PRIVATE = "/private/files/"
+
 
 def attach(doctype: str, name: str, file_name: str, content: bytes) -> str:
 	values = {"doctype": "File", "file_name": file_name, "content": content, "is_private": 1}
@@ -40,6 +42,15 @@ def attach_by_url(file_url: str, patient: str):
 	values = {"doctype": "File", "file_url": file_url, "is_private": 1}
 	values.update(attached_to_doctype="Patient", attached_to_name=patient)
 	return frappe.get_doc(values).insert()
+
+
+def link(file_url: str, user: str, patient: str | None = None):
+	"""A File row naming `file_url` (an external link, or a public file by URL)."""
+	values = {"doctype": "File", "file_url": file_url, "is_private": 0}
+	if patient:
+		values.update(attached_to_doctype="Patient", attached_to_name=patient)
+	with set_user(user):
+		return frappe.get_doc(values).insert()
 
 
 @contextmanager
@@ -203,9 +214,11 @@ class TestPrivateFileCase(IntegrationTestCase):
 		download, attach-by-URL nor the PDF engines (review H2) can confuse the two."""
 		name = self.b_url.rsplit("/", 1)[1]
 		for variant in (name.upper(), name.swapcase(), name.capitalize(), name.replace("a", "\u00e1", 1)):
+			# its own content: upstream gives an upload with a stored row's content that row's URL
+			content = f"synthetic A twin {variant}".encode()
 			with self.subTest(variant=variant), set_user(self.f.A.staff):
 				url = frappe.db.get_value(
-					"File", attach("Patient", self.f.A.patient, variant, b"synthetic A twin"), "file_url"
+					"File", attach("Patient", self.f.A.patient, variant, content), "file_url"
 				)
 				self.assertNotEqual(url.casefold(), self.b_url.casefold())
 				self.assertEqual(scope.url_twins(url), [])
@@ -226,8 +239,8 @@ class TestPrivateFileCase(IntegrationTestCase):
 	def test_h2_after_the_rename_the_pdf_engines_refuse_another_clinics_file(self):
 		frappe.db.set_value("Patient", self.f.A.patient, "image", self.a_url, update_modified=False)
 		frappe.db.set_value("File", self.a_file, "attached_to_field", "image", update_modified=False)
-		with patch.object(frappe.db, "commit"):  # the test's transaction is rolled back after
-			rename_file_url_twins.execute()
+		self.assertIn(sorted([self.a_url, self.b_url]), rename_file_url_twins._twin_groups())
+		self.run_rename_patch()
 		new_a_url = frappe.db.get_value("File", self.a_file, "file_url")
 		# the URL stored first (B's) is kept; A's later spelling is renamed, with its field
 		self.assertEqual(frappe.db.get_value("File", self.b_file, "file_url"), self.b_url)
@@ -246,11 +259,121 @@ class TestPrivateFileCase(IntegrationTestCase):
 			)
 
 	def test_h2_the_rename_leaves_a_site_without_twins_alone(self):
-		with patch.object(frappe.db, "commit"):
-			rename_file_url_twins.execute()
-			before = frappe.get_all("File", fields=["name", "file_url"], order_by="name")
-			rename_file_url_twins.execute()
+		self.assertTrue(self.run_rename_patch())
+		before = frappe.get_all("File", fields=["name", "file_url"], order_by="name")
+		self.assertEqual(self.run_rename_patch(), [])
 		self.assertEqual(frappe.get_all("File", fields=["name", "file_url"], order_by="name"), before)
+
+	def test_h2_the_rename_skips_an_attached_doctype_that_no_longer_exists(self):
+		self.rename_with_attachment("Clinic Network Removed DocType", "image")
+
+	def test_h2_the_rename_skips_an_attached_field_that_no_longer_exists(self):
+		self.rename_with_attachment("Patient", "clinic_network_removed_field")
+
+	def rename_with_attachment(self, doctype: str, field: str):
+		"""A row attached to a DocType or field removed since (an uninstalled app) doesn't stop the
+		migration (review of PR #60, finding 1): the row is renamed, the missing field left alone."""
+		values = {"attached_to_doctype": doctype, "attached_to_field": field}
+		frappe.db.set_value("File", self.a_file, values, update_modified=False)
+		self.run_rename_patch()
+		new_a_url = frappe.db.get_value("File", self.a_file, "file_url")
+		self.assertNotEqual(new_a_url.casefold(), self.b_url.casefold())
+		self.assertEqual(scope.url_twins(self.b_url), [])
+
+	def test_h2_a_deleted_file_leaves_nothing_on_disk_for_a_twin_to_read(self):
+		"""Upstream keeps a deleted row's file while any row has the same content, under any URL (a
+		public copy, say): the file stays with no row naming it, and a row the database confuses
+		with its URL let the PDF engines read it (review of PR #60, finding 3)."""
+		with set_user("Administrator"):
+			copy = {
+				"doctype": "File",
+				"file_name": "public-copy.txt",
+				"content": self.b_bytes,
+				"is_private": 0,
+			}
+			frappe.get_doc(copy).insert()
+			frappe.delete_doc("File", self.b_file)
+		frappe.db.after_commit.run()  # as the commit would
+		self.assertFalse(
+			os.path.exists(frappe.get_site_path("private", "files", self.b_url.rsplit("/", 1)[1]))
+		)
+		with on_host(self.f.A.company, self.f.A.staff):
+			self.assertEqual(pdf_engines_read(self.b_url), {"chrome_and_plutoprint": None, "typst": None})
+
+	def test_h2_the_patch_moves_a_file_no_row_names_that_a_row_twins(self):
+		"""A file left on disk before deletions removed it (above): moved to a name no row's URL is
+		confused with, so the PDF engines can't reach it through A's row (review of PR #60, finding 3)."""
+		with set_user("Administrator"):
+			frappe.delete_doc("File", self.b_file)  # no commit: the file stays, as upstream left it
+		with on_host(self.f.A.company, self.f.A.staff):
+			self.assertEqual(pdf_engines_read(self.b_url)["typst"], self.b_bytes)  # the route
+		self.assertTrue(self.run_rename_patch())
+		self.assertEqual(frappe.db.get_value("File", self.a_file, "file_url"), self.a_url)
+		with on_host(self.f.A.company, self.f.A.staff):
+			self.assertEqual(pdf_engines_read(self.b_url), {"chrome_and_plutoprint": None, "typst": None})
+			self.assertEqual(served(self.a_url), self.a_bytes)
+
+	def run_rename_patch(self) -> list[tuple[str, str]]:
+		"""The patch on this test's own files only; its moves on disk outlive the rollback, so the rest
+		of the test site is left alone and the moves are undone after the test (review of PR #60,
+		finding 5). Returns the moves."""
+		ours = {self.a_url, self.b_url}
+		groups = [g for g in rename_file_url_twins._twin_groups() if ours & set(g)]
+		orphans = [n for n in rename_file_url_twins._confusable_orphans() if PRIVATE + n in ours]
+		moved, move = [], rename_file_url_twins._move
+
+		def recorded(source, target):
+			move(source, target)
+			moved.append((source, target))
+			self.addCleanup(os.rename, target, source)
+
+		with (
+			patch.object(frappe.db, "commit"),  # the test's transaction is rolled back after
+			patch.object(frappe, "log_error"),
+			patch.object(rename_file_url_twins, "_twin_groups", lambda: groups),
+			patch.object(rename_file_url_twins, "_confusable_orphans", lambda: orphans),
+			patch.object(rename_file_url_twins, "_move", recorded),
+		):
+			rename_file_url_twins.execute()
+		return moved
+
+	def test_h1_external_links_that_differ_only_in_case_are_attached(self):
+		"""Only private URLs are looked up by the database's comparison (review of PR #60, finding
+		2): another link in another case is a different link, and refusing it would tell A that it
+		is stored. Unattached, so public (a link on a clinic record is kept private, and upstream's
+		own check then compares it as a private URL)."""
+		key = frappe.generate_hash(length=8)
+		link(f"https://example.test/Report-{key}.pdf", self.f.B.staff)
+		row = link(f"https://example.test/report-{key}.pdf", self.f.A.staff)
+		self.assertEqual(row.file_url, f"https://example.test/report-{key}.pdf")
+
+	def test_h1_public_files_named_alike_are_uploaded_and_attached_as_named(self):
+		key = frappe.generate_hash(length=8)
+		urls = []
+		with set_user("Administrator"):
+			for name in (f"Logo-{key}.txt", f"logo-{key}.txt"):
+				upload = {"doctype": "File", "file_name": name, "content": name.encode(), "is_private": 0}
+				urls.append(frappe.get_doc(upload).insert().file_url)
+				self.addCleanup(os.remove, frappe.get_site_path("public", urls[-1].lstrip("/")))
+		self.assertEqual(urls, [f"/files/Logo-{key}.txt", f"/files/logo-{key}.txt"])
+		self.assertEqual(link(urls[1], "Administrator").file_url, urls[1])
+
+	def test_l1_an_audit_failure_still_ends_in_the_guards_refusal(self):
+		"""Whatever the support-access log raises, the answer stays the guard's (review of PR #60,
+		finding 6)."""
+		path = f"/private/files/no-such-file-{frappe.generate_hash(length=8)}.txt"
+		failing = patch(
+			"clinic_network.support_access.log_request", side_effect=frappe.ValidationError("synthetic")
+		)
+		with (
+			on_host(self.f.A.company, self.f.A.staff),
+			requesting(path),
+			failing,
+			patch.object(frappe, "log_error") as logged,
+			self.assertRaises(Forbidden),
+		):
+			file_guard.check_private_file_request()
+		logged.assert_called_once()
 
 	def test_m1_making_a_public_file_private_never_twins_another_clinics_url(self):
 		"""Upstream's private/public move checks only the case-sensitive disk (post-merge review of

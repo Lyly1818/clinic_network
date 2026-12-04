@@ -84,6 +84,24 @@ PR #48 merged before the fixes above (commit `ee6d3b9`); they land with these, i
   refusing. The row is queued at once, so a refused request keeps it.
 - **L5 (part)**: accent variants (`á` for `a`) in the download, attach and upload tests.
 
+### Review of PR #60
+
+- **Finding 1**: the rename patch reads the attached document's field with `ignore=True`, so a
+  DocType or field removed since (an uninstalled app) no longer stops the migration.
+- **Finding 2**: every twin check (`private_twins`) applies to `/private/files/` URLs only. An
+  external link or a public file named like another is stored as given; refusing it said that a
+  similar link was stored. (A link attached to a clinic record is kept private by `_keep_private`,
+  and upstream's own check then compares it as a private URL: unchanged, listed below.)
+- **Finding 3**: a file on disk that no row names exactly is read through any row whose URL the
+  database confuses with it. Upstream leaves one when it deletes a row whose content another row
+  shares under another URL. `ClinicFileMixin.on_trash` deletes the private file after the commit
+  unless a row still names it exactly; the patch moves such files already left to a free name.
+- **Finding 4**: each upload variant in the M1 test has its own content (upstream reuses a stored
+  row's URL for the same content).
+- **Finding 5**: the tests run the patch on their own files only and undo its moves on disk.
+- **Finding 6**: the guard's call to the support-access log can't change its answer: any error
+  is logged and the request still ends in the guard's 403.
+
 Not done here (listed in the PR):
 
 - L3 (upload names as a cross-clinic oracle; content-hash reuse across clinics): outside H3.
@@ -93,6 +111,11 @@ Not done here (listed in the PR):
   collision with another clinic's row, so a pair it could leave is within one clinic.
 - The review's leads outside H3: `pdf_to_base64` in the safe globals, `email_body` embeds.
 - The restore half of H3: PR #51 (`031-restore-file-case`).
+- An external link attached to a clinic record is kept private, so upstream's own access check
+  compares it with other private links by the database's comparison: one in another case that
+  another clinic attached is refused (upstream's check, unchanged here).
+- A file another app removes from the File table directly (no `on_trash`) is left on disk until
+  the next run of a patch like this one.
 
 ## Acceptance (tests: `tests/test_private_file_case.py`)
 
@@ -112,5 +135,9 @@ Not done here (listed in the PR):
   its new URL, B still gets B's file, the attached field follows, and a second run changes nothing.
 - M1: a public file can't be made private onto a confusable URL (the file stays where it was); an
   upload that skips the rename (a `write_file` hook) is refused.
-- L1 (`tests/test_support_access.py`): a refused `/private/files/` request under a grant is logged.
+- L1 (`tests/test_support_access.py`): a refused `/private/files/` request under a grant is logged;
+  an error in that log still ends in the guard's refusal.
+- Review of PR #60: the patch survives an attachment to a removed DocType or field; external links
+  and public files named like another are stored as given; a deleted private file no row names is
+  removed from disk, and the patch moves one already left, so the PDF engines read neither.
 - Each of these fails with its fix taken out.
