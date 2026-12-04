@@ -31,8 +31,23 @@ before this app was installed (dock reviews of 2026-12-03, Nit 2).
 
 A user who saved their own arrangement of the rail still has to add the entry in Manage Dock: a
 user's layer is theirs, and nothing here writes it.
+
+`hide_healthcare_sidebar_items` takes Practitioner, Service Unit, Nursing and Reports off Marley's
+Healthcare sidebar for the whole site (decided by a person, 2026-12-04). It runs from the patch
+`v2_0.hide_healthcare_sidebar_items` and from `after_install`, for the same reason as above. Hiding
+is the site's layer, the one a Workspace Manager edits, so it applies to every desk user and they
+can bring a row back in the sidebar editor; it is not a permission, and the lists and reports still
+open by URL, search and the Healthcare home's shortcuts.
+
+The rows are named by what they link to, and the two sections by Marley's labels, through the key
+Frappe gives a row that links nowhere, so a site that relabelled one is still matched. A site with
+no layer gets one naming only these rows: a sidebar layer keeps every row it doesn't name, in
+Marley's order, so the rest of the sidebar and any row Marley adds later still come from Marley. A
+site that arranged its sidebar keeps its arrangement, and these rows are hidden in it. A user's
+own layer is theirs: one saved before this keeps the rows it shows.
 """
 
+import frappe
 from frappe.desk.doctype.dock.dock import (
 	dock_key,
 	drop_dock_caches,
@@ -73,3 +88,49 @@ def add_to_site_dock() -> None:
 	earlier = {dock_key(row) for row in stored[:former]}
 	at = sum(1 for e in rail if dock_key(e) in earlier)
 	save_site_dock(host, [*rail[:at], {**ENTRY, "hidden": stored[former]["hidden"]}, *rail[at:]])
+
+
+SIDEBAR = "Healthcare"
+HIDDEN_SECTIONS = ("Nursing", "Reports")
+HIDDEN_LINKS = (
+	("DocType", "Healthcare Practitioner"),
+	("DocType", "Healthcare Service Unit"),
+	("DocType", "Nursing Task"),
+	("Report", "Patient Appointment Analytics"),
+	("Report", "Lab Test Report"),
+	("Report", "Diagnosis Trends"),
+)
+
+
+def hide_healthcare_sidebar_items() -> None:
+	from frappe.desk.doctype.custom_sidebar.custom_sidebar import get_customization, save_site_sidebar
+	from frappe.desk.doctype.sidebar.sidebar import get_module_base, item_key
+
+	if not frappe.db.exists("Sidebar", SIDEBAR):
+		return
+
+	targets = {}
+	for row in get_module_base(SIDEBAR).rows:
+		if (row.get("type") == "Section Break" and row.get("label") in HIDDEN_SECTIONS) or (
+			row.get("type") == "Link" and (row.get("link_type"), row.get("link_to")) in HIDDEN_LINKS
+		):
+			targets[item_key(row)] = dict(row)
+
+	layer = get_customization(SIDEBAR, None)
+	rows = (
+		[row.as_dict() for row in frappe.get_doc("Custom Sidebar", layer.name).sidebar_items] if layer else []
+	)
+	changed = False
+	for row in rows:
+		if item_key(row) in targets and not row.hidden:
+			row.hidden = 1
+			changed = True
+
+	named = {item_key(row) for row in rows}
+	for key, row in targets.items():
+		if key not in named:
+			rows.append({**row, "hidden": 1, "added": 0})
+			changed = True
+
+	if changed:
+		save_site_sidebar(SIDEBAR, rows)
