@@ -157,6 +157,18 @@ def second_invoice(invoice):
 	return doc.name
 
 
+def settle_by_hand(invoice, posting_date=None):
+	"""A bank transfer entered as a Payment Entry: no webhook arrives."""
+	from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
+
+	entry = get_payment_entry("Sales Invoice", invoice)
+	entry.reference_no, entry.reference_date = "bank-transfer-1", posting_date or today()
+	if posting_date:
+		entry.posting_date = posting_date
+	entry.insert()
+	entry.submit()
+
+
 def status(company):
 	frappe.clear_document_cache("Clinic Account", company)
 	return lifecycle.status_of(company)
@@ -603,6 +615,28 @@ class TestBillingPeriods(BillingTestCase):
 			new.process(posting_date=day)
 		self.assertEqual(len(invoices(self.one)), 5)  # and it keeps invoicing
 
+	def test_a_suspended_clinic_is_still_invoiced(self):
+		"""The platform's Subscription for a clinic has the platform Company, so the suspension guard
+		on Subscription.process doesn't stop it: billing a Suspended clinic is what dunning needs
+		(PR #50 post-merge review L5). A guard that resolved the clinic from the party would."""
+		name = profile(self.one).subscription
+		deliver(event(PAYMENT_FAILED, self.one, invoice=self.invoice))
+		grace_ends_on = frappe.get_doc("Clinic Account", self.one).grace_ends_on
+		with freeze_time(grace_ends_on), patch.object(lifecycle, "_commit"):
+			lifecycle.daily()
+		self.assertEqual(status(self.one), lifecycle.SUSPENDED)
+		self.assertFalse(lifecycle.can(self.one, "write"))
+		# Paid by bank transfer: the clinic stays Suspended until billing.daily sees it, and
+		# ERPNext invoices the next period only once nothing is outstanding.
+		settle_by_hand(self.invoice)
+		day = getdate(frappe.db.get_value("Subscription", name, "current_invoice_start"))
+		with freeze_time(day):
+			frappe.get_doc("Subscription", name).process(posting_date=day)
+		self.assertEqual(status(self.one), lifecycle.SUSPENDED)
+		rows = invoices(self.one)
+		self.assertEqual(len(rows), 2)
+		self.assertEqual((getdate(rows[-1].from_date), rows[-1].grand_total), (day, 25))
+
 	def test_late_setup_never_bills_a_past_period(self):
 		frappe.db.delete("Clinic Billing Profile", {"company": self.one})
 		frappe.db.set_value("Clinic Account", self.one, "customer", None)
@@ -814,27 +848,17 @@ class TestSettingsAndHardening(BillingTestCase):
 class TestPaidUpAndOldDebt(BillingTestCase):
 	"""Re-review R2(b), S1, S2, S4."""
 
-	def settle_by_hand(self, invoice, posting_date=None):
-		from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
-
-		entry = get_payment_entry("Sales Invoice", invoice)
-		entry.reference_no, entry.reference_date = "bank-transfer-1", posting_date or today()
-		if posting_date:
-			entry.posting_date = posting_date
-		entry.insert()
-		entry.submit()
-
 	def test_daily_counts_a_backdated_settlement_entered_after_falling_behind(self):
 		# Re-review R3: an advance received earlier but reconciled now has an earlier
 		# accounting date; what counts is when it was entered.
 		deliver(event(PAYMENT_FAILED, self.one, invoice=self.invoice))
 		past_due_since = frappe.get_doc("Clinic Account", self.one).past_due_since
-		self.settle_by_hand(self.invoice, posting_date=add_days(past_due_since, -5))
+		settle_by_hand(self.invoice, posting_date=add_days(past_due_since, -5))
 		billing.daily()
 		self.assertEqual(status(self.one), lifecycle.ACTIVE)
 
 	def test_a_settlement_entered_before_falling_behind_doesnt_count(self):
-		self.settle_by_hand(self.invoice)
+		settle_by_hand(self.invoice)
 		lifecycle.payment_failed(self.one, "synthetic")  # behind since today
 		frappe.db.set_value(  # entered two days before the clinic fell behind
 			"Payment Ledger Entry",
@@ -898,7 +922,7 @@ class TestPaidUpAndOldDebt(BillingTestCase):
 		with freeze_time(grace_ends_on), patch.object(lifecycle, "_commit"):
 			lifecycle.daily()
 		self.assertEqual(status(self.one), lifecycle.SUSPENDED)
-		self.settle_by_hand(self.invoice)  # no webhook arrives
+		settle_by_hand(self.invoice)  # no webhook arrives
 		billing.daily()
 		self.assertEqual(status(self.one), lifecycle.ACTIVE)
 
