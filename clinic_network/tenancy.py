@@ -473,11 +473,17 @@ def validate_user_permission(doc, method=None):
 
 
 def validate_patient_portal_user(doc, method=None):
-	"""Patient.user_id makes a user a client of the patient's clinic: it may name only a user who
-	belongs to no other clinic and holds no staff, platform or superuser role (research R2)."""
+	"""Patient.user_id makes a user a client of the patient's clinic: it may name only an existing
+	account, by its exact name, that belongs to no other clinic and holds no staff, platform or
+	superuser role (research R2). An address with no account is refused for every caller: stored, it
+	would claim the address for this clinic before its owner joins any (post-merge review of PR #47,
+	H1). A clinic member never reaches the answers below for another clinic's or a platform account:
+	`user_links.has_permission` refuses every user outside their clinic first, with one answer."""
 	if not doc.get("user_id") or not doc.has_value_changed("user_id") or not clinic_companies():
 		return
 	user = doc.user_id
+	if frappe.db.get_value("User", user, "name") != user:
+		frappe.throw(_("{0} isn't the name of an account.").format(user), frappe.PermissionError)
 	refused = PLATFORM_STAFF_ROLES | SUPERUSER_ROLES
 	if user in ("Administrator", "Guest") or set(frappe.get_roles(user)) & refused:
 		frappe.throw(_("{0} can't be a portal client.").format(user), frappe.PermissionError)

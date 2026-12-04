@@ -6,12 +6,17 @@ refused with "User exists with Email x, Mobile y". M5: the @-mention list read e
 System Users. M6: Contact.validate linked any User with the contact's email.
 """
 
+from unittest.mock import patch
+
 import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
 
 from clinic_network import tenancy
+from clinic_network.scope import company_of
 from clinic_network.tests.fixtures import make_two_clinics, make_user
+from clinic_network.tests.test_patient_user_id import outcome
+from clinic_network.tests.test_tenancy import EndToEndCase
 
 MOBILE_B = "+15550142001"  # synthetic
 MENTIONS = "frappe.desk.search.get_names_for_mentions"
@@ -189,6 +194,19 @@ class TestContactSync(IntegrationTestCase):
 				self.assertEqual(after, before)
 				self.assertNotIn(mobile, self._numbers(contact))
 
+	def test_the_save_leaves_no_trace_of_who_saved_the_user(self):
+		"""Post-merge review M1: the save still wrote `modified_by` (whoever saved the User, shown with
+		their name on the Contact) and told the clinic's open forms and lists about it."""
+		for i, session in enumerate(("Guest", self.f.platform)):
+			with self.subTest(session=session):
+				contact = self._contact(self.f.B.staff)
+				fields = ["modified", "modified_by"]
+				before = frappe.db.get_value("Contact", contact, fields, as_dict=True)
+				with patch("frappe.publish_realtime") as realtime:
+					self._sync(self.f.B.staff, f"+1555014201{i}", session)  # synthetic
+				self.assertEqual(frappe.db.get_value("Contact", contact, fields, as_dict=True), before)
+				self.assertEqual([c for c in realtime.call_args_list if contact in repr(c)], [])
+
 	def test_the_own_clinics_user_still_syncs(self):
 		mobile = "+15550143001"  # synthetic
 		contact = self._contact(self.f.A.client)
@@ -253,3 +271,136 @@ class TestUserInfoEndpoints(IntegrationTestCase):
 		self.assertEqual(
 			self._named(self.f.platform, [self.f.A.staff, self.f.B.staff]), {self.f.A.staff, self.f.B.staff}
 		)
+
+
+class TestOwnProfileProbes(EndToEndCase):
+	"""Post-merge review M2: `User.mobile_no` and `username` are unique, so a member saving their own
+	profile ("My Settings") learned whether any account on the platform held a number or a
+	username. A clinic member gets one answer for any new value."""
+
+	def auth(self) -> dict:
+		return {"Authorization": f"token {self.api_key}:{self.api_secret}"}
+
+	def save_own(self, **values) -> tuple:
+		path = f"/api/resource/User/{self.f.A.staff}"
+		return outcome(self.request("put", path, self.f.A.domain, headers=self.auth(), json=values))
+
+	def stored(self, fieldname: str):
+		frappe.db.commit()  # a fresh snapshot: the request committed on its own connection
+		return frappe.db.get_value("User", self.f.A.staff, fieldname)
+
+	def test_a_taken_and_a_free_mobile_get_one_answer(self):
+		frappe.db.set_value("User", self.f.B.staff, "mobile_no", MOBILE_B)
+		frappe.db.commit()
+		before = self.stored("mobile_no")
+		taken = self.save_own(mobile_no=MOBILE_B)
+		self.assertEqual(self.stored("mobile_no"), before)
+		free = self.save_own(mobile_no=f"+1555019{frappe.generate_hash(length=4).translate(DIGITS)}")
+		self.assertEqual(self.stored("mobile_no"), before)
+		self.assertEqual(taken, free)
+		self.assertNotIn(MOBILE_B, " ".join(taken[2]))
+
+	def test_a_taken_and_a_free_username_get_one_answer(self):
+		username = f"bstaff{frappe.generate_hash(length=6)}"
+		frappe.db.set_value("User", self.f.B.staff, "username", username)
+		frappe.db.commit()
+		before = self.stored("username")
+		taken = self.save_own(username=username)
+		self.assertEqual(self.stored("username"), before)
+		free = self.save_own(username=f"free{frappe.generate_hash(length=6)}")
+		self.assertEqual(self.stored("username"), before)
+		self.assertEqual(taken, free)
+		self.assertNotIn(username, " ".join(taken[2]))
+
+	def test_other_profile_edits_still_save(self):
+		self.assertEqual(self.save_own(bio=f"Synthetic {frappe.generate_hash(length=6)}")[0], 200)
+		self.assertEqual(self.save_own(mobile_no="")[0], 200)  # removing one's number answers nothing
+
+
+# hex digits a-f to 0-5, for a synthetic phone number from a random hash
+DIGITS = str.maketrans("abcdef", "012345")
+
+
+class TestEmailTimelineProbe(EndToEndCase):
+	"""Post-merge review M3: Frappe links an email to every Contact with the address, site-wide, and
+	to the records those Contacts link; another clinic's Contact made the Communication refuse ("A
+	record can't link to another clinic's records") where any other address was accepted. Frappe's
+	"New Email" inserts it with permissions off, and with send_email=0 nothing is sent."""
+
+	MAKE = "frappe.core.doctype.communication.email.make"
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		# Its own subject, and everything removed in tearDownClass: the requests commit on their own
+		# connection, and other classes look for Communications on the same fixture Patient.
+		cls.subject = f"Timeline probe {frappe.generate_hash(length=8)}"
+		cls.sent = []
+		cls.relative, cls.relative_contact = {}, {}
+		for key in ("A", "B"):
+			cls.relative[key] = f"relative-{key.lower()}-{frappe.generate_hash(length=6)}@example.test"
+			cls.relative_contact[key] = (
+				frappe.get_doc(
+					{
+						"doctype": "Contact",
+						"first_name": f"Relative {key}",
+						"company": cls.f[key].company,
+						"email_ids": [{"email_id": cls.relative[key], "is_primary": 1}],
+						"links": [{"link_doctype": "Patient", "link_name": cls.f[key].patient}],
+					}
+				)
+				.insert()
+				.name
+			)
+		frappe.db.commit()
+
+	@classmethod
+	def tearDownClass(cls):
+		communications = frappe.get_all("Communication", filters={"subject": cls.subject}, pluck="name")
+		for name in set(communications) | set(cls.sent):
+			frappe.db.delete("Communication Link", {"parent": name})
+			frappe.db.delete("Communication", {"name": name})
+		for name in cls.relative_contact.values():
+			for child in ("Contact Email", "Contact Phone", "Dynamic Link"):
+				frappe.db.delete(child, {"parenttype": "Contact", "parent": name})
+			frappe.db.delete("Contact", {"name": name})
+		frappe.db.commit()
+		super().tearDownClass()
+
+	def send(self, recipient: str) -> tuple[tuple, set]:
+		"""(what the caller sees, (doctype, name) of each timeline link stored)."""
+		auth = {"Authorization": f"token {self.api_key}:{self.api_secret}"}
+		params = {
+			"doctype": "Patient",
+			"name": self.f.A.patient,
+			"recipients": recipient,
+			"subject": self.subject,
+			"content": "Synthetic",
+			"send_email": 0,
+		}
+		response = self.request(
+			"post", f"/api/method/{self.MAKE}", self.f.A.domain, headers=auth, json=params
+		)
+		seen = outcome(response)
+		name = ((response.json or {}).get("message") or {}).get("name")
+		if name:
+			self.sent.append(name)
+		frappe.db.commit()
+		links = frappe.get_all(
+			"Communication Link", filters={"parent": name}, fields=["link_doctype", "link_name"]
+		)
+		return seen, {(row.link_doctype, row.link_name) for row in links}
+
+	def test_another_clinics_contact_and_an_unknown_address_get_one_answer(self):
+		known, known_links = self.send(self.relative["B"])
+		unknown, unknown_links = self.send(f"nobody-{frappe.generate_hash(length=6)}@example.test")
+		self.assertEqual(known[0], 200, known)
+		self.assertEqual(known, unknown)
+		self.assertEqual(known_links, unknown_links)
+		self.assertNotIn(self.f.B.company, {company_of(dt, dn) for dt, dn in known_links})
+
+	def test_the_own_clinics_contact_is_still_linked(self):
+		seen, links = self.send(self.relative["A"])
+		self.assertEqual(seen[0], 200, seen)
+		self.assertIn(("Contact", self.relative_contact["A"]), links)
+		self.assertIn(("Patient", self.f.A.patient), links)

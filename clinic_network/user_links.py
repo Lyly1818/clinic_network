@@ -17,14 +17,29 @@ from clinic_network import api, tenancy
 CHECKED_PTYPES = frozenset({"create", "write", "submit"})
 
 
+# Fields that hold a user's name without being a Link: Frappe validates no link for them, and a
+# "Read Only" field isn't read-only on the server. Marley's Patient.user_id (the portal login) is one;
+# set through the REST API it told a clinic member whether an address had an account, and what kind
+# (post-merge review of PR #47, H1; specs/039-patient-user-id).
+USER_VALUE_FIELDTYPES = frozenset({"Read Only", "Data"})
+
+
+def _user_fields(meta) -> list[str]:
+	links = [df.fieldname for df in meta.get_link_fields() if df.options == "User"]
+	values = [
+		df.fieldname for df in meta.fields if df.fieldtype in USER_VALUE_FIELDTYPES and df.options == "User"
+	]
+	return links + values
+
+
 def user_link_fields(doctype: str) -> list[tuple[str | None, str]]:
-	"""(table fieldname or None, fieldname) of each Link-to-User field of the DocType and of its
-	child tables, custom fields included."""
+	"""(table fieldname or None, fieldname) of each field that names a user (Link to User, or a Read
+	Only or Data field whose options are User) of the DocType and of its child tables, custom fields
+	included."""
 	meta = frappe.get_meta(doctype)
-	fields = [(None, df.fieldname) for df in meta.get_link_fields() if df.options == "User"]
+	fields = [(None, fieldname) for fieldname in _user_fields(meta)]
 	for table in meta.get_table_fields():
-		child = frappe.get_meta(table.options)
-		fields += [(table.fieldname, df.fieldname) for df in child.get_link_fields() if df.options == "User"]
+		fields += [(table.fieldname, fieldname) for fieldname in _user_fields(frappe.get_meta(table.options))]
 	return fields
 
 
@@ -288,6 +303,59 @@ def keep_foreign_user_details_out(doc, method=None):
 	for df in doc.meta.fields:
 		if df.fieldtype in frappe.model.table_fields or df.fieldtype not in frappe.model.no_value_fields:
 			doc.set(df.fieldname, before.get(df.fieldname))
+	# No trace either: `modified_by` would name whoever saved the User, and the clinic's open forms
+	# and lists would hear of the save (post-merge review M1).
+	doc.modified, doc.modified_by = before.modified, before.modified_by
+	doc.flags.notify_update = False
+
+
+UNIQUE_PROFILE_FIELDS = ("mobile_no", "username")
+
+
+def refuse_unique_profile_values(doc, method=None):
+	"""User before_validate. `mobile_no` and `username` are unique site-wide: a clinic member saving
+	their own profile learned whether any account on the platform held a number ("Mobile No must be
+	unique") or a username ("Username x already exists") (post-merge review M2). For a clinic member,
+	any new value is refused, whoever holds it or not, with one answer; removing one's own is allowed.
+	The platform sets them."""
+	if frappe.flags.get("cross_clinic") or tenancy.access()[0] != tenancy.CLINIC:
+		return
+	for fieldname in UNIQUE_PROFILE_FIELDS:
+		if doc.get(fieldname) and (doc.is_new() or doc.has_value_changed(fieldname)):
+			frappe.throw(_("Mobile numbers and usernames are set by the platform."), frappe.PermissionError)
+
+
+def drop_other_clinics_contacts(doc, method=None):
+	"""Communication validate. For an email, Frappe links every Contact that has a sender's or
+	recipient's address, site-wide, and the records each Contact links. `scope.validate_clinic`
+	(a "*" hook, so it runs after this one) then refused an address that another clinic's Contact
+	holds and accepted any other: a clinic member learned that another clinic knows the address,
+	without sending anything (post-merge review M3). For a clinic member, those Contacts and the
+	records Frappe added from any Contact that belong to another clinic are dropped, so every
+	address gets one outcome. A link the member names that no Contact brought is still refused."""
+	if frappe.flags.get("cross_clinic") or not doc.get("timeline_links"):
+		return
+	kind, clinic = tenancy.access()
+	if kind != tenancy.CLINIC:
+		return
+	from clinic_network.scope import company_of
+
+	others = tenancy.clinic_companies() - {clinic}
+	dropped = set()
+	for contact in {row.link_name for row in doc.timeline_links if row.link_doctype == "Contact"}:
+		links = frappe.get_all(
+			"Dynamic Link",
+			filters={"parenttype": "Contact", "parent": contact, "parentfield": "links"},
+			fields=["link_doctype", "link_name"],
+		)
+		brought = {(row.link_doctype, row.link_name) for row in links}
+		if company_of("Contact", contact) in others:
+			dropped |= {("Contact", contact)} | brought
+		else:
+			dropped |= {link for link in brought if company_of(*link) in others}
+	if dropped:
+		kept = [row for row in doc.timeline_links if (row.link_doctype, row.link_name) not in dropped]
+		doc.set("timeline_links", kept)
 
 
 def visible_users(users) -> list[str]:

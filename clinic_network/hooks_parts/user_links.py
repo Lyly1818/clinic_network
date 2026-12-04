@@ -1,6 +1,7 @@
 """Link-to-User values written by clinic members stay inside their clinic (spec 3.4; specs/012)."""
 
-# A permission hook is the only generic hook Frappe runs before its link validation.
+# A permission hook is the only generic hook Frappe runs before its link validation. It covers
+# Patient.user_id too, a "Read Only" field naming a User (post-merge review of PR #47 H1; specs/039).
 has_permission = {"*": "clinic_network.user_links.has_permission"}
 
 # These save with ignore_permissions, which skips the hook above: check the users they name first.
@@ -27,5 +28,10 @@ doc_events = {
 			"clinic_network.user_links.clear_foreign_contact_user",
 			"clinic_network.user_links.keep_foreign_user_details_out",
 		]
-	}
+	},
+	# A unique mobile number or username answered "does any account hold this?" (post-merge review M2).
+	"User": {"before_validate": "clinic_network.user_links.refuse_unique_profile_values"},
+	# Another clinic's Contact with an email's address made the Communication refuse (post-merge
+	# review M3). A DocType hook runs before the "*" ones, so before scope.validate_clinic.
+	"Communication": {"validate": "clinic_network.user_links.drop_other_clinics_contacts"},
 }
