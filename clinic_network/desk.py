@@ -36,15 +36,21 @@ user's layer is theirs, and nothing here writes it.
 Healthcare sidebar for the whole site (decided by a person, 2026-12-04). It runs from the patch
 `v2_0.hide_healthcare_sidebar_items` and from `after_install`, for the same reason as above. Hiding
 is the site's layer, the one a Workspace Manager edits, so it applies to every desk user and they
-can bring a row back in the sidebar editor; it is not a permission, and the lists and reports still
-open by URL, search and the Healthcare home's shortcuts.
+can bring a row back in the sidebar editor. It is not a permission: the lists and reports still
+open by URL and search, and Practitioner and Service Unit from the Healthcare home's shortcuts.
+Marley lists some of them in other sidebars too (Service Unit, Nursing Task, Patient Appointment
+Analytics), which keep them, and which those pages now open under.
 
-The rows are named by what they link to, and the two sections by Marley's labels, through the key
-Frappe gives a row that links nowhere, so a site that relabelled one is still matched. A site with
-no layer gets one naming only these rows: a sidebar layer keeps every row it doesn't name, in
-Marley's order, so the rest of the sidebar and any row Marley adds later still come from Marley. A
-site that arranged its sidebar keeps its arrangement, and these rows are hidden in it. A user's
-own layer is theirs: one saved before this keeps the rows it shows.
+The layer is saved as the sidebar editor saves it: the whole arrangement the site has, with these
+rows hidden in place. A layer naming only them would be an arrangement that puts what it names
+first, so a workspace added later, or a row brought back in the editor, would go above Home and
+become what the module opens on (review of 040, H1). The cost is the editor's: a row Marley adds
+in a later release goes at the end of the sidebar until a Workspace Manager places it.
+
+The links are named by what they open. A section is named by Marley's label, through the key
+Frappe gives a row that links nowhere, so a site that relabelled one is still matched, and every
+row in it goes with it, one the site put there included. A site's own order, labels and hidden
+rows are kept. A user's own layer is theirs: one saved before this keeps the rows it shows.
 """
 
 import frappe
@@ -103,34 +109,31 @@ HIDDEN_LINKS = (
 
 
 def hide_healthcare_sidebar_items() -> None:
-	from frappe.desk.doctype.custom_sidebar.custom_sidebar import get_customization, save_site_sidebar
+	from frappe.desk.doctype.custom_sidebar.custom_sidebar import layer_arrangement, save_site_sidebar
 	from frappe.desk.doctype.sidebar.sidebar import get_module_base, item_key
 
 	if not frappe.db.exists("Sidebar", SIDEBAR):
 		return
 
-	targets = {}
+	sections, links = set(), set()
 	for row in get_module_base(SIDEBAR).rows:
-		if (row.get("type") == "Section Break" and row.get("label") in HIDDEN_SECTIONS) or (
-			row.get("type") == "Link" and (row.get("link_type"), row.get("link_to")) in HIDDEN_LINKS
-		):
-			targets[item_key(row)] = dict(row)
+		if row.get("type") == "Section Break" and row.get("label") in HIDDEN_SECTIONS:
+			sections.add(item_key(row))
+		elif row.get("type") == "Link" and (row.get("link_type"), row.get("link_to")) in HIDDEN_LINKS:
+			links.add(item_key(row))
 
-	layer = get_customization(SIDEBAR, None)
-	rows = (
-		[row.as_dict() for row in frappe.get_doc("Custom Sidebar", layer.name).sidebar_items] if layer else []
-	)
-	changed = False
-	for row in rows:
-		if item_key(row) in targets and not row.hidden:
-			row.hidden = 1
-			changed = True
-
-	named = {item_key(row) for row in rows}
-	for key, row in targets.items():
-		if key not in named:
-			rows.append({**row, "hidden": 1, "added": 0})
+	arrangement = layer_arrangement(SIDEBAR, None)
+	changed, in_hidden_section = False, False
+	for row in arrangement:
+		if row.get("type") == "Section Break":
+			in_hidden_section = item_key(row) in sections
+			hide = in_hidden_section
+		else:
+			in_hidden_section = in_hidden_section and bool(row.get("child"))
+			hide = in_hidden_section or item_key(row) in links
+		if hide and not row["hidden"]:
+			row["hidden"] = 1
 			changed = True
 
 	if changed:
-		save_site_sidebar(SIDEBAR, rows)
+		save_site_sidebar(SIDEBAR, arrangement)
