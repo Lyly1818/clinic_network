@@ -12,7 +12,7 @@ available"). Builds on [the lifecycle contract](../../002-clinic-account-lifecyc
 | Clinic member (staff or portal client), kind `clinic` | their clinic | yes |
 | Guest, platform role, member of several clinics (kinds `nobody` / `platform`) | the record's `company`, when it is a clinic | yes, for writes (they rarely reach one: Wave 1 already refuses them) |
 | Administrator, System Manager outside clinics, `api.cross_clinic(...)`, scheduler jobs run as Administrator (kind `all`) | — | no |
-| Recurring documents the scheduler creates for a clinic: Frappe's Auto Repeat (`create_documents`) and ERPNext's Subscription (`process`) | the reference document's `company` (Auto Repeat; else its own), the Subscription's `company` | yes: nothing is created, submitted, emailed or invoiced while the clinic can't `write` (specs/030) |
+| Recurring documents the scheduler creates for a clinic: Frappe's Auto Repeat (`create_documents`) and ERPNext's Subscription (`process`) | the reference document's `company` (Auto Repeat; else its own), the Subscription's `company`, else the default company (as ERPNext invoices) | yes: nothing is created, submitted, emailed or invoiced while the clinic can't `write` (specs/030) |
 | Anyone acting on a Company without a Clinic Account | — | no (`lifecycle.can()` is True) |
 
 Enforcement only ever adds refusals to Wave 1's; it never allows what Wave 1 refuses. Its

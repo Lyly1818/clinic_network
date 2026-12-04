@@ -117,6 +117,23 @@ class TestRecurringWhileSuspended(IntegrationTestCase):
 				doc.process(today())
 				self.assertEqual(upstream.called, runs)
 
+	def test_subscription_without_a_company_uses_the_default_company(self):
+		"""ERPNext invoices a Subscription with no `company` under the default company
+		(`create_invoice`), so that is its clinic (PR #50 post-merge review L2)."""
+		from erpnext.accounts.doctype.subscription.subscription import Subscription
+
+		doc = frappe.new_doc("Subscription")
+		self.assertFalse(doc.get("company"))
+		for status, runs in (("Suspended", False), ("Cancelled", False), ("Active", True)):
+			with (
+				self.subTest(status=status),
+				patch("erpnext.get_default_company", return_value=self.s.company),
+				patch.object(Subscription, "process") as upstream,
+			):
+				put_in(self.s.company, status)
+				doc.process(today())
+				self.assertEqual(upstream.called, runs)
+
 	def test_subscription_process_is_still_whitelisted(self):
 		"""The form's "Fetch Subscription Updates" calls it (PR #50 review M2)."""
 		frappe.new_doc("Subscription").is_whitelisted("process")
