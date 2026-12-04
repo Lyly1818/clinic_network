@@ -212,6 +212,12 @@ account_balance_timeline = passthrough_source(
 ed_arrivals_by_triage_level = passthrough_source(
 	"healthcare.emergency.dashboard_chart_source.ed_arrivals_by_triage_level.ed_arrivals_by_triage_level.get"
 )
+# Marley v16.10.0 on (dashboard rebuild 5e895c21): Inpatient Records by admission and discharge
+# time, counted through `get_chart_config` (frappe.get_list), with only an optional `company`
+# filter. An older Marley has no such module, and nothing calls this there.
+admissions_vs_discharges = passthrough_source(
+	"healthcare.healthcare.dashboard_chart_source.admissions_vs_discharges.admissions_vs_discharges.get"
+)
 
 
 @frappe.whitelist()

@@ -73,6 +73,24 @@ from `get_list`, items from a permission-applying query) and `account_balance_ti
     `filters`; A's own company passes in any case.
 - `tests/test_upstream_contract.py`: `test_every_upstream_chart_source_is_wrapped`.
 
+## Marley v16.10.0: `admissions_vs_discharges` (added 2026-12-04)
+
+Marley v16.10.0's dashboard rebuild (`5e895c21`) adds a seventh whitelisted source,
+`healthcare.healthcare.dashboard_chart_source.admissions_vs_discharges`: Inpatient Records by
+`admitted_datetime` and `discharge_datetime`, counted through `get_chart_config`
+(`frappe.get_list`), with `cache_source` and only an optional `company` filter. The nightly
+upstream-heads run failed `test_every_upstream_chart_source_is_wrapped` on it (red since
+2026-12-04). The pin is still v16.9.0, which has no such module.
+
+- `clinic_network.dashboards.admissions_vs_discharges` runs it as the other pass-through sources
+  do: unwrapped (never the shared `chart-data:` key), with `company` set to a clinic member's
+  clinic, and read on the Dashboard Chart record a `chart_name` names. Listed in the hooks part's
+  `_SOURCES`; on an older Marley the override is never called.
+- `tests/test_chart_sources.py`, `TestAdmissionsVsDischarges`: on a Marley without the source,
+  v16.10.0's code is put in place for the test. It covers the override (whitelisted, in
+  clinic_network), Clinic A's counts with B's company in any case or spacing, and a planted
+  `chart-data:` value, which is never returned.
+
 ## Not covered (follow-ups)
 
 - Number Card methods of type Custom (`number_card.method`) were not audited here.

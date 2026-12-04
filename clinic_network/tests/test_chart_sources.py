@@ -192,3 +192,163 @@ class TestCheckArgumentsCompanyNames(IntegrationTestCase):
 		for name in (a, a.lower(), f"{a} "):
 			with self.subTest(name=name):
 				tenancy.check_arguments(a, frappe._dict({"company": name}))
+
+
+ADMISSIONS = MARLEY.format("admissions_vs_discharges")
+
+
+def _marleys_admissions_vs_discharges():
+	"""Marley v16.10.0's `admissions_vs_discharges` source (dashboard rebuild 5e895c21), for a
+	pinned Marley without it: whitelisted, `cache_source`, counting Inpatient Records by admission
+	and discharge time through `get_chart_config`, with only an optional `company` filter."""
+	import types
+
+	from frappe.desk.doctype.dashboard_chart.dashboard_chart import get_chart_config
+	from frappe.utils import get_datetime
+	from frappe.utils.dashboard import cache_source
+
+	module = types.ModuleType(ADMISSIONS.rsplit(".", 1)[0])
+	series_names = {"admitted_datetime": "Admissions", "discharge_datetime": "Discharges"}
+
+	def conditions(filters):
+		if filters.get("company"):
+			return [["Inpatient Record", "company", "=", filters.get("company")]]
+		return []
+
+	def series_config(date_field, filters, period):
+		series = frappe._dict(
+			name=series_names[date_field],
+			document_type="Inpatient Record",
+			based_on=date_field,
+			chart_type="Count",
+		)
+		config = get_chart_config(
+			series,
+			conditions(filters),
+			period.timespan,
+			period.time_interval,
+			period.from_date,
+			period.to_date,
+		)
+		config["datasets"][0]["name"] = series.name
+		return config
+
+	def get(
+		chart_name=None,
+		chart=None,
+		no_cache=None,
+		filters=None,
+		from_date=None,
+		to_date=None,
+		timespan=None,
+		time_interval=None,
+		heatmap_year=None,
+	):
+		frappe.has_permission("Inpatient Record", "read", throw=True)
+		settings = frappe.get_doc("Dashboard Chart", chart_name) if chart_name else frappe._dict()
+		period = frappe._dict(
+			timespan=timespan or settings.timespan or "Last Quarter",
+			time_interval=time_interval or settings.time_interval or "Weekly",
+		)
+		if period.timespan == "Select Date Range":
+			period.from_date = get_datetime(from_date or settings.from_date)
+			period.to_date = get_datetime(to_date or settings.to_date)
+		configs = [series_config(field, frappe.parse_json(filters) or {}, period) for field in series_names]
+		return {
+			"labels": configs[0]["labels"],
+			"datasets": [config["datasets"][0] for config in configs],
+		}
+
+	get.__module__ = module.__name__
+	module.get = frappe.whitelist()(cache_source(get))
+	return module
+
+
+class TestAdmissionsVsDischarges(IntegrationTestCase):
+	"""Marley v16.10.0's `admissions_vs_discharges` (nightly upstream-heads CI red since 2026-12-04):
+	`cache_source` shares one result per chart name across clinics, and `company` is the caller's to
+	set. It counts through `get_chart_config` (frappe.get_list), so it runs unwrapped with the
+	caller's clinic as `company`, like the other pass-through sources."""
+
+	CHART = "CN Chart Source Admissions (Test)"
+
+	@classmethod
+	def setUpClass(cls):
+		import importlib
+		import sys
+		from unittest.mock import patch
+
+		super().setUpClass()
+		cls.f = make_two_clinics()
+		try:
+			importlib.import_module(ADMISSIONS.rsplit(".", 1)[0])
+		except ImportError:  # the pinned Marley: put v16.10.0's source in place
+			module = _marleys_admissions_vs_discharges()
+			cls.enterClassContext(patch.dict(sys.modules, {module.__name__: module}))
+		if not frappe.db.exists("Dashboard Chart", cls.CHART):
+			frappe.get_doc(
+				{
+					"doctype": "Dashboard Chart",
+					"chart_name": cls.CHART,
+					"chart_type": "Custom",
+					"source": "Department wise Patient Appointments",  # any saved Custom chart
+					"type": "Line",
+					"is_public": 1,
+					"filters_json": "{}",
+					"timespan": "Last Quarter",
+					"time_interval": "Weekly",
+					"roles": [{"role": role} for role in STAFF_ROLES],
+				}
+			).insert()
+		when = frappe.utils.add_days(frappe.utils.now_datetime(), -2)  # inside "Last Quarter"
+		for clinic, name in ((cls.f.A, "CN-CHART-ADM-A"), (cls.f.B, "CN-CHART-ADM-B")):
+			_insert(
+				"Inpatient Record",
+				name,
+				{
+					"company": clinic.company,
+					"patient": clinic.patient,
+					"status": "Discharged",
+					"admitted_datetime": when,
+					"discharge_datetime": when,
+				},
+			)
+
+	def call(self, **kwargs) -> dict:
+		return source(ADMISSIONS)(chart_name=self.CHART, **kwargs)
+
+	@staticmethod
+	def totals(data: dict) -> dict:
+		return {d["name"]: sum(d["values"]) for d in data["datasets"]}
+
+	def test_the_source_is_wrapped(self):
+		target = frappe.override_whitelisted_method(ADMISSIONS)
+		self.assertNotEqual(target, ADMISSIONS)
+		self.assertTrue(target.startswith("clinic_network."))
+		self.assertIn(frappe.get_attr(target), frappe.whitelisted)
+
+	def clinic_totals(self, clinic) -> dict:
+		with set_user("Administrator"):
+			totals = self.totals(self.call(filters=frappe.as_json({"company": clinic.company}), refresh=1))
+		self.assertTrue(all(totals.values()), totals)  # each clinic has a record in the period
+		return totals
+
+	def test_counts_only_the_callers_clinic(self):
+		own, b = self.clinic_totals(self.f.A), self.f.B.company
+		self.clinic_totals(self.f.B)
+		for filters in ({}, {"company": b}, {"company": b.upper()}, {"company": f"{b} "}):
+			with self.subTest(filters=filters), set_user(self.f.A.staff):
+				totals = self.totals(self.call(filters=frappe.as_json(filters), refresh=1))
+				self.assertEqual(totals, own)
+
+	def test_never_serves_the_shared_cache(self):
+		"""Another clinic's result kept under the chart's name is never returned."""
+		marker = {"labels": ["kept by another clinic"], "datasets": []}
+		frappe.cache.set_value(f"chart-data:{self.CHART}", frappe.as_json(marker))
+		try:
+			with set_user(self.f.A.staff):
+				data = self.call(filters="{}")
+		finally:
+			frappe.cache.delete_value(f"chart-data:{self.CHART}")
+		self.assertNotEqual(data, marker)
+		self.assertEqual(self.totals(data), self.clinic_totals(self.f.A))

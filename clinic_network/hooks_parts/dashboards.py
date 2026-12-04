@@ -5,6 +5,7 @@ _SOURCES = {
 		"department_wise_patient_appointments",
 		"insurance_claim_status",
 		"service_unit_type_wise_admission_status",
+		"admissions_vs_discharges",  # Marley v16.10.0 on; nothing calls it on an older Marley
 	),
 	"healthcare.emergency.dashboard_chart_source": ("ed_arrivals_by_triage_level",),
 	"erpnext.stock.dashboard_chart_source": ("warehouse_wise_stock_value", "stock_value_by_item_group"),
