@@ -274,11 +274,12 @@ class TestPrivateFileCase(IntegrationTestCase):
 
 	def test_m1_an_upload_that_skips_the_rename_is_refused(self):
 		"""A site's `write_file` hook (an object-storage app) never calls `save_file_on_filesystem`,
-		so the rename doesn't run; the row is refused before it is saved."""
+		so the rename doesn't run; the row is refused before it is saved. New content: upstream
+		reuses the URL of a row with the same content (an earlier test's)."""
 		name = self.b_url.rsplit("/", 1)[1]
 		with (
 			set_user(self.f.A.staff),
 			patch.object(scope.ClinicFileMixin, "_avoid_url_twins", lambda self: None),
 			self.assertRaises(frappe.ValidationError),
 		):
-			attach("Patient", self.f.A.patient, name.upper(), b"synthetic A twin")
+			attach("Patient", self.f.A.patient, name.upper(), f"synthetic A {name}".encode())
