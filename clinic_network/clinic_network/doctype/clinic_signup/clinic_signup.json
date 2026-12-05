@@ -1,7 +1,7 @@
 {
  "actions": [],
  "autoname": "hash",
- "creation": "2026-11-28 20:00:00.000000",
+ "creation": "2026-11-28 20:00:00",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -11,6 +11,8 @@
   "first_name",
   "last_name",
   "country",
+  "plan_code",
+  "just_me",
   "column_break_1",
   "status",
   "claimed_slug",
@@ -35,35 +37,35 @@
   {
    "fieldname": "clinic_name",
    "fieldtype": "Data",
-   "label": "Clinic Name",
-   "reqd": 1,
    "in_list_view": 1,
-   "read_only": 1
+   "label": "Clinic Name",
+   "read_only": 1,
+   "reqd": 1
   },
   {
+   "description": "Subdomain label: the clinic's address is this label, a dot, then the platform domain",
    "fieldname": "slug",
    "fieldtype": "Data",
-   "label": "Requested Address",
-   "reqd": 1,
    "in_list_view": 1,
+   "label": "Requested Address",
    "read_only": 1,
-   "description": "Subdomain label: <slug>.<platform domain>"
+   "reqd": 1
   },
   {
    "fieldname": "email",
    "fieldtype": "Data",
-   "options": "Email",
+   "in_standard_filter": 1,
    "label": "Admin Email",
-   "reqd": 1,
+   "options": "Email",
    "read_only": 1,
-   "in_standard_filter": 1
+   "reqd": 1
   },
   {
    "fieldname": "first_name",
    "fieldtype": "Data",
    "label": "First Name",
-   "reqd": 1,
-   "read_only": 1
+   "read_only": 1,
+   "reqd": 1
   },
   {
    "fieldname": "last_name",
@@ -74,8 +76,8 @@
   {
    "fieldname": "country",
    "fieldtype": "Link",
-   "options": "Country",
    "label": "Country",
+   "options": "Country",
    "read_only": 1
   },
   {
@@ -83,53 +85,53 @@
    "fieldtype": "Column Break"
   },
   {
+   "default": "Pending",
    "fieldname": "status",
    "fieldtype": "Select",
-   "label": "Status",
-   "options": "Pending\nVerified\nHeld\nProvisioned\nFailed\nExpired\nReleased",
-   "default": "Pending",
    "in_list_view": 1,
    "in_standard_filter": 1,
-   "read_only": 1,
-   "no_copy": 1
+   "label": "Status",
+   "no_copy": 1,
+   "options": "Pending\nVerified\nHeld\nProvisioned\nFailed\nExpired\nReleased",
+   "read_only": 1
   },
   {
    "fieldname": "claimed_slug",
    "fieldtype": "Data",
    "label": "Claimed Address",
-   "unique": 1,
+   "no_copy": 1,
    "read_only": 1,
-   "no_copy": 1
+   "unique": 1
   },
   {
+   "description": "Company name claimed at confirmation; created by the provisioning job.",
    "fieldname": "company",
    "fieldtype": "Data",
-   "label": "Company",
-   "unique": 1,
    "in_list_view": 1,
-   "read_only": 1,
+   "label": "Company",
    "no_copy": 1,
-   "description": "Company name claimed at confirmation; created by the provisioning job."
+   "read_only": 1,
+   "unique": 1
   },
   {
    "fieldname": "attempts",
    "fieldtype": "Int",
    "label": "Provisioning Attempts",
-   "read_only": 1,
-   "no_copy": 1
+   "no_copy": 1,
+   "read_only": 1
   },
   {
    "fieldname": "error",
    "fieldtype": "Small Text",
    "label": "Last Error",
-   "read_only": 1,
-   "no_copy": 1
+   "no_copy": 1,
+   "read_only": 1
   },
   {
+   "description": "Empty: a Virtual location is created.",
    "fieldname": "location_section",
    "fieldtype": "Section Break",
-   "label": "First Location",
-   "description": "Empty: a Virtual location is created."
+   "label": "First Location"
   },
   {
    "fieldname": "address_line1",
@@ -150,105 +152,114 @@
    "read_only": 1
   },
   {
+   "collapsible": 1,
    "fieldname": "verification_section",
    "fieldtype": "Section Break",
-   "label": "Verification",
-   "collapsible": 1
+   "label": "Verification"
   },
   {
    "fieldname": "token_hash",
    "fieldtype": "Data",
-   "label": "Token Hash",
    "hidden": 1,
-   "print_hide": 1,
-   "report_hide": 1,
-   "read_only": 1,
+   "label": "Token Hash",
    "no_copy": 1,
+   "print_hide": 1,
+   "read_only": 1,
+   "report_hide": 1,
    "search_index": 1
   },
   {
    "fieldname": "token_expires_on",
    "fieldtype": "Datetime",
    "label": "Link Expires On",
-   "read_only": 1,
-   "no_copy": 1
+   "no_copy": 1,
+   "read_only": 1
   },
   {
    "fieldname": "verified_on",
    "fieldtype": "Datetime",
    "label": "Verified On",
-   "read_only": 1,
-   "no_copy": 1
+   "no_copy": 1,
+   "read_only": 1
   },
   {
    "fieldname": "provisioned_on",
    "fieldtype": "Datetime",
    "label": "Provisioned On",
-   "read_only": 1,
-   "no_copy": 1
+   "no_copy": 1,
+   "read_only": 1
   },
   {
    "fieldname": "activation_hash",
    "fieldtype": "Data",
-   "label": "Activation Token Hash",
    "hidden": 1,
-   "print_hide": 1,
-   "report_hide": 1,
-   "read_only": 1,
+   "label": "Activation Token Hash",
    "no_copy": 1,
+   "print_hide": 1,
+   "read_only": 1,
+   "report_hide": 1,
    "search_index": 1
   },
   {
    "fieldname": "activation_expires_on",
    "fieldtype": "Datetime",
    "label": "Activation Link Expires On",
-   "read_only": 1,
-   "no_copy": 1
+   "no_copy": 1,
+   "read_only": 1
   },
   {
    "fieldname": "activated_on",
    "fieldtype": "Datetime",
    "label": "Activated On",
-   "read_only": 1,
-   "no_copy": 1
+   "no_copy": 1,
+   "read_only": 1
   },
   {
    "fieldname": "request_ip",
    "fieldtype": "Data",
    "label": "Request IP",
-   "read_only": 1,
-   "no_copy": 1
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "plan_code",
+   "fieldtype": "Data",
+   "label": "Plan",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "just_me",
+   "fieldtype": "Check",
+   "label": "Just Me",
+   "read_only": 1
   }
  ],
+ "link_display_mode": "Search",
  "links": [],
- "modified": "2026-11-29 14:00:00.000000",
+ "modified": "2026-12-05 09:34:02.404135",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Signup",
  "owner": "Administrator",
- "title_field": "clinic_name",
  "permissions": [
   {
-   "role": "System Manager",
+   "delete": 1,
    "read": 1,
    "report": 1,
-   "export": 0,
-   "print": 0,
-   "email": 0,
-   "delete": 1
+   "role": "System Manager"
   },
   {
-   "role": "Platform Admin",
+   "delete": 1,
    "read": 1,
    "report": 1,
-   "export": 0,
-   "print": 0,
-   "email": 0,
-   "delete": 1
+   "role": "Platform Admin"
   }
  ],
+ "row_format": "Dynamic",
  "sort_field": "creation",
  "sort_order": "DESC",
  "states": [],
+ "title_field": "clinic_name",
  "track_changes": 1
 }

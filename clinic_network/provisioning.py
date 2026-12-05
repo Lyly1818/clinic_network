@@ -3,7 +3,8 @@ specs/003-provisioning/contracts/provisioning.md).
 
 signup (guest, platform host) → email confirmation → verify_signup claims the slug and Company
 name and queues `provision`, which builds the whole clinic in one transaction. Provisioning knows
-nothing about billing: billing reacts to the Clinic Account's `Signup` lifecycle event.
+of billing only the plan the signup chose (billing.plans, specs/034-solo-plans/a1c-signup.md):
+billing reacts to the Clinic Account's `Signup` lifecycle event.
 """
 
 import hashlib
@@ -22,6 +23,7 @@ from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.utils import add_to_date, cint, escape_html, get_datetime, now_datetime, validate_email_address
 
 from clinic_network import domains, passwords, tenancy, transaction, user_links
+from clinic_network.billing import plans
 
 SIGNUP = "Clinic Signup"
 PENDING, VERIFIED, PROVISIONED, FAILED, EXPIRED = "Pending", "Verified", "Provisioned", "Failed", "Expired"
@@ -132,7 +134,14 @@ def _slug_taken(slug: str) -> bool:
 	)
 
 
-def _clean(clinic_name, email, first_name, last_name, country, address_line1, city, pincode) -> dict:
+def _clean(
+	clinic_name, email, first_name, last_name, country, address_line1, city, pincode, just_me=False
+) -> dict:
+	names = _clean_names(first_name, last_name)
+	if just_me:  # the clinic is the person (A1c)
+		clinic_name = " ".join(name for name in names.values() if name)
+		if len(clinic_name) > 80:
+			frappe.throw(_("Your name is too long for the clinic's name: untick Just me and enter one."))
 	clinic_name = " ".join(unicodedata.normalize("NFKC", clinic_name or "").split())
 	if not _CLINIC_NAME.fullmatch(clinic_name):
 		frappe.throw(_("Enter the clinic's name (2 to 80 letters, digits, spaces and & ' . , - ( ))."))
@@ -143,12 +152,6 @@ def _clean(clinic_name, email, first_name, last_name, country, address_line1, ci
 	email = (email or "").strip().lower()
 	if len(email) > 140 or not validate_email_address(email):
 		frappe.throw(_("Enter a valid email address."))
-	names = {}
-	for field, value, required in (("first_name", first_name, True), ("last_name", last_name, False)):
-		value = " ".join((value or "").split())
-		if (required or value) and (len(value) > 60 or not _PERSON_NAME.fullmatch(value)):
-			frappe.throw(_("Enter your first and last name."))
-		names[field] = value or None
 	country = country or domains.settings().default_country or "United States"
 	_require_open_country(country)
 	address = {"address_line1": address_line1, "city": city, "pincode": pincode}
@@ -160,6 +163,23 @@ def _clean(clinic_name, email, first_name, last_name, country, address_line1, ci
 	if any(len(v) > 140 or "<" in v or ">" in v for v in address.values() if v):
 		frappe.throw(_("Enter a plain street address."))
 	return {"clinic_name": clinic_name, "email": email, **names, "country": country, **address}
+
+
+def _clean_names(first_name, last_name) -> dict:
+	names = {}
+	for field, value, required in (("first_name", first_name, True), ("last_name", last_name, False)):
+		value = " ".join((value or "").split())
+		if (required or value) and (len(value) > 60 or not _PERSON_NAME.fullmatch(value)):
+			frappe.throw(_("Enter your first and last name."))
+		names[field] = value or None
+	return names
+
+
+def _signup_plan(plan_code: str | None) -> str | None:
+	"""A plan on sale, or the default for an empty choice. Any other value gets one answer."""
+	if plan_code and plan_code not in {p["plan_code"] for p in plans.on_sale()}:
+		frappe.throw(_("Choose a plan from the list."))
+	return plans.for_signup(plan_code)
 
 
 def _require_open_country(country: str | None) -> None:
@@ -207,16 +227,22 @@ def signup(
 	address_line1: str | None = None,
 	city: str | None = None,
 	pincode: str | None = None,
+	plan_code: str | None = None,
+	just_me: str | int | None = None,
 	challenge: str | None = None,
 ) -> str:
 	"""Record a pending signup and email a confirmation link. The answer is the same whatever
-	state the email address is in (no account enumeration)."""
+	state the email address is in (no account enumeration). `plan_code`: a plan on sale, empty for
+	the default; `just_me`: the clinic is the person, named after them (A1c)."""
 	_limit_per_ip("signup", SIGNUPS_PER_HOUR)
 	_platform_host_only()
 	_require_signup_open()
 	_check_challenge(challenge)
-	values = _clean(clinic_name, email, first_name, last_name, country, address_line1, city, pincode)
+	just_me = cint(just_me)
+	values = _clean(clinic_name, email, first_name, last_name, country, address_line1, city, pincode, just_me)
 	values["slug"] = check_slug(slug)
+	values["plan_code"] = _signup_plan(plan_code)
+	values["just_me"] = just_me
 	email = values["email"]
 	if not _mail_allowed(email):
 		return _received()
@@ -596,8 +622,8 @@ def _build(doc) -> None:
 	_create_account(doc, company)  # before any user of the clinic exists
 	_create_domain(company, host)
 	_create_location(doc, company)
-	_create_practitioner(doc, company)
 	user = _create_admin(doc, company)
+	_create_practitioner(doc, company, user.name if cint(doc.just_me) else None)
 	account = frappe.get_doc("Clinic Account", company)
 	account.primary_contact = user.name
 	account.save()
@@ -644,8 +670,13 @@ def _create_account(doc, company: str) -> None:
 	account = frappe.get_doc(
 		{"doctype": "Clinic Account", "clinic_name": doc.clinic_name, "company": company}
 	)
+	# The plan chosen at signup, or the default if a person took it off sale since; a site without
+	# plan rows keeps the account's insert default.
+	if plan_code := plans.for_signup(doc.plan_code):
+		account.plan_code = plan_code
+		account.flags.plan_change = True
 	account.flags.lifecycle_reason = _("Self-service signup {0}").format(doc.name)
-	account.insert()  # Trial; the account creates the clinic's data key (crypto)
+	account.insert()  # Trial or Active (the plan's trial); creates the clinic's data key (crypto)
 
 
 def _create_domain(company: str, host: str) -> None:
@@ -703,9 +734,10 @@ def _create_location(doc, company: str) -> str:
 	return unit.name
 
 
-def _create_practitioner(doc, company: str) -> None:
-	# Not linked to the admin's user: Marley would add a Healthcare Practitioner User Permission
-	# for all DocTypes, limiting the admin to that practitioner's records.
+def _create_practitioner(doc, company: str, user: str | None) -> None:
+	# Linked to the admin's user only for "Just me": Marley adds a Healthcare Practitioner User
+	# Permission for all DocTypes, limiting the admin to that practitioner's records. For a clinic of
+	# one that's the intent; an admin of a larger clinic would lose sight of colleagues' records.
 	frappe.get_doc(
 		{
 			"doctype": "Healthcare Practitioner",
@@ -713,6 +745,7 @@ def _create_practitioner(doc, company: str) -> None:
 			"last_name": doc.last_name,
 			"status": "Active",
 			"company": company,
+			"user_id": user,
 		}
 	).insert()
 

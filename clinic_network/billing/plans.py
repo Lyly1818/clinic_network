@@ -4,7 +4,7 @@ data-model.md; ADR-005 §1-2).
 Clinic Billing Settings holds one row per plan (Profile, Practice, Clinic). A row says what the plan
 costs, whether it is on sale, how long its trial is, and which features it includes: one Check per
 ADR-005 feature name. A clinic's Clinic Account names its row in `plan_code`, which changes only
-through billing (the `plan_change` flag): the patch now, `change_plan` (A1b) and signup (A1c) later.
+through billing (the `plan_change` flag): the patch, `change_plan` (A1b) and signup (A1c).
 """
 
 import frappe
@@ -20,7 +20,7 @@ PLAN_CODES = (PROFILE, PRACTICE, CLINIC)
 FEATURES = ("directory_profile", "booking_page", "messaging", "reminders", "checkins", "clinical_records")
 PUBLIC_FEATURES = frozenset({"directory_profile", "booking_page"})
 PLAN_FIELDS = ("plan_code", "pending_plan_code", "plan_changes_on")
-# Until signup chooses a plan (A1c), an account inserted without one keeps today's paid plan.
+# An account inserted without a plan (not by signup: the desk, fixtures) keeps today's paid plan.
 INSERT_DEFAULT = CLINIC
 SUBSCRIPTION_PLAN_PREFIX = "Clinic Network "
 LEGACY_PLAN_NAME = "Clinic Network Monthly"  # the Clinic row's plan: current subscriptions keep it
@@ -60,6 +60,35 @@ def trial_days(plan_code: str | None) -> int | None:
 	"""Days in Trial for a new account on the plan; None when the row can't be read."""
 	r = row(plan_code)
 	return None if r is None else cint(r.trial_days)
+
+
+def on_sale(s=None) -> list[dict]:
+	"""The plans a clinic may choose (signup, Change Plan): code, label, price, currency, features."""
+	return [
+		{
+			"plan_code": r.plan_code,
+			"label": r.label,
+			"monthly_price": r.monthly_price,
+			"currency": r.currency,
+			"features": [f for f in FEATURES if cint(r.get(f))],
+		}
+		for r in (s or settings()).get("plans") or []
+		if cint(r.on_sale)
+	]
+
+
+def default_for_signup(s=None) -> str | None:
+	"""The row marked default for signup; None on a site without rows (before the A1a patch)."""
+	return next(
+		(r.plan_code for r in (s or settings()).get("plans") or [] if cint(r.is_default_for_signup)),
+		None,
+	)
+
+
+def for_signup(plan_code: str | None) -> str | None:
+	"""The plan a new clinic gets (A1c): `plan_code` while it is on sale, otherwise the default."""
+	r = row(plan_code)
+	return r.plan_code if r is not None and cint(r.on_sale) else default_for_signup()
 
 
 # --- settings validation (Clinic Billing Settings validate) ---------------------------------------

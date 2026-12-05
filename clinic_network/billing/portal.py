@@ -92,17 +92,7 @@ def payment_method_url() -> str:
 def plans_on_sale() -> list[dict]:
 	"""The plans the clinic may move to (A1b): price, currency and features of each row on sale."""
 	_clinic_for_admin()
-	return [
-		{
-			"plan_code": r.plan_code,
-			"label": r.label,
-			"monthly_price": r.monthly_price,
-			"currency": r.currency,
-			"features": [f for f in plans.FEATURES if cint(r.get(f))],
-		}
-		for r in plans.settings().get("plans") or []
-		if cint(r.on_sale)
-	]
+	return plans.on_sale()
 
 
 @frappe.whitelist(methods=["POST"])
