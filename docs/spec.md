@@ -181,7 +181,7 @@ Clinical records are never deleted because of non-payment alone: a suspended cli
 ### 3.7 Public interface: `clinic_network.api`
 
 The only module other apps may import. Versioned; breaking changes bump the major version.
-Current version: v1.1 (`has_feature`, ADR-005).
+Current version: v1.2 (`has_feature` in v1.1, `send` in v1.2; ADR-005).
 
 | Function | Purpose |
 | --- | --- |
@@ -192,6 +192,7 @@ Current version: v1.1 (`has_feature`, ADR-005).
 | `registered_modules(company)` | Lists the clinical modules declared through each app's clinic\_modules hook and whether each is active for a clinic |
 | `cross_clinic(reason)` | Context manager for the rare code that must span clinics; every use logged |
 | `has_feature(company, feature) -> bool` | v1.1: whether the clinic's plan includes a feature (`directory_profile`, `booking_page`, `messaging`, `reminders`, `checkins`, `clinical_records`); ADR-005 |
+| `send(company, to, purpose, template, context, *, channel, key, reference) -> str` | v1.2: queue a message (WhatsApp or email) to a person of a clinic, with consent, lifecycle, plan, log and retries in one place; ADR-005, specs/036-messaging |
 
 ## 4. `mental_health` app: routing, roles and permissions
 
