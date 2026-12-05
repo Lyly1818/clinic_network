@@ -43,7 +43,12 @@ Internal to `clinic_network` (not part of `clinic_network.api`). Source spec: 3.
   (50) are **Held** (slug and name stay claimed); Platform Admins get one alert per hour.
 
 `signup(clinic_name, slug, email, first_name, last_name=None, country=None, address_line1=None,
-city=None, pincode=None, challenge=None)`
+city=None, pincode=None, plan_code=None, just_me=0, challenge=None)`
+
+- `plan_code` (specs/034-solo-plans/a1c-signup.md): a plan row on sale, empty for the row marked
+  default for signup. Anything else is refused with one text ("Choose a plan from the list.").
+- `just_me`: the clinic's name is the person's first and last name (`clinic_name` is ignored),
+  and the first practitioner is linked to the admin user.
 
 - Clinic names are NFKC-normalised; names mixing writing systems (Latin with Cyrillic, ...) and
   names or slugs containing a platform brand name (`brand_names`) are refused.
@@ -80,16 +85,19 @@ finishes (a killed worker) is marked Failed after 3 attempts; `retry` starts the
 
 1. Company (`company` name claimed at verification; an existing Company of that name is never
    adopted: the job fails instead).
-2. Clinic Account (`clinic_name`, `company`), inserted with `flags.lifecycle_reason` →
-   lifecycle event `Transition`, from `""` to `Trial`, source `Signup`. The data key is created by
-   the account.
+2. Clinic Account (`clinic_name`, `company`, `plan_code`: the signup's plan, or the default plan
+   if it was taken off sale since), inserted with `flags.lifecycle_reason` → lifecycle event
+   `Transition`, from `""` to `Trial` (or `Active` on a plan without a trial), source `Signup`. The
+   data key is created by the account.
 3. Clinic Domain `<slug>.<platform domain>`: `is_primary` 1, `dns_verified` 1, `tls_status`
    Active (wildcard certificate).
 4. First location: Healthcare Service Unit group (`is_group` 1, under the Company's root) named
    after the clinic with an Address, or "Virtual" with `is_virtual` 1.
-5. First practitioner (the admin's name, `company`; not linked to the admin user, see the PR).
-6. Clinic admin user (`Clinic Admin`, `Healthcare Administrator`), Company User Permission,
+5. Clinic admin user (`Clinic Admin`, `Healthcare Administrator`), Company User Permission,
    default Company; `Clinic Account.primary_contact` = that user.
+6. First practitioner (the admin's name, `company`). Linked to the admin user (`user_id`) only for
+   "Just me": Marley then restricts the admin to that practitioner's records (a Healthcare
+   Practitioner User Permission for all DocTypes).
 7. An **activation link** `<scheme>://<slug>.<platform domain>/clinic-activate?token=...` is
    emailed (Email Queue, so it is sent only if the transaction commits). See "Activation" below.
 

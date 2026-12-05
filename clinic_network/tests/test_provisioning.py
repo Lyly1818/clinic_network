@@ -403,7 +403,8 @@ class TestProvisioning(ProvisioningCase):
 		self.assertTrue(frappe.db.exists("Company", company))
 
 		account = frappe.get_doc("Clinic Account", company)
-		self.assertEqual(account.status, lifecycle.TRIAL)
+		# the default plan, Profile, has no trial (A1c; a chosen plan's trial: test_signup_plans)
+		self.assertEqual((account.plan_code, account.status), ("Profile", lifecycle.ACTIVE))
 		self.assertEqual(account.clinic_name, signup.clinic_name)
 		self.assertEqual(account.primary_contact, signup.email)
 		(event,) = frappe.get_all(
@@ -411,7 +412,7 @@ class TestProvisioning(ProvisioningCase):
 			filters={"company": company},
 			fields=["from_status", "to_status", "source", "reason"],
 		)
-		self.assertEqual((event.from_status or "", event.to_status, event.source), ("", "Trial", "Signup"))
+		self.assertEqual((event.from_status or "", event.to_status, event.source), ("", "Active", "Signup"))
 		self.assertIn(signup.name, event.reason)
 
 		domain_doc = frappe.get_doc("Clinic Domain", domain)
@@ -1150,7 +1151,7 @@ class TestProvisioningFailure(IntegrationTestCase):
 		with mailbox() as box:
 			provisioning.provision(name)
 		self.assertEqual(frappe.db.get_value("Clinic Signup", name, "status"), "Provisioned")
-		self.assertEqual(lifecycle.status_of(company), lifecycle.TRIAL)
+		self.assertEqual(lifecycle.status_of(company), lifecycle.ACTIVE)  # Profile: no trial
 		self.assertEqual(len(box.to(email)), 1)
 
 	def test_a_commit_inside_the_company_insert_aborts_the_build(self):
