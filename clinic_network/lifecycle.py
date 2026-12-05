@@ -46,7 +46,16 @@ PURGE_NOTICE_DAYS = (30, 7)  # plus the notice at cancellation
 
 # --- capabilities (spec 3.6 "Clinic can") ----------------------------------------------------------
 
-CAPABILITIES = ("sign_in", "read", "write", "create_appointments", "export", "sign_started_notes")
+# send_messages: api.send (ADR-005 §3); account messages ask sign_in instead.
+CAPABILITIES = (
+	"sign_in",
+	"read",
+	"write",
+	"create_appointments",
+	"export",
+	"sign_started_notes",
+	"send_messages",
+)
 _EVERYTHING = frozenset(CAPABILITIES)
 ALLOWED = {
 	TRIAL: _EVERYTHING,
