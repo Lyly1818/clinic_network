@@ -2,7 +2,7 @@
 
 clinic_scope = {
 	"direct": ["Clinic Directory Listing", "Clinic Directory Consent"],
-	"via_parent": ["Clinic Directory Provider"],
+	"via_parent": ["Clinic Directory Provider", "Clinic Directory Session Type", "Clinic Directory Licence"],
 }
 
 _DROP = "clinic_network.directory.clear_cache"

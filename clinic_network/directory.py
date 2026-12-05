@@ -7,21 +7,39 @@ the directory the moment it stops being Trial or Active.
 
 A provider is published only with their own consent (FR-008): the clinic proposes a row, and the
 practitioner's linked user (Healthcare Practitioner.user_id), staff of that clinic only, consents
-to the exact public name and specialty from their consent page. They can withdraw at any time.
+to the exact public name and specialty, and to their public profile (specs/035-public-profile), from
+their consent page. They can withdraw at any time.
+
+The public profiles are read through three Guest endpoints for the web client (`list_therapists`,
+`get_therapist`, `therapist_photo`), from the same cached projection.
 """
 
+import json
+import re
 from contextlib import suppress
 from urllib.parse import urlparse
 
 import frappe
 import redis
 from frappe import _
-from frappe.utils import add_days, escape_html, format_datetime, get_datetime, now_datetime
+from frappe.utils import (
+	add_days,
+	cint,
+	escape_html,
+	flt,
+	format_datetime,
+	get_datetime,
+	getdate,
+	now_datetime,
+	today,
+)
 
-from clinic_network import api, domains, lifecycle, support_access, tenancy
+from clinic_network import api, domains, lifecycle, provisioning, support_access, tenancy
 
 LISTING = "Clinic Directory Listing"
 PROVIDER = "Clinic Directory Provider"
+SESSION_TYPE = "Clinic Directory Session Type"
+LICENCE = "Clinic Directory Licence"
 CONSENT = "Clinic Directory Consent"
 PRACTITIONER = "Healthcare Practitioner"
 ADMIN_ROLE = "Clinic Admin"
@@ -38,6 +56,61 @@ LINK_NOTICE_DAYS = 30  # a consent by an account linked more recently than this 
 
 CLINIC_KEYS = ("booking_link", "languages", "location", "name", "providers", "specialty", "virtual")
 PROVIDER_KEYS = ("booking_link", "languages", "location", "name", "specialty", "virtual")
+# A public therapist (list_therapists, get_therapist): the web client's row names (spec 035).
+THERAPIST_KEYS = (
+	"accepts_new_clients",
+	"approach",
+	"availability_exceptions",
+	"availability_rules",
+	"bio",
+	"booking_link",
+	"city",
+	"clinic_name",
+	"country",
+	"formats",
+	"free_consult",
+	"full_name",
+	"id",
+	"instant_booking",
+	"is_sample",
+	"kind",
+	"languages",
+	"licences",
+	"photo",
+	"presence",
+	"quote",
+	"services",
+	"slug",
+	"specialities",
+	"styles",
+	"therapist_licences",
+	"title",
+	"years_experience",
+)
+# get_therapist adds the profile page's "Approach" and "Care details" text.
+PROFILE_KEYS = ("ages", "also_helps_with", "approach_name", "approach_why", "care_types", "methods")
+# The practitioner's own public fields: the consent covers them (with name and specialty). The
+# clinic's settings (slug, location, formats, languages, prices, ...) may change without asking.
+PERSONAL_FIELDS = (
+	"title",
+	"kind",
+	"years_experience",
+	"approach",
+	"specialities",
+	"styles",
+	"quote",
+	"bio",
+	*PROFILE_KEYS,
+)
+KINDS = ("psychologist", "couples", "child")
+SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+SLUG_LENGTH = (3, 60)
+COUNTRY = re.compile(r"[A-Z]{2}")
+BIO_LENGTH, QUOTE_LENGTH = 600, 280
+# A photo is served from the platform's domain: only these, recognised by their first bytes (never
+# SVG or anything a browser could run).
+PHOTO_TYPES = {b"\xff\xd8\xff": "image/jpeg", b"\x89PNG\r\n\x1a\n": "image/png"}
+READS_PER_HOUR = 3600  # per IP; the web client's server reads from one address (spec 035)
 
 # The allow-list: every field the directory reads. Nothing is read from Company or Patient.
 LISTING_FIELDS = [
@@ -49,6 +122,8 @@ LISTING_FIELDS = [
 	"virtual",
 	"languages",
 	"booking_link",
+	"country",
+	"currency",
 ]
 PROVIDER_FIELDS = [
 	"parent",
@@ -59,9 +134,35 @@ PROVIDER_FIELDS = [
 	"virtual",
 	"languages",
 	"booking_link",
+	"slug",
+	"in_person",
+	"photo",
+	"instant_booking",
+	"free_consult",
+	"accepts_new_clients",
+	*PERSONAL_FIELDS,
 ]
+SESSION_TYPE_FIELDS = [
+	"name",
+	"parent",
+	"practitioner",
+	"session_name",
+	"minutes",
+	"format",
+	"sessions_count",
+	"price",
+	"active",
+]
+LICENCE_FIELDS = ["parent", "practitioner", "country", "regulator", "number", "expires_on"]
 PRACTITIONER_FIELDS = ["name", "company", "practitioner_name", "user_id"]
-CONSENT_FIELDS = ["company", "practitioner", "user", "published_name", "published_specialty"]
+CONSENT_FIELDS = [
+	"company",
+	"practitioner",
+	"user",
+	"published_name",
+	"published_specialty",
+	"published_profile",
+]
 
 
 # --- values ----------------------------------------------------------------------------------------
@@ -105,10 +206,42 @@ def provider_specialty(row) -> str | None:
 	return (row.get("specialty") or "").strip() or None
 
 
-def consent_covers(consent, name: str | None, specialty: str | None) -> bool:
-	"""A consent covers a row while its public name and specialty are the ones consented to."""
-	return (consent.published_name or "") == (name or "") and (consent.published_specialty or "") == (
-		specialty or ""
+def _text(value) -> str | None:
+	return (value or "").strip() or None if isinstance(value, str) or value is None else value
+
+
+def _licence(row) -> dict:
+	return {
+		"country": _text(row.get("country")),
+		"regulator": _text(row.get("regulator")),
+		"number": _text(row.get("number")),
+		"expires_on": str(row.expires_on) if row.get("expires_on") else None,
+	}
+
+
+def personal_profile(row, licences=(), photo_hash: str | None = None) -> str:
+	"""The practitioner's own public fields as canonical JSON: what a consent covers besides the
+	name and specialty. `licences`: theirs; `photo_hash`: the photo's content hash."""
+	profile = {field: _text(row.get(field)) for field in PERSONAL_FIELDS}
+	profile["years_experience"] = cint(row.get("years_experience")) or None
+	profile["photo"] = photo_hash
+	profile["licences"] = sorted(
+		(_licence(licence) for licence in licences), key=lambda d: json.dumps(d, sort_keys=True)
+	)
+	return json.dumps(profile, sort_keys=True, separators=(",", ":"))
+
+
+# A consent given before profiles covers a row whose personal fields are all empty.
+EMPTY_PROFILE = personal_profile({})
+
+
+def consent_covers(consent, name: str | None, specialty: str | None, profile: str = EMPTY_PROFILE) -> bool:
+	"""A consent covers a row while its public name, specialty and personal profile are the ones
+	consented to."""
+	return (
+		(consent.published_name or "") == (name or "")
+		and (consent.published_specialty or "") == (specialty or "")
+		and (consent.get("published_profile") or EMPTY_PROFILE) == profile
 	)
 
 
@@ -136,6 +269,127 @@ def fill_provider_specialty(row) -> None:
 	published is on the row, visible and editable (and covered by the provider's consent)."""
 	if not provider_specialty(row) and row.practitioner:
 		row.specialty = frappe.db.get_value(PRACTITIONER, row.practitioner, "department") or None
+
+
+# --- public profiles: what a listing must hold (spec 035) -------------------------------------------
+
+
+def photo_type(content: bytes | None) -> str | None:
+	"""The image type of a photo from its first bytes: JPEG, PNG or WebP, else None."""
+	content = content or b""
+	if isinstance(content, str):  # File.get_content decodes what reads as text
+		content = content.encode()
+	for magic, kind in PHOTO_TYPES.items():
+		if content.startswith(magic):
+			return kind
+	if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+		return "image/webp"
+	return None
+
+
+def _photo_file(listing: str, file_url: str | None):
+	"""The File a provider row's photo names, if it is attached to this listing (else None)."""
+	if not file_url:
+		return None
+	return frappe.db.get_value(
+		"File",
+		{"file_url": file_url, "attached_to_doctype": LISTING, "attached_to_name": listing, "is_folder": 0},
+		["name", "content_hash"],
+		as_dict=True,
+	)
+
+
+def _slug_taken(slug: str, listing: str) -> bool:
+	"""Whether another listing (any clinic's) uses `slug`. Reads only whether one exists."""
+	with api.cross_clinic("Directory: check that a profile address is free"):
+		return bool(
+			frappe.get_all(
+				PROVIDER,
+				filters={"parenttype": LISTING, "slug": slug, "parent": ["!=", listing]},
+				limit=1,
+				pluck="name",
+			)
+		)
+
+
+def validate_profiles(doc) -> None:
+	"""Clinic Directory Listing validate: the public profile fields, session types and licences."""
+	doc.country = (doc.country or "").strip().upper() or None
+	if doc.country and not COUNTRY.fullmatch(doc.country):
+		frappe.throw(_("Country must be a two-letter code, such as ZA."))
+	before = doc.get_doc_before_save()
+	old_slugs = {row.name: row.slug for row in (before.providers if before else [])}
+	providers, seen = set(), set()
+	for row in doc.providers:
+		providers.add(row.practitioner)
+		row.slug = (row.slug or "").strip() or None
+		for field in ("specialities", "styles"):
+			row.set(field, normalise_languages(row.get(field)) or None)
+		label = _("Row {0}").format(row.idx)
+		if len(row.bio or "") > BIO_LENGTH:
+			frappe.throw(_("{0}: the bio has at most {1} characters.").format(label, BIO_LENGTH))
+		if len(row.quote or "") > QUOTE_LENGTH:
+			frappe.throw(_("{0}: the quote has at most {1} characters.").format(label, QUOTE_LENGTH))
+		if row.photo and (not before or row.photo != _before_value(before, row, "photo")):
+			_validate_photo(doc.name, row.photo, label)
+		if not row.slug:
+			continue
+		if not (SLUG_LENGTH[0] <= len(row.slug) <= SLUG_LENGTH[1] and SLUG.fullmatch(row.slug)):
+			frappe.throw(
+				_(
+					"{0}: the address must be {1} to {2} lower-case letters or digits, in words joined by "
+					"single hyphens (for example amira-k)."
+				).format(label, *SLUG_LENGTH)
+			)
+		if row.slug in seen or (row.slug != old_slugs.get(row.name) and _slug_taken(row.slug, doc.name)):
+			frappe.throw(_("The address {0} is taken. Please choose another.").format(row.slug))
+		seen.add(row.slug)
+		if not (row.title or "").strip() or row.kind not in KINDS or cint(row.years_experience) <= 0:
+			frappe.throw(
+				_("{0}: a public profile needs a title, a kind and the years of experience.").format(label)
+			)
+		if not (row.virtual or row.in_person):
+			frappe.throw(_("{0}: a public profile offers virtual or in-person sessions.").format(label))
+		if not doc.country:
+			frappe.throw(_("A public profile needs the listing's country."))
+	for row in doc.session_types:
+		label = _("Session type row {0}").format(row.idx)
+		if row.practitioner not in providers:
+			frappe.throw(_("{0}: the practitioner isn't a provider in this listing.").format(label))
+		if cint(row.minutes) <= 0:
+			frappe.throw(_("{0}: the length must be more than 0 minutes.").format(label))
+		if row.sessions_count in (None, ""):
+			row.sessions_count = 1
+		if cint(row.sessions_count) < 1:
+			frappe.throw(_("{0}: a session type has at least 1 session.").format(label))
+		if flt(row.price) < 0:
+			frappe.throw(_("{0}: the price can't be negative.").format(label))
+		if flt(row.price) and not doc.currency:
+			frappe.throw(_("Choose the currency of the session prices."))
+		row.currency = doc.currency
+	for row in doc.licences:
+		row.country = (row.country or "").strip().upper()
+		if row.practitioner not in providers:
+			frappe.throw(
+				_("Licence row {0}: the practitioner isn't a provider in this listing.").format(row.idx)
+			)
+		if not COUNTRY.fullmatch(row.country):
+			frappe.throw(_("Licence row {0}: country must be a two-letter code, such as ZA.").format(row.idx))
+
+
+def _before_value(before, row, field):
+	for old in before.providers:
+		if old.name == row.name:
+			return old.get(field)
+	return None
+
+
+def _validate_photo(listing: str, file_url: str, label: str) -> None:
+	file = _photo_file(listing, file_url)
+	if not file:
+		frappe.throw(_("{0}: upload the photo to this listing.").format(label))
+	if not photo_type(frappe.get_doc("File", file.name).get_content()):
+		frappe.throw(_("{0}: the photo must be a JPEG, PNG or WebP image.").format(label))
 
 
 # --- build (cached) --------------------------------------------------------------------------------
@@ -201,6 +455,22 @@ def _build() -> list[dict]:
 		consenting = _staff_only_of(
 			{c.user for c in consents.values()}, {c.user: c.company for c in consents.values()}
 		)
+		parents = {"parenttype": LISTING, "parent": ["in", [d.name for d in listings] or [""]]}
+		session_types = frappe.get_all(
+			SESSION_TYPE, filters={**parents, "active": 1}, fields=SESSION_TYPE_FIELDS, order_by="idx asc"
+		)
+		licences = frappe.get_all(LICENCE, filters=parents, fields=LICENCE_FIELDS, order_by="idx asc")
+		photos = {
+			(row.parent, row.photo): file for row in rows if (file := _photo_file(row.parent, row.photo))
+		}
+		fractions = {
+			c.name: cint(c.fraction_units) or 100
+			for c in frappe.get_all(
+				"Currency",
+				filters={"name": ["in", [d.currency for d in listings if d.currency] or [""]]},
+				fields=["name", "fraction_units"],
+			)
+		}
 	built = []
 	for listing in listings:
 		clinic = {
@@ -211,36 +481,141 @@ def _build() -> list[dict]:
 			"languages": _languages(listing.languages),
 			"booking_link": _link(listing.booking_link),
 		}
-		providers = []
+		providers, therapists = [], []
 		for row in rows:
 			practitioner = practitioners.get(row.practitioner)
 			if row.parent != listing.name or not practitioner or practitioner.company != listing.company:
 				continue
 			consent = consents.get((listing.company, practitioner.name))
 			name, specialty = provider_name(row, practitioner.practitioner_name), provider_specialty(row)
+			own_licences = [
+				licence
+				for licence in licences
+				if licence.parent == listing.name and licence.practitioner == practitioner.name
+			]
+			photo = photos.get((listing.name, row.photo))
+			profile = personal_profile(row, own_licences, photo.content_hash if photo else None)
 			if (
 				not consent
 				or not practitioner.user_id
 				or consent.user != practitioner.user_id  # the link moved to another account
 				or consent.user not in consenting
-				or not consent_covers(consent, name, specialty)  # changed since: needs fresh consent
+				or not consent_covers(consent, name, specialty, profile)  # changed: needs fresh consent
 			):
 				continue
-			providers.append(
-				{
-					"name": name,
-					"specialty": specialty,
-					"location": row.location or clinic["location"],
-					"virtual": bool(row.virtual),
-					"languages": _languages(row.languages) or clinic["languages"],
-					"booking_link": _link(row.booking_link) or clinic["booking_link"],
-				}
-			)
+			provider = {
+				"name": name,
+				"specialty": specialty,
+				"location": row.location or clinic["location"],
+				"virtual": bool(row.virtual),
+				"languages": _languages(row.languages) or clinic["languages"],
+				"booking_link": _link(row.booking_link) or clinic["booking_link"],
+			}
+			providers.append(provider)
+			own_sessions = [
+				s for s in session_types if s.parent == listing.name and s.practitioner == practitioner.name
+			]
+			if therapist := _therapist(
+				listing,
+				row,
+				provider,
+				own_sessions,
+				own_licences,
+				photo,
+				fractions.get(listing.currency, 100),
+			):
+				therapists.append(therapist)
 		providers.sort(key=lambda p: (p["name"] or "").casefold())
+		therapists.sort(key=lambda t: (t["entry"]["full_name"] or "").casefold())
 		# `company` stays out of the public entry: kept beside it for the live status check only
-		built.append({"company": listing.company, "entry": {**clinic, "providers": providers}})
+		built.append(
+			{
+				"company": listing.company,
+				"entry": {**clinic, "providers": providers},
+				"therapists": therapists,
+			}
+		)
 	built.sort(key=lambda b: (b["entry"]["name"] or "").casefold())
 	return built
+
+
+def _therapist(listing, row, provider: dict, sessions, licences, photo, fraction: int) -> dict | None:
+	"""A published provider as a public therapist (THERAPIST_KEYS, and PROFILE_KEYS apart), or None
+	when the row has no address or lacks what the web client needs. `photo` (the File's name and
+	content hash) stays beside the entry, never in it."""
+	formats = [f for f, on in (("virtual", row.virtual), ("in_person", row.in_person)) if on]
+	if (
+		not row.slug
+		or not (row.title or "").strip()
+		or row.kind not in KINDS
+		or cint(row.years_experience) <= 0
+		or not formats
+		or not provider["languages"]
+		or not listing.country
+	):
+		return None
+	current = [
+		licence
+		for licence in licences
+		if not licence.expires_on or getdate(licence.expires_on) >= getdate(today())
+	]
+	entry = {
+		"id": row.slug,
+		"slug": row.slug,
+		"full_name": provider["name"],
+		"title": row.title.strip(),
+		"kind": row.kind,
+		"approach": (row.approach or "").strip(),
+		"specialities": _languages(row.specialities)
+		or ([provider["specialty"]] if provider["specialty"] else []),
+		"languages": provider["languages"],
+		"city": provider["location"],
+		"country": listing.country,
+		"formats": formats,
+		"years_experience": cint(row.years_experience),
+		"styles": _languages(row.styles),
+		"quote": (row.quote or "").strip(),
+		"instant_booking": bool(row.instant_booking),
+		"free_consult": bool(row.free_consult),
+		"is_sample": False,
+		"presence": {"live": False},
+		"therapist_licences": [{"country": licence.country, "number": licence.number} for licence in current],
+		"licences": [
+			{
+				"country": licence.country,
+				"regulator": licence.regulator or None,
+				"number": licence.number or None,
+				"expires_at": str(licence.expires_on) if licence.expires_on else None,
+			}
+			for licence in current
+		],
+		"services": [
+			{
+				"id": s.name,
+				"name": s.session_name,
+				"minutes": cint(s.minutes),
+				"format": s.format or None,
+				"sessions_count": cint(s.sessions_count) or 1,
+				"price_minor": round(flt(s.price) * fraction) if flt(s.price) else None,
+				"currency": listing.currency if flt(s.price) else None,
+				"active": True,
+			}
+			for s in sessions
+		],
+		"availability_rules": [],  # the schedule's, with slots (card A6)
+		"availability_exceptions": [],
+		"bio": (row.bio or "").strip() or None,
+		"photo": (
+			f"/api/method/clinic_network.directory.therapist_photo?slug={row.slug}&v={photo.content_hash[:12]}"
+			if photo
+			else None
+		),
+		"accepts_new_clients": bool(row.accepts_new_clients),
+		"booking_link": provider["booking_link"],
+		"clinic_name": listing.display_name,
+	}
+	profile = {field: (row.get(field) or "").strip() for field in PROFILE_KEYS}
+	return {"entry": entry, "profile": profile, "photo": dict(photo) if photo else None}
 
 
 def _generation() -> int | None:
@@ -370,6 +745,86 @@ def public_entries(q: str | None = None, virtual: bool = False) -> list[dict]:
 	return entries
 
 
+# --- public profiles (Guest endpoints for the web client; spec 035) ------------------------------------
+
+
+def _limit_reads() -> None:
+	"""READS_PER_HOUR per IP (IPv4 address or IPv6 /64), across the three endpoints."""
+	if not tenancy.in_request():
+		return
+	bucket = provisioning.ip_bucket(getattr(frappe.local, "request_ip", None))
+	key = frappe.cache.make_key(f"rl:clinic_network.directory.reads:{bucket}")
+	frappe.cache.set(key, 0, ex=60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
+	if frappe.cache.incrby(key, 1) > READS_PER_HOUR:
+		frappe.throw(_("Too many requests. Please try again later."), frappe.RateLimitExceededError)
+
+
+def _public_therapists() -> list[dict]:
+	"""The published therapists (with their profile text and photo beside each), on the platform's
+	own domain only; a clinic's address, or any other host, lists none."""
+	_limit_reads()
+	if not tenancy.in_request() or tenancy.request_clinic() or not on_platform_host():
+		return []
+	return [
+		therapist
+		for built in _cached()
+		if lifecycle.status_of(built["company"]) in LISTED_STATUSES
+		for therapist in built.get("therapists") or []
+	]
+
+
+def _copy(entry: dict) -> dict:
+	return json.loads(json.dumps(entry))  # the cached build is never handed out
+
+
+def _find(slug) -> dict | None:
+	if not isinstance(slug, str) or not slug:
+		_public_therapists()  # still counted
+		return None
+	return next((t for t in _public_therapists() if t["entry"]["slug"] == slug), None)
+
+
+# Reviewed guest endpoints (spec 035): rate-limited, platform host only, read only the cached
+# projection of consented providers (the allow-list above).
+@frappe.whitelist(allow_guest=True, methods=["GET"])  # nosemgrep: guest-whitelisted-method
+def list_therapists() -> list[dict]:
+	"""Every published therapist, with exactly THERAPIST_KEYS, by name."""
+	therapists = [_copy(t["entry"]) for t in _public_therapists()]
+	return sorted(therapists, key=lambda t: (t["full_name"] or "").casefold())
+
+
+@frappe.whitelist(allow_guest=True, methods=["GET"])  # nosemgrep: guest-whitelisted-method
+def get_therapist(slug: str | None = None) -> dict | None:
+	"""One published therapist with THERAPIST_KEYS and PROFILE_KEYS; None for unknown and
+	unpublished alike."""
+	therapist = _find(slug)
+	return {**_copy(therapist["entry"]), **therapist["profile"]} if therapist else None
+
+
+@frappe.whitelist(allow_guest=True, methods=["GET"])  # nosemgrep: guest-whitelisted-method
+def therapist_photo(slug: str | None = None, v: str | None = None) -> None:
+	"""The photo of a published therapist, inline; 404 otherwise. The one clinic file a Guest can
+	read: only the File the consented row names, only while its content is the one consented to."""
+	therapist = _find(slug)
+	photo = therapist and therapist["photo"]
+	file = photo and frappe.get_doc("File", photo["name"])
+	if not file or file.content_hash != photo["content_hash"]:
+		raise frappe.DoesNotExistError
+	content = file.get_content()
+	kind = photo_type(content)
+	if not kind:
+		raise frappe.DoesNotExistError
+	frappe.local.response.update(
+		{
+			"type": "download",
+			"filename": f"{slug}.{kind.split('/')[1]}",
+			"filecontent": content,
+			"content_type": kind,
+			"display_content_as": "inline",
+		}
+	)
+
+
 # --- the practitioner's consent ------------------------------------------------------------------------
 
 
@@ -422,6 +877,13 @@ def proposal_for(user: str | None = None) -> frappe._dict | None:
 	if not rows:
 		return None
 	row = rows[0]
+	licences = frappe.get_all(
+		LICENCE,
+		filters={"parenttype": LISTING, "parent": listing.name, "practitioner": practitioner.name},
+		fields=LICENCE_FIELDS,
+		order_by="idx asc",
+	)
+	photo = _photo_file(listing.name, row.photo)
 	proposal = frappe._dict(
 		company=clinic,
 		practitioner=practitioner.name,
@@ -433,13 +895,15 @@ def proposal_for(user: str | None = None) -> frappe._dict | None:
 		virtual=bool(row.virtual),
 		languages=_languages(row.languages) or _languages(listing.languages),
 		booking_link=_link(row.booking_link) or _link(listing.booking_link),
+		profile=personal_profile(row, licences, photo.content_hash if photo else None),
+		has_photo=bool(photo),
 	)
 	proposal.consent_text = consent_text(proposal)
 	proposal.consent = current_consent(clinic, practitioner.name)
 	proposal.covered = bool(
 		proposal.consent
 		and proposal.consent.user == user
-		and consent_covers(proposal.consent, proposal.name, proposal.specialty)
+		and consent_covers(proposal.consent, proposal.name, proposal.specialty, proposal.profile)
 	)
 	return proposal
 
@@ -471,11 +935,13 @@ def consent_text(p) -> str:
 		_("Virtual sessions: {0}").format(_("Yes") if p.virtual else _("No")),
 		_("Languages: {0}").format(", ".join(p.languages) or none),
 		_("Booking link: {0}").format(p.booking_link or none),
+		*_profile_lines(p),
 		"",
 		_(
-			"This consent covers the name and specialty above: if {0} changes either, I am taken off "
-			"the directory until I agree again. The location, Virtual, languages and booking link are "
-			"set by {0} and may change without asking me again."
+			"This consent covers the name and specialty above, and my public profile: if {0} changes "
+			"any of them, I am taken off the directory until I agree again. The location, Virtual, "
+			"languages, booking link, profile address, session types and prices are set by {0} and "
+			"may change without asking me again."
 		).format(p.clinic_name),
 		"",
 		_(
@@ -484,6 +950,46 @@ def consent_text(p) -> str:
 		),
 	]
 	return "\n".join(lines)
+
+
+PROFILE_LABELS = {
+	"title": "Title",
+	"kind": "Kind",
+	"years_experience": "Years of experience",
+	"approach": "Approach",
+	"specialities": "Specialities",
+	"styles": "Styles",
+	"quote": "Quote",
+	"bio": "Bio",
+	"approach_name": "Approach name",
+	"approach_why": "Why this approach",
+	"also_helps_with": "Also helps with",
+	"methods": "Methods",
+	"care_types": "Care types",
+	"ages": "Ages",
+}
+
+
+def _profile_lines(p) -> list[str]:
+	"""The public profile's filled-in values, for the consent text (none for an empty profile)."""
+	profile = json.loads(p.get("profile") or EMPTY_PROFILE)
+	lines = [
+		_("{0}: {1}").format(_(label), profile[field])
+		for field, label in PROFILE_LABELS.items()
+		if profile.get(field) not in (None, "")
+	]
+	if p.get("has_photo"):
+		lines.append(_("Photo: the photo on the clinic's listing"))
+	for licence in profile["licences"]:
+		lines.append(
+			_("Licence: {0} {1}, {2}{3}").format(
+				licence["country"],
+				licence["regulator"] or "",
+				licence["number"],
+				_(", expires {0}").format(licence["expires_on"]) if licence["expires_on"] else "",
+			)
+		)
+	return [_("Public profile:"), *lines] if lines else []
 
 
 def _end(name: str, status: str, user: str) -> None:
@@ -522,6 +1028,7 @@ def give_consent() -> dict:
 			"clinic_name": proposal.clinic_name,
 			"published_name": proposal.name,
 			"published_specialty": proposal.specialty,
+			"published_profile": proposal.profile,
 			"consent_text": proposal.consent_text,
 		}
 	)

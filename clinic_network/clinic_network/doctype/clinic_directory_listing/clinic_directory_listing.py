@@ -31,3 +31,4 @@ class ClinicDirectoryListing(Document):
 			row.languages = directory.normalise_languages(row.languages) or None
 			row.display_name = (row.display_name or "").strip() or None
 			directory.fill_provider_specialty(row)
+		directory.validate_profiles(self)

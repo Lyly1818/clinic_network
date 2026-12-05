@@ -51,6 +51,12 @@ Administrator included.
 | `clinic_name`, `published_name`, `published_specialty` | Data | what was agreed to |
 | `consent_text` | Long Text | the exact text shown (`directory.consent_text`) |
 
+## Public profiles
+
+Card A2 adds the therapist profile fields, the Session Type and Licence tables, the consent's
+`published_profile`, and three Guest endpoints (`list_therapists`, `get_therapist`,
+`therapist_photo`): see `specs/035-public-profile/spec.md`.
+
 ## Reader
 
 ```python

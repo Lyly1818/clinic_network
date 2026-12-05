@@ -84,7 +84,8 @@ def set_listing(
 	values. The listing is inserted as Administrator, who can't turn `listed` on (only the clinic's
 	Clinic Admin can; TestWhoPublishes), so it is ticked past the controller here. With `consent`,
 	every proposed provider then consents as their own user."""
-	frappe.db.delete(PROVIDER, {"parent": company, "parenttype": LISTING})
+	for child in (PROVIDER, "Clinic Directory Session Type", "Clinic Directory Licence"):
+		frappe.db.delete(child, {"parent": company, "parenttype": LISTING})
 	frappe.db.delete(LISTING, {"company": company})
 	frappe.db.delete(CONSENT, {"company": company})
 	rows = [p if isinstance(p, dict) else {"practitioner": p[0], "listed": p[1]} for p in providers]
@@ -110,7 +111,8 @@ def set_listing(
 
 
 def drop_listing(company: str):
-	frappe.db.delete(PROVIDER, {"parent": company, "parenttype": LISTING})
+	for child in (PROVIDER, "Clinic Directory Session Type", "Clinic Directory Licence"):
+		frappe.db.delete(child, {"parent": company, "parenttype": LISTING})
 	frappe.db.delete(LISTING, {"company": company})
 	frappe.db.delete(CONSENT, {"company": company})
 	frappe.db.set_value(

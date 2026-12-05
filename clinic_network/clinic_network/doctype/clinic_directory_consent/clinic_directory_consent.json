@@ -1,7 +1,7 @@
 {
  "actions": [],
  "autoname": "hash",
- "creation": "2026-11-29 00:00:00.000000",
+ "creation": "2026-11-29 00:00:00",
  "description": "A practitioner's own consent to be listed in the public directory. Written only by the practitioner, from the Directory consent page; nobody else can create or change it.",
  "doctype": "DocType",
  "engine": "InnoDB",
@@ -23,50 +23,51 @@
   "clinic_name",
   "published_name",
   "published_specialty",
+  "published_profile",
   "consent_text"
  ],
  "fields": [
   {
    "fieldname": "company",
    "fieldtype": "Link",
+   "in_standard_filter": 1,
    "label": "Clinic",
    "options": "Company",
-   "reqd": 1,
    "read_only": 1,
-   "search_index": 1,
-   "in_standard_filter": 1
+   "reqd": 1,
+   "search_index": 1
   },
   {
    "fieldname": "practitioner",
    "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
    "label": "Provider",
    "options": "Healthcare Practitioner",
-   "reqd": 1,
    "read_only": 1,
-   "search_index": 1,
-   "in_list_view": 1,
-   "in_standard_filter": 1
+   "reqd": 1,
+   "search_index": 1
   },
   {
    "description": "The account that consented: the provider's own user.",
    "fieldname": "user",
    "fieldtype": "Link",
+   "in_list_view": 1,
    "label": "Consented By",
    "options": "User",
-   "reqd": 1,
    "read_only": 1,
-   "search_index": 1,
-   "in_list_view": 1
+   "reqd": 1,
+   "search_index": 1
   },
   {
    "fieldname": "status",
    "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
    "label": "Status",
    "options": "Given\nWithdrawn\nSuperseded",
-   "reqd": 1,
    "read_only": 1,
-   "in_list_view": 1,
-   "in_standard_filter": 1
+   "reqd": 1
   },
   {
    "fieldname": "column_break_1",
@@ -76,8 +77,8 @@
    "fieldname": "consented_on",
    "fieldtype": "Datetime",
    "label": "Consented On",
-   "reqd": 1,
-   "read_only": 1
+   "read_only": 1,
+   "reqd": 1
   },
   {
    "description": "When the consent was withdrawn, or replaced by a newer one.",
@@ -102,17 +103,17 @@
    "description": "When this account was linked to the provider (Healthcare Practitioner > User). A consent proves that the linked account agreed, not who the person is.",
    "fieldname": "user_linked_on",
    "fieldtype": "Datetime",
+   "in_list_view": 1,
    "label": "Account Linked On",
-   "read_only": 1,
-   "in_list_view": 1
+   "read_only": 1
   },
   {
    "default": "0",
    "fieldname": "by_clinic_admin",
    "fieldtype": "Check",
+   "in_list_view": 1,
    "label": "Account Is a Clinic Admin",
-   "read_only": 1,
-   "in_list_view": 1
+   "read_only": 1
   },
   {
    "fieldname": "column_break_2",
@@ -140,8 +141,8 @@
    "fieldname": "published_name",
    "fieldtype": "Data",
    "label": "Public Name",
-   "reqd": 1,
-   "read_only": 1
+   "read_only": 1,
+   "reqd": 1
   },
   {
    "fieldname": "published_specialty",
@@ -154,12 +155,19 @@
    "fieldname": "consent_text",
    "fieldtype": "Long Text",
    "label": "Consent Text",
-   "reqd": 1,
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "published_profile",
+   "fieldtype": "Long Text",
+   "label": "Published profile",
    "read_only": 1
   }
  ],
+ "link_display_mode": "Search",
  "links": [],
- "modified": "2026-11-29 18:00:00.000000",
+ "modified": "2026-12-05 21:58:56.874287",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Directory Consent",
@@ -167,18 +175,19 @@
  "owner": "Administrator",
  "permissions": [
   {
-   "role": "Clinic Admin",
+   "print": 1,
    "read": 1,
    "report": 1,
-   "print": 1
+   "role": "Clinic Admin"
   },
   {
-   "role": "System Manager",
+   "print": 1,
    "read": 1,
    "report": 1,
-   "print": 1
+   "role": "System Manager"
   }
  ],
+ "row_format": "Dynamic",
  "sort_field": "creation",
  "sort_order": "DESC",
  "states": [],
