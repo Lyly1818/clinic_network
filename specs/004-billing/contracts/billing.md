@@ -20,7 +20,9 @@ billing.ensure_gateway_customer      adapter.create_customer → profile.gateway
 ERPNext Process Subscription ─▶ Sales Invoice (platform Company, clinic's Customer) submitted
         │ doc_events on_submit → enqueue after commit
         ▼
-billing.charge_invoice(invoice)      adapter.charge(idempotency_key="invoice:<name>")
+billing.charge_invoice(invoice)      adapter.charge(idempotency_key="invoice:<name>", payment_method_secret)
+                                     → Charge(payment, event): an outcome known at once is applied
+                                       like its webhook (same event id)
 
 Gateway ──POST──▶ /api/method/clinic_network.billing.webhook.receive
         │ adapter.parse_webhook: signature + timestamp tolerance (else 401)
@@ -57,10 +59,18 @@ billing.apply_event(event)           dedup (event id) · lock profile · ownersh
 class Gateway:                      # one per payment provider
 	name: str
 	def create_customer(self, *, reference: str, name: str, email: str | None) -> str
-	def payment_method_url(self, *, customer: str, return_url: str) -> str
+	HEADER: str                     # the header its webhooks are signed in
+	needs_payment_method: bool      # True: charged only with a stored payment method (Paystack)
+	def payment_method_url(self, *, customer: str, return_url: str, currency: str | None) -> str
 	def charge(self, *, customer: str, amount: int, currency: str, reference: str,
-	           idempotency_key: str) -> str           # gateway payment id; outcome by webhook
+	           idempotency_key: str, payment_method_secret: str | None) -> Charge
+	def refund(self, *, payment: str, idempotency_key: str) -> None
 	def parse_webhook(self, body: bytes, headers) -> GatewayEvent   # raises WebhookRejected
+
+@dataclass(frozen=True)
+class Charge:
+	payment: str                   # gateway payment id
+	event: GatewayEvent | None     # the outcome, when the gateway answers at once; else by webhook
 
 @dataclass(frozen=True)
 class GatewayEvent:
@@ -73,16 +83,41 @@ class GatewayEvent:
 	amount: int | None    # minor units (cents)
 	currency: str | None
 	reason: str | None    # failure reason, for the record (no card data)
+	payment_method: str | None        # attached: what charges the method again (stored encrypted)
+	payment_method_label: str | None  # attached: e.g. "visa 4081"
+	refund_payment: str | None        # a payment to give back once the event commits (a card check)
 ```
 
-- `gateway.get()` returns the adapter named in Clinic Billing Settings. Only `TestGateway`
-  ("Test") ships: Stripe-like, no network calls, keeps charges in memory, and can build signed
-  webhooks for tests and staging (`TestGateway.signed(event_dict)` → `(body, headers)`).
-- Secrets come from site config only: `clinic_billing_webhook_secret` (and, for a real adapter,
-  its API key). With no secret, every webhook is refused.
-- A real adapter is added by a person (see "Decisions for you"): a subclass registered in
-  `gateway.GATEWAYS`, with its own contract tests against the provider's documented signature
-  scheme.
+- `gateway.get(name)` returns the adapter by name (default: Clinic Billing Settings'). A clinic is
+  charged through its profile's `gateway`, set when the profile is made from its **plan row's**
+  `gateway`, else the settings'. Adapters: `TestGateway` ("Test": Stripe-like, no network calls,
+  keeps charges and refunds in memory, builds signed webhooks for tests and staging with
+  `TestGateway.signed(event_dict)` → `(body, headers)`) and `PaystackGateway` ("Paystack", A1d,
+  below). Each is registered in `gateway.GATEWAYS` with `gateway.register`.
+- Secrets come from site config only: `clinic_billing_webhook_secret` (Test),
+  `paystack_secret_key` and `paystack_webhook_secret` (Paystack). With no secret, every webhook is
+  refused.
+- The webhook endpoint picks the adapter by signature header (`gateway.for_webhook`), among the
+  gateways the settings use (their own and their plan rows'). No such header, or more than one
+  adapter's: rejected (401).
+
+### Paystack (`clinic_network.billing.paystack`, specs/034-solo-plans/a1d-paystack.md)
+
+- **Card**: `payment_method_url` starts a card check (`POST /transaction/initialize`, card only,
+  the smallest amount Paystack allows in the clinic's currency, metadata `purpose: card_check`).
+  Its `charge.success` → `payment_method.attached` with the reusable authorization (code and
+  email, JSON) as `payment_method` and `refund_payment` = the check's reference. A card that isn't
+  reusable is not stored (`Ignored`); the check is refunded either way
+  (`billing.refund_setup_charge`, queued after commit; `POST /refund`, a repeat counts as done).
+- **Charge**: Charge Authorization with the stored card; reference `cn-` + a hash of the
+  idempotency key; a duplicate reference reads the existing transaction (Verify). Paystack's
+  `success`/`failed` answer is applied at once as the event `charge.<status>:<id>`, the id its
+  webhook will carry. A Paystack clinic with no stored card is not charged.
+- **Webhook**: `Paystack-Signature: t=<unix>,v1=<key id>:<hex>`,
+  `v1 = HMAC-SHA512(signing secret, f"{t}." + body)`, any `v1` matching, `t` within
+  `webhook_tolerance`. The legacy `x-paystack-signature` is not accepted. Event id
+  `<event>:<data.id>`. `charge.success` → `payment.succeeded` (invoice from `metadata.invoice`),
+  `charge.failed` → `payment.failed`; any other event keeps its name and is recorded `Ignored`.
 
 ### Test gateway signature (Stripe-like)
 
@@ -115,8 +150,11 @@ signature check (`_system` refuses to run in a signed-in user's request). In ord
 2. **Clinic**: Clinic Billing Profile with that `gateway_customer`. None → `Ignored`. Locks, in
    the one order used everywhere: the Clinic Account row, then the profile row, so concurrent
    events for one clinic apply one after the other.
-3. **Type**: `payment_method.attached` → `payment_method_on_file = 1`, unpaid invoices queued for
-   charging if the clinic is still billed → `Applied`. Unknown type → `Ignored`.
+3. **Type**: `payment_method.attached` → the event's `payment_method` (Password field
+   `gateway_payment_method`, encrypted) and `payment_method_label` stored,
+   `payment_method_on_file = 1`, unpaid invoices queued for charging if the clinic is still
+   billed → `Applied`; with no `payment_method` for a gateway that needs one → `Ignored`. Unknown
+   type → `Ignored`.
 4. **Invoice**: must be a submitted Sales Invoice of the platform Company for the profile's
    Customer. Otherwise → `Rejected`.
 5. **Succeeded**: amount (minor units) and currency must equal the invoice's outstanding amount
@@ -135,7 +173,8 @@ signature check (`_system` refuses to run in a signed-in user's request). In ord
    `IllegalTransition` in the lifecycle → `Ignored` (payment kept, no reactivation).
    All reads after the locks are locking reads (profile, invoice, open invoices): under
    repeatable read, a plain read would see the snapshot taken before a concurrent webhook paid.
-8. One **Clinic Billing Event** row with the outcome. A success recorded `Rejected` or `Ignored`
+8. One **Clinic Billing Event** row with the outcome. An event with `refund_payment` (not a
+   duplicate) queues `billing.refund_setup_charge` after commit. A success recorded `Rejected` or `Ignored`
    (money moved but not booked: wrong amount, a cancelled clinic, another clinic's invoice) also
    raises an Error Log "Clinic billing: a gateway payment needs a person".
 
@@ -159,7 +198,7 @@ Admin` or is the account's `primary_contact`. No argument names a clinic.
 
 | Method | Returns / does |
 | --- | --- |
-| `overview()` (GET) | `status`, lifecycle `deadlines`, `payment_method_on_file`, `last_payment_status`, `invoices`: `name, posting_date, from_date, to_date, grand_total, outstanding_amount, currency, status` |
+| `overview()` (GET) | `status`, lifecycle `deadlines`, `payment_method_on_file`, `payment_method_label`, `last_payment_status`, `invoices`: `name, posting_date, from_date, to_date, grand_total, outstanding_amount, currency, status` |
 | `payment_method_url()` (POST) | the gateway's hosted page to add a card |
 | `cancel_terms()` (GET) | the confirmation text, stating the 90-day export window and its end date |
 | `cancel_subscription(acknowledge_export_window)` (POST) | refuses unless acknowledged; `lifecycle.cancel(company, reason, "Clinic")` |

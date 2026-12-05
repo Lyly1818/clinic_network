@@ -65,7 +65,7 @@
    "fieldname": "gateway",
    "fieldtype": "Select",
    "label": "Gateway",
-   "options": "Test"
+   "options": "Test\nPaystack"
   },
   {
    "fieldname": "column_break_sale",
@@ -139,7 +139,7 @@
  "istable": 1,
  "link_display_mode": "Search",
  "links": [],
- "modified": "2026-12-05 04:32:58.334527",
+ "modified": "2026-12-05 10:07:09.538269",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Billing Plan",

@@ -1,6 +1,7 @@
 {
  "actions": [],
- "creation": "2026-11-28 20:00:00.000000",
+ "autoname": "field:company",
+ "creation": "2026-11-28 20:00:00",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -11,6 +12,8 @@
   "gateway",
   "gateway_customer",
   "payment_method_on_file",
+  "payment_method_label",
+  "gateway_payment_method",
   "payment_section",
   "last_payment_status",
   "last_event_id",
@@ -22,21 +25,21 @@
   {
    "fieldname": "company",
    "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
    "label": "Clinic",
    "options": "Company",
-   "reqd": 1,
-   "unique": 1,
    "read_only": 1,
-   "in_list_view": 1,
-   "in_standard_filter": 1
+   "reqd": 1,
+   "unique": 1
   },
   {
    "fieldname": "customer",
    "fieldtype": "Link",
+   "in_list_view": 1,
    "label": "Customer",
    "options": "Customer",
-   "read_only": 1,
-   "in_list_view": 1
+   "read_only": 1
   },
   {
    "fieldname": "subscription",
@@ -60,15 +63,15 @@
    "fieldtype": "Data",
    "label": "Gateway Customer",
    "read_only": 1,
-   "unique": 1,
-   "search_index": 1
+   "unique": 1
   },
   {
+   "default": "0",
    "fieldname": "payment_method_on_file",
    "fieldtype": "Check",
+   "in_list_view": 1,
    "label": "Payment Method on File",
-   "read_only": 1,
-   "in_list_view": 1
+   "read_only": 1
   },
   {
    "fieldname": "payment_section",
@@ -78,11 +81,11 @@
   {
    "fieldname": "last_payment_status",
    "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
    "label": "Last Payment Status",
    "options": "\nSucceeded\nFailed",
-   "read_only": 1,
-   "in_list_view": 1,
-   "in_standard_filter": 1
+   "read_only": 1
   },
   {
    "fieldname": "last_event_id",
@@ -103,44 +106,60 @@
   {
    "fieldname": "last_event_rank",
    "fieldtype": "Int",
+   "hidden": 1,
    "label": "Rank",
-   "read_only": 1,
-   "hidden": 1
+   "read_only": 1
+  },
+  {
+   "description": "As the gateway shows it, e.g. the card's brand and last four digits.",
+   "fieldname": "payment_method_label",
+   "fieldtype": "Data",
+   "label": "Payment Method",
+   "read_only": 1
+  },
+  {
+   "description": "What the gateway needs to charge the saved method (encrypted).",
+   "fieldname": "gateway_payment_method",
+   "fieldtype": "Password",
+   "hidden": 1,
+   "label": "Gateway Payment Method",
+   "read_only": 1
   }
  ],
+ "link_display_mode": "Search",
  "links": [],
- "modified": "2026-11-28 20:00:00.000000",
+ "modified": "2026-12-05 10:07:09.627674",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Billing Profile",
+ "naming_rule": "By fieldname",
  "owner": "Administrator",
+ "permissions": [
+  {
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager"
+  },
+  {
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Platform Admin"
+  },
+  {
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Platform Billing"
+  }
+ ],
+ "row_format": "Dynamic",
  "sort_field": "modified",
  "sort_order": "DESC",
  "states": [],
- "autoname": "field:company",
- "naming_rule": "By fieldname",
- "track_changes": 1,
- "permissions": [
-  {
-   "role": "System Manager",
-   "read": 1,
-   "report": 1,
-   "export": 1,
-   "print": 1
-  },
-  {
-   "role": "Platform Admin",
-   "read": 1,
-   "report": 1,
-   "export": 1,
-   "print": 1
-  },
-  {
-   "role": "Platform Billing",
-   "read": 1,
-   "report": 1,
-   "export": 1,
-   "print": 1
-  }
- ]
+ "track_changes": 1
 }

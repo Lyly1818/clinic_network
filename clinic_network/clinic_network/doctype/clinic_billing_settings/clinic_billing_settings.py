@@ -67,7 +67,15 @@ class ClinicBillingSettings(Document):
 			frappe.throw(
 				_("Turn off Subscription Settings > Cancel After Grace Period before enabling billing.")
 			)
-		if self.gateway == gateway.TestGateway.name and not gateway.test_gateway_allowed():
+		if gateway.test_gateway_allowed():
+			return
+		# A new clinic's gateway is its plan row's, so a paid row on Test is refused as the settings are.
+		on_test = [
+			r.plan_code
+			for r in self.get("plans") or []
+			if r.gateway == gateway.TestGateway.name and flt(r.monthly_price) > 0
+		]
+		if self.gateway == gateway.TestGateway.name or on_test:
 			frappe.throw(_("The Test gateway is for developer and staging sites only."))
 
 	def on_update(self):

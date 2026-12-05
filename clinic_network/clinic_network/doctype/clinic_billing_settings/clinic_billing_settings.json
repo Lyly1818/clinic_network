@@ -62,7 +62,7 @@
    "fieldname": "gateway",
    "fieldtype": "Select",
    "label": "Payment Gateway",
-   "options": "Test"
+   "options": "Test\nPaystack"
   },
   {
    "default": "300",
@@ -115,7 +115,7 @@
  "issingle": 1,
  "link_display_mode": "Search",
  "links": [],
- "modified": "2026-12-05 04:32:58.748788",
+ "modified": "2026-12-05 10:07:09.133586",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Billing Settings",

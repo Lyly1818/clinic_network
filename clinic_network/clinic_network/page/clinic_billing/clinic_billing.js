@@ -41,7 +41,7 @@ frappe.pages["clinic-billing"].on_page_load = function (wrapper) {
 			.join("");
 		$body.html(`
 			<p>${__("Status")}: <b>${esc(__(data.status || ""))}</b>
-			· ${__("Payment method on file")}: <b>${data.payment_method_on_file ? __("Yes") : __("No")}</b>
+			· ${__("Payment method on file")}: <b>${data.payment_method_on_file ? esc(data.payment_method_label || __("Yes")) : __("No")}</b>
 			${data.last_payment_status ? `· ${__("Last payment")}: <b>${esc(__(data.last_payment_status))}</b>` : ""}</p>
 			<table class="table table-bordered">
 				<thead><tr><th>${__("Invoice")}</th><th>${__("Period")}</th><th class="text-right">${__("Amount")}</th>
