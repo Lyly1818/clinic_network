@@ -12,7 +12,16 @@ from frappe.utils import add_days, flt, getdate, today
 
 from clinic_network import api, billing, lifecycle
 from clinic_network.billing import plan_change, plans, portal
-from clinic_network.tests.test_billing import ClinicAdminCase, invoices, plan_row, profile, set_plan, status
+from clinic_network.tests.test_billing import (
+	ClinicAdminCase,
+	disable_billing,
+	invoices,
+	pay,
+	plan_row,
+	profile,
+	set_plan,
+	status,
+)
 from clinic_network.tests.test_billing_plans import profile_clinic
 
 SYNC = "clinic_network.billing.sync_plan"
@@ -41,6 +50,8 @@ class PlanChangeCase(ClinicAdminCase):
 		super().setUp()
 		set_plan("Practice", monthly_price=10, currency="USD", on_sale=1)
 		plans.clear_feature_cache()  # billing._commit (daily steps) is replaced by BillingTestCase
+		for inv in invoices(self.f.A.company, outstanding_amount=[">", 0]):
+			pay(self.f.A.company, inv.name)  # clinic A is paid up: only the tests' own debt counts
 
 	def change(self, company, code):
 		"""The internal change, with its queued Subscription work run straight after."""
@@ -83,11 +94,30 @@ class TestMovingUp(PlanChangeCase):
 
 	def test_a_move_up_drops_a_pending_move_down(self):
 		a = self.f.A.company
+		self.change(a, "Profile")  # down: pending
+		self.assertEqual(account(a).pending_plan_code, "Profile")
+		set_plan("Practice", monthly_price=40)
+		self.change(a, "Practice")  # up: at once
+		doc = account(a)
+		self.assertEqual(
+			(doc.plan_code, doc.pending_plan_code, doc.plan_changes_on), ("Practice", None, None)
+		)
+
+	def test_choosing_the_current_plan_drops_a_pending_move(self):
+		a = self.f.A.company
 		self.change(a, "Practice")  # down: pending
 		self.assertEqual(account(a).pending_plan_code, "Practice")
-		self.change(a, "Clinic")  # back to the current plan
+		self.change(a, "Clinic")
 		doc = account(a)
 		self.assertEqual((doc.plan_code, doc.pending_plan_code, doc.plan_changes_on), ("Clinic", None, None))
+
+	def test_paid_plans_need_billing_on(self):
+		a = self.f.A.company
+		profile_clinic(a)
+		disable_billing()
+		with self.assertRaisesRegex(frappe.ValidationError, "aren't available"):
+			plan_change.change_plan(a, "Practice")
+		self.assertEqual(account(a).plan_code, "Profile")
 
 
 class TestMovingDown(PlanChangeCase):
@@ -110,7 +140,24 @@ class TestMovingDown(PlanChangeCase):
 		self.assertEqual(
 			(doc.plan_code, doc.pending_plan_code, doc.plan_changes_on), ("Practice", None, None)
 		)
-		self.assertEqual(plan_of(subscription(a)), row_plan("Practice"))  # the next invoice is Practice's
+		self.assertEqual(plan_of(subscription(a)), row_plan("Practice"))
+		# ERPNext invoices the next period, the day after, at Practice's price (review of #69, 3)
+		next_day = add_days(last_paid_day, 1)
+		with freeze_time(next_day):
+			subscription(a).process(posting_date=next_day)
+		[nxt] = invoices(a, from_date=next_day)
+		self.assertEqual(nxt.grand_total, 10)
+
+	def test_a_pending_target_that_now_costs_more_is_dropped(self):
+		a = self.f.A.company
+		result = self.change(a, "Practice")  # 10 < 25: pending
+		set_plan("Practice", monthly_price=30)
+		logs = frappe.db.count("Error Log")
+		with freeze_time(result["plan_changes_on"]):
+			plan_change.daily()
+		doc = account(a)
+		self.assertEqual((doc.plan_code, doc.pending_plan_code), ("Clinic", None))  # not without consent
+		self.assertGreater(frappe.db.count("Error Log"), logs)
 
 	def test_a_free_plan_waits_then_the_subscription_is_cancelled(self):
 		a = self.f.A.company
@@ -146,16 +193,59 @@ class TestMovingDown(PlanChangeCase):
 class TestUnpaidClinics(PlanChangeCase):
 	def test_past_due_to_a_free_plan_is_active_at_once_and_the_debt_is_left(self):
 		a = self.f.A.company
+		profile_clinic(a)
+		self.change(a, "Practice")  # invoiced at once, not paid
+		[unpaid] = invoices(a)
 		lifecycle.payment_failed(a, "synthetic")
 		self.assertEqual(status(a), lifecycle.PAST_DUE)
 		running = profile(a).subscription
-		[unpaid] = invoices(a)
 		self.change(a, "Profile")
 		self.assertEqual(account(a).plan_code, "Profile")
 		self.assertEqual(status(a), lifecycle.ACTIVE)
 		self.assertEqual(frappe.db.get_value("Subscription", running, "status"), "Cancelled")
 		self.assertGreater(flt(frappe.db.get_value("Sales Invoice", unpaid.name, "outstanding_amount")), 0)
 		self.assertIsNone(billing.charge_invoice(unpaid.name))  # a person decides the old debt
+
+	def test_the_free_and_paid_loop_is_closed(self):
+		"""Review of #69, 1: up to Practice, fall behind, down to Profile, up again, without paying."""
+		a = self.f.A.company
+		profile_clinic(a)
+		self.change(a, "Practice")
+		lifecycle.payment_failed(a, "synthetic: no card")
+		self.change(a, "Profile")
+		self.assertEqual(status(a), lifecycle.ACTIVE)
+		with self.assertRaisesRegex(frappe.ValidationError, "unpaid"):
+			plan_change.change_plan(a, "Practice")
+		self.assertFalse(api.has_feature(a, "reminders"))
+
+	def test_suspended_to_a_free_plan_is_active_at_once_and_a_paid_plan_refused(self):
+		a = self.f.A.company
+		lifecycle.payment_failed(a, "synthetic")
+		frappe.db.set_value("Clinic Account", a, "grace_ends_on", add_days(today(), -1))
+		frappe.clear_document_cache("Clinic Account", a)
+		lifecycle.transition(a, lifecycle.SUSPENDED, "synthetic", "Scheduler")
+		with self.assertRaisesRegex(frappe.ValidationError, "unpaid"):
+			plan_change.change_plan(a, "Practice")
+		self.change(a, "Profile")
+		self.assertEqual((account(a).plan_code, status(a)), ("Profile", lifecycle.ACTIVE))
+
+	def test_a_clinic_that_falls_behind_with_a_free_move_pending(self):
+		"""Review of #69, 2: asking again, or the move falling due, makes it Active."""
+		a = self.f.A.company
+		result = self.change(a, "Profile")  # pending
+		lifecycle.payment_failed(a, "synthetic: a late failure")
+		self.change(a, "Profile")  # asked again: at once now
+		self.assertEqual((account(a).plan_code, status(a)), ("Profile", lifecycle.ACTIVE))
+		self.assertIsNone(account(a).pending_plan_code)
+		self.assertTrue(result["plan_changes_on"])
+
+	def test_a_due_free_move_makes_a_clinic_that_fell_behind_active(self):
+		a = self.f.A.company
+		result = self.change(a, "Profile")  # pending
+		lifecycle.payment_failed(a, "synthetic: a late failure")
+		with freeze_time(result["plan_changes_on"]):
+			plan_change.daily()
+		self.assertEqual((account(a).plan_code, status(a)), ("Profile", lifecycle.ACTIVE))
 
 	def test_past_due_to_a_paid_plan_is_refused(self):
 		a = self.f.A.company
@@ -174,10 +264,14 @@ class TestRefusals(PlanChangeCase):
 		with self.assertRaisesRegex(frappe.ValidationError, "isn't on sale"):
 			plan_change.change_plan(a, "Practice")
 
-	def test_a_cancelled_clinic(self):
+	def test_a_cancelled_or_archived_clinic(self):
 		a = self.f.A.company
 		lifecycle.cancel(a, "synthetic", "Platform Admin")
-		with self.assertRaises(frappe.ValidationError):
+		with self.assertRaisesRegex(frappe.ValidationError, "can't change its plan"):
+			plan_change.change_plan(a, "Profile")
+		frappe.db.set_value("Clinic Account", a, "status", lifecycle.ARCHIVED)
+		frappe.clear_document_cache("Clinic Account", a)
+		with self.assertRaisesRegex(frappe.ValidationError, "can't change its plan"):
 			plan_change.change_plan(a, "Profile")
 
 	def test_another_currency(self):

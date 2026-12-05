@@ -25,8 +25,9 @@ is lower. A free plan is priced 0.
 | Target isn't a plan row, or isn't on sale | Refused |
 | Clinic Cancelled or Archived | Refused: a person reactivates a clinic |
 | Target's currency differs from the clinic's Customer's | Refused, with a message to contact the platform (data model, "Currency"); a person moves the clinic by hand |
-| Past due or Suspended, target paid | Refused: settle the unpaid invoice first |
-| Past due or Suspended, target free | At once; the clinic moves to Active (lifecycle, source Billing) and its Subscription is cancelled. Unpaid invoices stay open: a person's decision (data model, item 4) |
+| Target paid, billing off | Refused: paid plans aren't available yet |
+| Target paid, the clinic's Customer has any unpaid platform invoice (a cancelled Subscription's included), or the clinic is Past due or Suspended | Refused: settle the unpaid invoice or contact the platform. Otherwise free and paid moves could keep paid features without paying (review of #69, 1) |
+| Past due or Suspended, target free | At once, even when the clinic already has that plan or a pending move to it; the clinic moves to Active (lifecycle, source Billing) and its Subscription is cancelled. Unpaid invoices stay open: a person's decision (data model, item 4) |
 | Up | At once: `plan_code` changes, any pending move is dropped; reminders and the other features follow at once |
 | Down, with a paid period still running | `pending_plan_code` and `plan_changes_on` = the last day of the paid period (the day before ERPNext invoices the next one). The current plan and its features last until then |
 | Down, with no paid period ahead (Trial, no running Subscription, or that day already here) | At once |
@@ -49,7 +50,11 @@ Subscription is on another plan than its row's. Idempotent:
 ## Daily: due moves (`plan_change.daily`)
 
 Accounts with `pending_plan_code` and `plan_changes_on` on or before today: `plan_code` becomes the
-pending plan, the pending fields are cleared, then `sync_plan`. Each account runs and commits on
+pending plan, the pending fields are cleared, then `sync_plan`. A Past due or Suspended clinic
+moving to a free plan becomes Active. The move is dropped, with an Error Log for a person, when
+the target row has gone, now costs more than the current plan, or is in another currency than the
+clinic's Customer: never a move the admin didn't agree to. A target that went off sale still
+applies (the admin chose it while it was on sale). Each account runs and commits on
 its own, as the other daily jobs do. Applied on the last day of the paid period, so a cheaper plan
 or a cancellation is in place before ERPNext invoices the next period. If the daily run fails that
 day, the move is applied late and ERPNext may invoice one period at the old price: the repair is a

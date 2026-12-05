@@ -28,24 +28,25 @@ def change_plan(company: str, plan_code: str) -> dict:
 	doc = frappe.get_doc("Clinic Account", company, for_update=True)  # changes serialise per clinic
 	if doc.status in CLOSED:
 		frappe.throw(_("A {0} clinic can't change its plan.").format(_(doc.status)))
+	paid = flt(target.monthly_price) > 0
+	if paid:
+		_refuse_paid_move(doc, target)
+	if plan_code != doc.plan_code and not cint(target.on_sale):
+		frappe.throw(_("The {0} plan isn't on sale.").format(_(target.label)))
+	from_status = doc.status
+	if from_status in UNPAID:
+		# Before the no-op checks (review of #69, 2): asking for a free plan again, or for the free
+		# plan the clinic is already on, still makes it Active.
+		_save(doc, plan_code)
+		_to_active(company, from_status, target)
+		return _queued(doc)
 	if plan_code == doc.plan_code:
 		if doc.pending_plan_code:
 			_save(doc, doc.plan_code)  # drops the pending move
 		return _queued(doc)
-	if not cint(target.on_sale):
-		frappe.throw(_("The {0} plan isn't on sale.").format(_(target.label)))
 	if plan_code == doc.pending_plan_code:
 		return _queued(doc)
-	paid = flt(target.monthly_price) > 0
-	if paid:
-		_refuse_another_currency(doc, target)
-	from_status = doc.status
-	if from_status in UNPAID:
-		if paid:
-			frappe.throw(_("Settle the unpaid invoice before moving to a paid plan."))
-		_save(doc, plan_code)
-		_to_active(company, from_status, target)
-	elif _is_up(doc, target, s):
+	if _is_up(doc, target, s):
 		_save(doc, plan_code)
 	else:
 		last_paid_day = _last_paid_day(company)
@@ -81,7 +82,21 @@ def _apply_due(company: str) -> None:
 	if doc.status in CLOSED:
 		_save(doc, doc.plan_code)  # a cancelled clinic keeps its plan; the move is dropped
 		return
+	s = plans.settings()
+	target = plans.row(doc.pending_plan_code, s)
+	problem = _no_longer_applies(doc, target, s)
+	if problem:
+		# The row changed since the admin asked (review of #69, 5): never a move they didn't agree to.
+		_save(doc, doc.plan_code)
+		frappe.log_error(
+			title=_("Clinic plan: a pending move was dropped"),
+			message=f"{company}: {doc.pending_plan_code} on {doc.plan_changes_on}: {problem}",
+		)
+		return
+	from_status = doc.status
 	_save(doc, doc.pending_plan_code)
+	if from_status in UNPAID and not plans.is_paid(target.plan_code):
+		_to_active(company, from_status, target)  # review of #69, 2
 	billing.sync_plan(company)
 
 
@@ -117,22 +132,63 @@ def _to_active(company: str, from_status: str, target) -> None:
 def _is_up(doc, target, s) -> bool:
 	"""Up when the target costs at least the current plan (an account without a row pays the
 	settings' old price)."""
+	return flt(target.monthly_price) >= _price_of(doc, s)
+
+
+def _price_of(doc, s) -> float:
 	current = plans.row(doc.plan_code, s)
-	current_price = flt(current.monthly_price) if current else flt(s.monthly_price)
-	return flt(target.monthly_price) >= current_price
+	return flt(current.monthly_price) if current else flt(s.monthly_price)
 
 
-def _refuse_another_currency(doc, target) -> None:
-	"""ERPNext bills a Customer in one currency (data model, "Currency"): a person moves the clinic."""
-	if not doc.customer:
-		return
-	billed_in = frappe.db.get_value("Customer", doc.customer, "default_currency")
-	if billed_in and target.currency and billed_in != target.currency:
+def _refuse_paid_move(doc, target) -> None:
+	"""A paid plan needs billing on, the clinic's billing currency, and no unpaid platform invoice,
+	including one of a cancelled Subscription: otherwise free and paid moves could keep paid
+	features without ever paying (review of #69, 1)."""
+	if not billing.enabled():
+		frappe.throw(_("Paid plans aren't available yet."))
+	if billed_in := _other_currency(doc, target):
 		frappe.throw(
 			_(
 				"Your clinic is billed in {0} and the {1} plan is in {2}. Please contact us to move to it."
 			).format(billed_in, _(target.label), target.currency)
 		)
+	if doc.status in UNPAID or _has_unpaid_invoice(doc):
+		frappe.throw(_("Settle the unpaid invoice (or contact us) before moving to a paid plan."))
+
+
+def _other_currency(doc, target) -> str | None:
+	"""The Customer's currency when it differs from the plan's: ERPNext bills a Customer in one
+	currency (data model, "Currency"), so a person moves the clinic."""
+	if not doc.customer:
+		return None
+	billed_in = frappe.db.get_value("Customer", doc.customer, "default_currency")
+	return billed_in if billed_in and target.currency and billed_in != target.currency else None
+
+
+def _has_unpaid_invoice(doc) -> bool:
+	if not doc.customer:
+		return False
+	return bool(
+		frappe.db.exists(
+			"Sales Invoice",
+			{
+				"customer": doc.customer,
+				"company": billing.settings().platform_company,
+				"docstatus": 1,
+				"outstanding_amount": [">", 0],
+			},
+		)
+	)
+
+
+def _no_longer_applies(doc, target, s) -> str | None:
+	if target is None:
+		return "the plan row is gone"
+	if flt(target.monthly_price) > _price_of(doc, s):
+		return "the plan now costs more than the current one"
+	if plans.is_paid(target.plan_code) and _other_currency(doc, target):
+		return "the plan is in another currency than the clinic's Customer"
+	return None
 
 
 def _last_paid_day(company: str):

@@ -480,7 +480,11 @@ def sync_plan(company: str) -> None:
 		_repair_setup(company)
 		return
 	with _system(_("billing: switch a clinic's subscription to its plan")):
-		account = frappe.db.get_value("Clinic Account", company, ["company", "plan_code"], as_dict=True)
+		# The account first, locked, as setup_clinic does: two quick changes queue two jobs, and the
+		# later one must read the later plan (review of #69, 4).
+		account = frappe.db.get_value(
+			"Clinic Account", company, ["company", "plan_code"], as_dict=True, for_update=True
+		)
 		wanted = _subscription_plan(account, settings())
 		sub = frappe.get_doc("Subscription", subscription, for_update=True)
 		if [r.plan for r in sub.plans] != [wanted]:
