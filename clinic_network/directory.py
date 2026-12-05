@@ -943,7 +943,7 @@ def request_booking(
 	client_name: str | None = None,
 	whatsapp_number: str | None = None,
 	email: str | None = None,
-	consent_to_contact=0,
+	consent_to_contact: bool | int | str | None = 0,
 	challenge: str | None = None,
 ) -> dict:
 	"""Ask a published therapist for one open slot. Returns {"reference", "held_until"}."""
