@@ -44,7 +44,9 @@ def virtual_flags(company) -> list[int]:
 class SignupPlanCase(ProvisioningCase):
 	def setUp(self):
 		super().setUp()
-		set_plan("Practice", monthly_price=10, currency="USD", on_sale=1, trial_days=14)
+		# A plan on sale is priced in the billing currency, whatever the site's is (INR on a fresh CI site).
+		self.currency = frappe.db.get_single_value("Clinic Billing Settings", "currency") or "USD"
+		set_plan("Practice", monthly_price=10, currency=self.currency, on_sale=1, trial_days=14)
 		plans.clear_feature_cache()
 
 	def provisioned(self, before_job=None, **overrides):
@@ -194,7 +196,9 @@ class TestSignupPage(SignupPlanCase):
 		offered = {p["plan_code"]: p for p in context.plans}
 		self.assertIn("Profile", offered)
 		self.assertIsNone(offered["Profile"]["price"])  # shown as free
-		self.assertEqual((offered["Practice"]["monthly_price"], offered["Practice"]["currency"]), (10, "USD"))
+		self.assertEqual(
+			(offered["Practice"]["monthly_price"], offered["Practice"]["currency"]), (10, self.currency)
+		)
 		self.assertIn("10", offered["Practice"]["price"])
 		self.assertEqual(context.default_plan, "Profile")
 		set_plan("Practice", on_sale=0)
