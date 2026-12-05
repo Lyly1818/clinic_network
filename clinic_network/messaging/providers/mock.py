@@ -20,7 +20,7 @@ class MockProvider:
 		self.outcomes: list[str] = []  # popped one per deliver: "ok", "temporary", "permanent", ...
 		self.unavailable = False
 
-	def available(self, company: str, contact: dict) -> bool:
+	def available(self, company: str, contact: dict, template=None, language=None) -> bool:
 		return not self.unavailable and bool(contact.get(self.channel))
 
 	def deliver(self, log, contact: dict, rendered) -> str:

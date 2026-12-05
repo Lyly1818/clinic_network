@@ -89,7 +89,7 @@ def send_account(company: str | None, to: tuple[str, str], template: str, contex
 		return None
 	contact = _contact(company, to)
 	doc = _new_log(company, to, ACCOUNT, entry, contact, channel="email", key=None, reference=None)
-	reason, chosen = _decide(company, to, ACCOUNT, contact, "email")
+	reason, chosen = _decide(company, to, ACCOUNT, contact, "email", entry.name, doc.language)
 	if reason:
 		_mark_skipped(doc, reason)
 	else:
@@ -262,7 +262,7 @@ def consents(to, channel: str, purpose: str, contact: dict) -> bool:
 
 
 def _decide(
-	company: str, to, purpose: str, contact: dict, channel: str | None
+	company: str, to, purpose: str, contact: dict, channel: str | None, template: str, language: str
 ) -> tuple[str | None, str | None]:
 	"""(reason it is Skipped, None) or (None, the channel to use). The checks of ADR-005 §3, in order."""
 	account = purpose == ACCOUNT
@@ -276,7 +276,7 @@ def _decide(
 			return f"feature_off:{feature}", None
 	refused = None
 	for candidate in [channel] if channel else list(CHANNELS):
-		if not providers.get(candidate).available(company, contact):
+		if not providers.get(candidate).available(company, contact, template, language):
 			continue
 		if account or consents(to, candidate, purpose, contact):
 			return None, candidate
@@ -301,7 +301,7 @@ def _record(company, to, purpose, template, context, *, channel, key, reference)
 	if key and (existing := _by_key(company, key)):
 		return _same(existing, to, purpose, template)
 	doc = _new_log(company, to, purpose, entry, contact, channel=channel, key=key, reference=reference)
-	reason, chosen = _decide(company, to, purpose, contact, channel)
+	reason, chosen = _decide(company, to, purpose, contact, channel, entry.name, doc.language)
 	if reason:
 		_mark_skipped(doc, reason)
 	else:
@@ -458,7 +458,7 @@ def _deliver(name: str) -> None:
 	except frappe.PermissionError:
 		frappe.clear_messages()
 		return _final(doc, SKIPPED, "no_recipient")
-	reason, _channel = _decide(doc.company, to, doc.purpose, contact, doc.channel)
+	reason, _channel = _decide(doc.company, to, doc.purpose, contact, doc.channel, doc.template, doc.language)
 	if reason:
 		return _final(doc, SKIPPED, reason)
 	values = json.loads(crypto.decrypt(doc.values_encrypted, doc.company) or "{}")
@@ -507,7 +507,7 @@ def _may_fall_back(doc, contact: dict) -> bool:
 	if doc.channel != "whatsapp" or doc.channel_fixed or doc.fell_back:
 		return False
 	to = (doc.recipient_doctype, doc.recipient)
-	return providers.get("email").available(doc.company, contact) and consents(
+	return providers.get("email").available(doc.company, contact, doc.template, doc.language) and consents(
 		to, "email", doc.purpose, contact
 	)
 

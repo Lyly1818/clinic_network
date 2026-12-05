@@ -7,7 +7,12 @@ credential (review M7): a link points to a page where the client signs in, never
 Each template has one plain text per language, with `{{ variable }}` placeholders, filled by plain
 substitution (no template engine: a value is never read as template code). A subject is fixed text,
 never a placeholder: Frappe's redaction after sending keeps the email's headers (review M1). Email renders it as the
-body (each line a paragraph, every value escaped); WhatsApp (A3b) submits it to Meta.
+body (each line a paragraph, every value escaped); WhatsApp submits a copy per clinic to Meta, with
+positional placeholders (messaging/whatsapp.py).
+
+Meta refuses a WhatsApp body that starts or ends with a variable, so every text ends with a fixed
+sentence (spec-a3b, difference 1). SAMPLES holds an example per variable, which Meta's review needs;
+upstream splits them on commas, so none has one.
 """
 
 import re
@@ -34,6 +39,7 @@ class Rendered:
 	subject: str
 	text: str
 	html: str
+	values: tuple[str, ...] = ()  # in the order of the template's variables (WhatsApp sends these)
 
 
 _REMINDER_24H = Template(
@@ -45,7 +51,8 @@ _REMINDER_24H = Template(
 		"en": "Hi {{ client_first_name }},\n"
 		"This is a reminder of your session with {{ therapist_name }} on {{ session_date }} at "
 		"{{ session_time }}.\n"
-		"Where: {{ where }}"
+		"Where: {{ where }}\n"
+		"See you then."
 	},
 	buttons=(("confirm", {"en": "Confirm"}), ("reschedule", {"en": "Reschedule"})),
 )
@@ -57,7 +64,8 @@ _REMINDER_1H = Template(
 	text={
 		"en": "Hi {{ client_first_name }},\n"
 		"Your session with {{ therapist_name }} starts at {{ session_time }}.\n"
-		"Where: {{ where }}"
+		"Where: {{ where }}\n"
+		"See you soon."
 	},
 )
 _REQUEST_RECEIVED = Template(
@@ -68,7 +76,8 @@ _REQUEST_RECEIVED = Template(
 	text={
 		"en": "Hi {{ client_first_name }},\n"
 		"{{ therapist_name }} received your booking request and will reply soon.\n"
-		"Your reference: {{ booking_reference }}"
+		"Your reference: {{ booking_reference }}\n"
+		"Keep it for your records."
 	},
 )
 _BOOKING_CONFIRMED = Template(
@@ -79,7 +88,8 @@ _BOOKING_CONFIRMED = Template(
 	text={
 		"en": "Hi {{ client_first_name }},\n"
 		"Your session with {{ therapist_name }} is booked for {{ session_date }} at {{ session_time }}.\n"
-		"Where: {{ where }}"
+		"Where: {{ where }}\n"
+		"See you then."
 	},
 	buttons=(("reschedule", {"en": "Reschedule"}),),
 )
@@ -91,7 +101,8 @@ _CHECKIN_DUE = Template(
 	text={
 		"en": "Hi {{ client_first_name }},\n"
 		"{{ therapist_name }} has sent you a short check-in.\n"
-		"Open it here: {{ checkin_link }}"
+		"Open it here: {{ checkin_link }}\n"
+		"It takes a few minutes."
 	},
 )
 _MISSED_FOLLOWUP = Template(
@@ -102,7 +113,8 @@ _MISSED_FOLLOWUP = Template(
 	text={
 		"en": "Hi {{ client_first_name }},\n"
 		"We missed you at your session with {{ therapist_name }}. When you are ready, you can book "
-		"another time here: {{ rebook_link }}"
+		"another time here: {{ rebook_link }}\n"
+		"Take care."
 	},
 )
 
@@ -116,6 +128,19 @@ TEMPLATES: dict[str, Template] = {
 		_CHECKIN_DUE,
 		_MISSED_FOLLOWUP,
 	)
+}
+
+
+# An example per variable, for Meta's review of each clinic's copy (synthetic; no commas).
+SAMPLES = {
+	"client_first_name": "Ama",
+	"therapist_name": "Kofi Mensah",
+	"session_date": "Monday 11 January",
+	"session_time": "10:00",
+	"where": "Online https://meet.example.com/abc-defg",
+	"booking_reference": "K7Q2MX",
+	"checkin_link": "https://clinic.example.com/checkin",
+	"rebook_link": "https://clinic.example.com/book",
 }
 
 
@@ -145,4 +170,9 @@ def render(template: Template, language: str, values: dict[str, str]) -> Rendere
 	html = "".join(
 		f"<p>{fill(escape_html(line), escaped)}</p>" for line in template.text[language].split("\n")
 	)
-	return Rendered(subject=" ".join(subject.split()), text=text, html=html)
+	return Rendered(
+		subject=" ".join(subject.split()),
+		text=text,
+		html=html,
+		values=tuple(values[v] for v in template.variables),
+	)

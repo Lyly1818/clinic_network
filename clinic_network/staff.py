@@ -90,7 +90,7 @@ def _hooked_roles() -> list[str]:
 
 
 def _forbidden() -> frozenset[str]:
-	return frozenset(AUTOMATIC_ROLES) | _PLATFORM_ACCOUNT_ROLES | tenancy.FLOW_ROLES
+	return frozenset(AUTOMATIC_ROLES) | _PLATFORM_ACCOUNT_ROLES | tenancy.FLOW_ROLES | tenancy.SENDER_ROLES
 
 
 def _managed() -> list[str]:

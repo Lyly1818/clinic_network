@@ -31,7 +31,7 @@ LOG = "Clinic Message Log"
 class EmailProvider:
 	channel = "email"
 
-	def available(self, company: str, contact: dict) -> bool:
+	def available(self, company: str, contact: dict, template=None, language=None) -> bool:
 		return bool(contact.get("email") and validate_email_address(contact["email"]))
 
 	def deliver(self, log, contact: dict, rendered) -> str:
