@@ -173,6 +173,7 @@ WRITE_DOC_METHODS = frozenset(
 		"Purchase Invoice.unblock_invoice",
 		"Purchase Order.update_dropship_received_qty",
 		"Quotation.declare_enquiry_lost",
+		"Report.set_print_defaults",  # Frappe v16.63: db_set after a write permission check
 		"Report.toggle_disable",
 		"Repost Accounting Ledger.start_repost",
 		"Repost Item Valuation.restart_reposting",
