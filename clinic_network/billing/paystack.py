@@ -15,7 +15,7 @@ import hmac
 import json
 import secrets
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from urllib.parse import quote
 
 import frappe
@@ -25,6 +25,9 @@ from frappe import _
 from clinic_network import crypto
 from clinic_network.billing import gateway
 from clinic_network.billing.gateway import (
+	DISPUTE_OPENED,
+	DISPUTE_REMINDER,
+	DISPUTE_RESOLVED,
 	MAX_ID_LENGTH,
 	PAYMENT_FAILED,
 	PAYMENT_METHOD_ATTACHED,
@@ -42,6 +45,12 @@ CARD_CHECK = "card_check"  # metadata.purpose of the card check
 INVOICE = "invoice"  # metadata.purpose of an invoice's charge
 # Paystack's recommended minimum first charge, in subunits (Recurring Charges, "Minimum charge amount")
 CARD_CHECK_AMOUNTS = {"ZAR": 100, "USD": 200, "NGN": 5000, "GHS": 10, "KES": 300}
+# Paystack's dispute webhooks (specs/044); `data` is the Dispute API's dispute object
+DISPUTE_EVENTS = {
+	"charge.dispute.create": DISPUTE_OPENED,
+	"charge.dispute.remind": DISPUTE_REMINDER,
+	"charge.dispute.resolve": DISPUTE_RESOLVED,
+}
 
 
 class PaystackError(gateway.GatewayError):
@@ -300,6 +309,10 @@ def _integer(value) -> int | None:
 	return value
 
 
+def _is_integer(value) -> bool:
+	return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _text(value) -> str | None:
 	return None if value in (None, "") else str(value)
 
@@ -334,12 +347,54 @@ def _event_from(payload: dict, timestamp: int) -> GatewayEvent:
 		values.update(type=PAYMENT_SUCCEEDED, invoice=_text(metadata.get("invoice")))
 	elif name == "charge.failed":
 		values.update(type=PAYMENT_FAILED, invoice=_text(metadata.get("invoice")))
+	elif name in DISPUTE_EVENTS:
+		values.update(_dispute(name, data, timestamp))
 	event = GatewayEvent(**values)
 	if len(event.id) > MAX_ID_LENGTH or any(
-		len(v or "") > 140 for v in (event.customer, event.invoice, event.payment, event.type)
+		len(v or "") > 140
+		for v in (
+			event.customer,
+			event.invoice,
+			event.payment,
+			event.type,
+			event.dispute,
+			event.dispute_status,
+			event.dispute_resolution,
+			event.dispute_category,
+			event.currency,
+		)
 	):
 		raise ValueError("value too long")
 	return event
+
+
+def _dispute(name: str, data: dict, timestamp: int) -> dict:
+	"""A dispute event: the disputed charge (its reference and our invoice from its metadata), the
+	amount in dispute, and the dispute's own state. Never the card or the card holder's details.
+	A reminder's id carries the day it was signed: each day's reminder is told once, while
+	Paystack's retries of it stay duplicates."""
+	if data.get("id") in (None, "") or len(str(data["id"])) > 120:  # name `Paystack:<id>`, 140 at most
+		raise ValueError("a dispute without a usable id")
+	transaction = data.get("transaction") if isinstance(data.get("transaction"), dict) else {}
+	event_id = f"{name}:{data['id']}"
+	if name == "charge.dispute.remind":
+		event_id += ":" + datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%d")
+	due = data.get("dueAt") or data.get("due_at")
+	return {
+		"id": event_id,
+		"type": DISPUTE_EVENTS[name],
+		"invoice": _text(_metadata(transaction.get("metadata")).get("invoice")),
+		"payment": _text(transaction.get("reference") or data.get("transaction_reference")),
+		# shown to a person, never booked: an amount that can't be read is "not given", not a forgery
+		"amount": data["refund_amount"] if _is_integer(data.get("refund_amount")) else None,
+		"currency": _text(data.get("currency") or transaction.get("currency")),
+		"reason": _text(data.get("category")),
+		"dispute": str(data["id"]),
+		"dispute_status": _text(data.get("status")),
+		"dispute_resolution": _text(data.get("resolution")),
+		"dispute_category": _text(data.get("category")),
+		"respond_by": _epoch(due, None) if due else None,
+	}
 
 
 def _saved_card(data: dict) -> dict:

@@ -1104,6 +1104,17 @@ class TestBillingIsolation(ClinicAdminCase):
 			}
 		).insert()
 		records.append(("Clinic Billing Charge Attempt", attempt.name))
+		dispute = frappe.get_doc(  # a dispute of clinic A (specs/044)
+			{
+				"doctype": "Clinic Billing Dispute",
+				"gateway": "Paystack",
+				"dispute_id": "isolation",
+				"company": self.f.A.company,
+				"invoice": invoices(self.f.A.company)[0].name,
+				"status": "Open",
+			}
+		).insert()
+		records.append(("Clinic Billing Dispute", dispute.name))
 		return records
 
 	def test_no_clinic_member_reaches_any_platform_billing_record(self):
