@@ -710,10 +710,11 @@ def _invalidate():
 	frappe.cache.delete_value(CACHE_KEY)
 
 
-def clear_cache(doc=None, method=None):
+def clear_cache(doc=None, method=None, *args, **kwargs):
 	"""doc_events: invalidate now, and again when the transaction ends. The bump after commit is
 	what matters: a rebuild that read the data before the commit is tagged with an older
-	generation and is never served (a withdrawal can't be undone by a racing rebuild)."""
+	generation and is never served (a withdrawal can't be undone by a racing rebuild).
+	`after_rename` passes (old, new, merge) as well; they are not needed (specs/045)."""
 	_invalidate()
 	if getattr(frappe.local, "db", None):
 		frappe.db.after_commit.add(_invalidate)
