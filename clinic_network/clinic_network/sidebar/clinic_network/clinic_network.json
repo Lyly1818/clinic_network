@@ -1,5 +1,5 @@
 {
- "creation": "2026-12-03 22:16:21.079827",
+ "creation": "2026-12-06 00:58:42.968571",
  "docstatus": 0,
  "doctype": "Sidebar",
  "header_icon": "network",
@@ -558,10 +558,7 @@
    "type": "Link"
   }
  ],
- 043-paystack-lost-charge
- "modified": "2026-12-06 00:50:59.338303",
- "modified": "2026-12-06 00:03:37.095099",
-  main
+ "modified": "2026-12-06 00:58:44.468217",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Network",
