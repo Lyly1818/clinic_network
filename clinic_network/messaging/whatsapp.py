@@ -437,7 +437,8 @@ def allow_http_in_tests():
 
 
 def ensure_setup() -> None:
-	"""The Custom Fields that tie a template copy to its registry entry and a message to its log."""
+	"""The Custom Fields that tie a template copy to its registry entry and a message to its log (or,
+	for a client's message, to its Clinic Inbound Message)."""
 	if not frappe.db.exists("DocType", TEMPLATES):
 		return
 	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
@@ -455,7 +456,18 @@ def ensure_setup() -> None:
 					"search_index": 1,
 					"description": "The platform's log of this message (an erasure deletes both).",
 					"module": "Clinic Network",
-				}
+				},
+				{
+					"fieldname": "clinic_inbound_message",
+					"label": "Clinic Inbound Message",
+					"fieldtype": "Link",
+					"options": "Clinic Inbound Message",
+					"read_only": 1,
+					"insert_after": "clinic_message_log",
+					"search_index": 1,
+					"description": "The client's message this row records, without its content (deleted with it).",
+					"module": "Clinic Network",
+				},
 			],
 			TEMPLATES: [
 				{

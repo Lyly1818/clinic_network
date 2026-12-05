@@ -1,0 +1,42 @@
+{
+ "actions": [],
+ "creation": "2026-12-05 23:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "issingle": 1,
+ "field_order": [
+  "verify_token",
+  "app_secret"
+ ],
+ "fields": [
+  {
+   "fieldname": "verify_token",
+   "fieldtype": "Password",
+   "label": "Webhook Verify Token",
+   "description": "The token given to Meta for the webhook's verification (contract \u00a74)."
+  },
+  {
+   "fieldname": "app_secret",
+   "fieldtype": "Password",
+   "label": "Meta App Secret",
+   "description": "Signs every webhook POST (X-Hub-Signature-256). Without it every POST is refused."
+  }
+ ],
+ "links": [],
+ "modified": "2026-12-05 23:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Clinic Network",
+ "name": "Clinic Messaging Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "write": 1
+  }
+ ],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}
