@@ -58,10 +58,13 @@ cut a clinic's export window or grace period short.
 | `create_appointments` | ✓ | ✓ | ✓ | | | |
 | `export` | ✓ | ✓ | ✓ | ✓ | ✓ | |
 | `sign_started_notes` | ✓ | ✓ | ✓ | ✓ | | |
+| `send_messages` | ✓ | ✓ | ✓ | | | |
 
 - A Company with no Clinic Account (the platform's own Company, or `None`) isn't a clinic:
   `can()` returns `True` for it. The lifecycle never restricts non-clinics.
 - An unknown capability name raises `ValueError` (a typo must not silently allow or deny).
+- `send_messages` (ADR-005 §3, specs/036-messaging) gates `api.send`. The platform's own `account`
+  messages (sign-in codes) ask `sign_in` instead, so a Suspended clinic's clients still get them.
 - `write` excludes creating appointments and signing started notes, which have their own
   capability: a Suspended clinic can't `write` but can `sign_started_notes`. Enforcement treats
   "sign a note that was started before suspension" as its own path.

@@ -40,6 +40,7 @@ class TestPublicInterface(IntegrationTestCase):
 					"registered_modules",
 					"same_clinic_has_permission",
 					"same_clinic_query",
+					"send",  # v1.2, ADR-005
 				]
 			),
 		)

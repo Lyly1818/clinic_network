@@ -28,7 +28,15 @@ EXPECTED_TRANSITIONS = {
 	"Archived": set(),
 }
 
-CAPABILITIES = ["sign_in", "read", "write", "create_appointments", "export", "sign_started_notes"]
+CAPABILITIES = [
+	"sign_in",
+	"read",
+	"write",
+	"create_appointments",
+	"export",
+	"sign_started_notes",
+	"send_messages",  # ADR-005 §3: allowed in Trial, Active and Past due only
+]
 _ALL = set(CAPABILITIES)
 EXPECTED_CAPABILITIES = {
 	"Trial": _ALL,
