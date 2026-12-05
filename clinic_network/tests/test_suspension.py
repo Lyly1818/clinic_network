@@ -1280,12 +1280,17 @@ class TestDispatchRoutes(IntegrationTestCase):
 	(the MCP route was one: it dispatches its tools after auth_hooks)."""
 
 	# (rule, HTTP methods, endpoint): dispatch.ENDPOINTS classifies each route by rule and endpoint,
-	# so a changed endpoint must fail here too (and resolves to dispatch.UNRESOLVED meanwhile)
+	# so a changed endpoint must fail here too (and resolves to dispatch.UNRESOLVED meanwhile).
+	# QUERY (Frappe v16.63, RFC 10008) was reviewed: the request checks (lifecycle gate, support access,
+	# agent closure) resolve a request by its route, endpoint and the names it runs, never by its HTTP
+	# method, so QUERY resolves as GET or POST does on the same route. Frappe rolls a QUERY request back
+	# as it does a GET (auth.SAFE_HTTP_METHODS), and support access queues its request row before the
+	# request runs. On a Frappe without QUERY, the routes are the same without it.
 	API_RULES: ClassVar = [
 		("/api/method/<path:method>", None, "frappe.api.v1.handle_rpc_call"),
 		("/api/v1/method/<path:method>", None, "frappe.api.v1.handle_rpc_call"),
-		("/api/resource/<doctype>", ("GET",), "frappe.api.v1.document_list"),
-		("/api/v1/resource/<doctype>", ("GET",), "frappe.api.v1.document_list"),
+		("/api/resource/<doctype>", ("GET", "QUERY"), "frappe.api.v1.document_list"),
+		("/api/v1/resource/<doctype>", ("GET", "QUERY"), "frappe.api.v1.document_list"),
 		("/api/resource/<doctype>", ("POST",), "frappe.api.v1.create_doc"),
 		("/api/v1/resource/<doctype>", ("POST",), "frappe.api.v1.create_doc"),
 		("/api/resource/<doctype>/<path:name>/", ("GET",), "frappe.api.v1.read_doc"),
@@ -1294,8 +1299,12 @@ class TestDispatchRoutes(IntegrationTestCase):
 		("/api/v1/resource/<doctype>/<path:name>/", ("PUT",), "frappe.api.v1.update_doc"),
 		("/api/resource/<doctype>/<path:name>/", ("DELETE",), "frappe.api.v1.delete_doc"),
 		("/api/v1/resource/<doctype>/<path:name>/", ("DELETE",), "frappe.api.v1.delete_doc"),
-		("/api/resource/<doctype>/<path:name>/", ("POST",), "frappe.api.v1.execute_doc_method"),
-		("/api/v1/resource/<doctype>/<path:name>/", ("POST",), "frappe.api.v1.execute_doc_method"),
+		("/api/resource/<doctype>/<path:name>/", ("POST", "QUERY"), "frappe.api.v1.execute_doc_method"),
+		(
+			"/api/v1/resource/<doctype>/<path:name>/",
+			("POST", "QUERY"),
+			"frappe.api.v1.execute_doc_method",
+		),
 		("/api/v2/mcp", ("DELETE", "GET", "POST"), "frappe.mcp.handle"),
 		("/api/v2/discovery", ("GET",), "frappe.api.discovery.root"),
 		("/api/v2/discovery/search", ("GET",), "frappe.api.v2.<lambda>"),
@@ -1313,8 +1322,8 @@ class TestDispatchRoutes(IntegrationTestCase):
 		("/api/v2/method/upload_file", ("POST",), "frappe.handler.upload_file"),
 		("/api/v2/method/<doctype>/<method>", None, "frappe.api.v2.handle_rpc_call"),
 		("/api/v2/method/<method>", None, "frappe.api.v2.handle_rpc_call"),
-		("/api/v2/method/run_doc_method", ("GET", "POST"), "frappe.api.v2.<lambda>"),
-		("/api/v2/document/<doctype>", ("GET",), "frappe.api.v2.document_list"),
+		("/api/v2/method/run_doc_method", ("GET", "POST", "QUERY"), "frappe.api.v2.<lambda>"),
+		("/api/v2/document/<doctype>", ("GET", "QUERY"), "frappe.api.v2.document_list"),
 		("/api/v2/document/<doctype>", ("POST",), "frappe.api.v2.create_doc"),
 		("/api/v2/document/<doctype>/<path:name>/", ("GET",), "frappe.api.v2.read_doc"),
 		("/api/v2/document/<doctype>/<path:name>/copy", ("GET",), "frappe.api.v2.copy_doc"),
@@ -1322,11 +1331,11 @@ class TestDispatchRoutes(IntegrationTestCase):
 		("/api/v2/document/<doctype>/<path:name>/", ("DELETE",), "frappe.api.v2.delete_doc"),
 		(
 			"/api/v2/document/<doctype>/<path:name>/method/<method>/",
-			("GET", "POST"),
+			("GET", "POST", "QUERY"),
 			"frappe.api.v2.execute_doc_method",
 		),
 		("/api/v2/doctype/<doctype>/meta", ("GET",), "frappe.api.v2.get_meta"),
-		("/api/v2/doctype/<doctype>/count", ("GET",), "frappe.api.v2.count"),
+		("/api/v2/doctype/<doctype>/count", ("GET", "QUERY"), "frappe.api.v2.count"),
 	]
 	# frappe.app.application: what it dispatches on besides /api/ (cmd first, then the path)
 	APP_DISPATCH: ClassVar = [
@@ -1338,6 +1347,7 @@ class TestDispatchRoutes(IntegrationTestCase):
 	]
 
 	def test_api_routes_are_pinned(self):
+		import frappe.auth
 		from frappe.api import API_URL_MAP
 
 		rules = [
@@ -1348,7 +1358,13 @@ class TestDispatchRoutes(IntegrationTestCase):
 			)
 			for r in API_URL_MAP.iter_rules()
 		]
-		self.assertEqual(rules, self.API_RULES)
+		expected = self.API_RULES
+		if "QUERY" not in frappe.auth.SAFE_HTTP_METHODS:  # the pinned Frappe (before v16.63)
+			expected = [
+				(rule, tuple(m for m in methods if m != "QUERY") if methods else methods, endpoint)
+				for rule, methods, endpoint in expected
+			]
+		self.assertEqual(rules, expected)
 
 	def test_app_dispatch_is_pinned(self):
 		import inspect
@@ -1359,6 +1375,13 @@ class TestDispatchRoutes(IntegrationTestCase):
 		paths = re.findall(r'request\.path(?:\.startswith\(| == )"([^"]+)"', source)
 		self.assertEqual(paths, self.APP_DISPATCH)
 		self.assertLess(source.index("frappe.form_dict.cmd"), source.index('startswith("/api/")'))
+
+
+def _defined(dotted: str) -> bool:
+	try:
+		return callable(frappe.get_attr(dotted))
+	except AttributeError, ImportError:
+		return False
 
 
 class TestWritesWithoutHooks(IntegrationTestCase):
@@ -1394,6 +1417,21 @@ class TestWritesWithoutHooks(IntegrationTestCase):
 			isinstance(n, ast.Constant) and isinstance(n.value, str) and self.SQL.search(n.value)
 			for n in ast.walk(node)
 		)
+
+	# Gated by the version of the upstream app that added them, for the pinned stack that hasn't: the
+	# nightly job (upstream heads) checks them. Drop an entry when the pins reach its version.
+	GATED_BEFORE_THE_PINS_HAVE_THEM: ClassVar = {"Report.set_print_defaults": "16.63.0"}
+	# Reviewed names whose write upstream moved into a helper the scan can't follow (writes reached
+	# through a helper are its known limit): still reviewed while the helper exists. Frappe v16.63
+	# moved both into `_mark_as_read`. Drop an entry, and its reviewed name, when the pins reach it.
+	WRITES_MOVED_TO_A_HELPER: ClassVar = {
+		"frappe.desk.doctype.notification_log.notification_log.mark_all_as_read": (
+			"frappe.desk.doctype.notification_log.notification_log._mark_as_read"
+		),
+		"frappe.desk.doctype.notification_log.notification_log.mark_as_read": (
+			"frappe.desk.doctype.notification_log.notification_log._mark_as_read"
+		),
+	}
 
 	_found: ClassVar[tuple[set[str], set[str]] | None] = None
 
@@ -1440,17 +1478,25 @@ class TestWritesWithoutHooks(IntegrationTestCase):
 	def test_reviewed_exceptions_are_still_flagged(self):
 		"""A reviewed name the scan no longer finds is stale: drop it."""
 		functions, doc_methods = self.whitelisted_writers()
-		self.assertEqual(sorted(suspension.REVIEWED_NOT_CLINIC_WRITES - functions - doc_methods), [])
+		stale = suspension.REVIEWED_NOT_CLINIC_WRITES - functions - doc_methods
+		for name, helper in self.WRITES_MOVED_TO_A_HELPER.items():
+			if name in stale and _defined(helper):
+				stale.discard(name)
+		self.assertEqual(sorted(stale), [])
 
 	def test_gated_methods_still_exist(self):
+		from frappe.model.base_document import get_controller
+		from packaging.version import Version
+
 		for method in sorted(suspension.WRITES_WITHOUT_HOOKS | suspension.EXPORT_METHODS):
 			with self.subTest(method=method):
 				self.assertTrue(callable(frappe.get_attr(method)))
 		for doc_method in sorted(suspension.WRITE_DOC_METHODS):
 			doctype, method = doc_method.split(".")
+			since = self.GATED_BEFORE_THE_PINS_HAVE_THEM.get(doc_method)
+			if since and Version(frappe.__version__) < Version(since):
+				continue
 			with self.subTest(method=doc_method):
-				from frappe.model.base_document import get_controller
-
 				self.assertTrue(callable(getattr(get_controller(doctype), method)))
 
 	def test_document_methods_are_gated_on_every_route(self):

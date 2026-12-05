@@ -268,17 +268,28 @@ class TestHideHealthcareSidebarItems(IntegrationTestCase):
 		self.assertEqual(frappe.db.get_value("Custom Sidebar", site_layer().name, "modified"), modified)
 
 	def test_a_users_own_layer_is_theirs(self):
-		"""Nothing here writes a user's layer, as with the rail (`desk.add_to_site_dock`): a user who
-		arranged their Healthcare sidebar keeps what it shows."""
-		from frappe.desk.doctype.custom_sidebar.custom_sidebar import save_sidebar_customization
+		"""Nothing here writes a user's layer, as with the rail (`desk.add_to_site_dock`): what a user
+		arranged in their Healthcare sidebar stays as they left it. What the site's layer hides reaches
+		them as Frappe composes the layers: on the pinned Frappe a user's layer is the whole arrangement,
+		so it keeps showing the rows; from Frappe v16.63 it holds only the user's own changes, so they
+		lose the rows like everyone else."""
+		from frappe.desk.doctype.custom_sidebar.custom_sidebar import (
+			get_customization,
+			save_sidebar_customization,
+		)
 
 		staff = self.f.A.staff
-		as_user(staff, lambda: save_sidebar_customization(MODULE, layer_rows(staff)))
-		mine = [(identity(row), row["hidden"]) for row in as_user(staff, lambda: layer_rows(staff))]
-		self.assertIn((("DocType", "Healthcare Practitioner"), 0), mine)
+		allergy = ("DocType", "Patient Allergy")
+		rows = as_user(staff, lambda: layer_rows(staff))
+		for row in rows:
+			if identity(row) == allergy:
+				row["hidden"] = 1
+		as_user(staff, lambda: save_sidebar_customization(MODULE, rows))
+		self.assertNotIn(allergy, rendered_for(staff))
+		layer = as_user(staff, lambda: get_customization(MODULE, staff))
+		stored = frappe.get_doc("Custom Sidebar", layer.name).as_dict()
 
 		run_patch()
-		self.assertEqual(
-			[(identity(row), row["hidden"]) for row in as_user(staff, lambda: layer_rows(staff))], mine
-		)
-		self.assertIn(("DocType", "Healthcare Practitioner"), rendered_for(staff))
+		self.assertEqual(frappe.get_doc("Custom Sidebar", layer.name).as_dict(), stored)
+		self.assertNotIn(allergy, rendered_for(staff))
+		self.assertIn(("DocType", "Patient"), rendered_for(staff))
