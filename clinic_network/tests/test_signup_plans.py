@@ -183,7 +183,7 @@ class TestSouthAfrica(SignupPlanCase):
 		with self.assertRaises(frappe.ValidationError):
 			guest_signup(**signup_values(country="South Africa"))
 		shipped = frappe.get_meta("Clinic Provisioning Settings").get_field("signup_countries").default
-		self.assertNotIn("South Africa", (shipped or "").splitlines())  # opened after A4's review
+		self.assertNotIn("South Africa", (shipped or "").splitlines())  # a person opens it (A4 spec)
 
 
 class TestSignupPage(SignupPlanCase):

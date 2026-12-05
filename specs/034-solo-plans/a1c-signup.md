@@ -41,9 +41,11 @@
   (moves to Clinic) would need that permission changed: listed under "Later" in the task queue,
   not built here. A signup without "Just me" keeps today's unlinked practitioner.
 - **South Africa isn't opened here.** `allowed_countries()` reads `signup_countries` in Clinic
-  Provisioning Settings, which a person sets after the country's review (spec 7 and 12). For South
-  Africa that review is A4 (ZA country profile: POPIA Information Officer, breach notice). A1c makes
-  sure a ZA signup works once a person adds "South Africa" to the list; it doesn't add it.
+  Provisioning Settings, which a person sets after the country's review (spec 7 and 12). A4 (#57,
+  merged: ZA country profile, Information Officer, breach notices) built what the review needs and
+  says opening ZA is a person's decision. A1c makes sure a ZA signup works once a person adds
+  "South Africa" to the list (Clinic Provisioning Settings); it doesn't add it to the shipped
+  default or to any site.
 - **The three-step setup (profile, availability, WhatsApp) is not in A1c.** The profile step needs
   A2 (public profile), the WhatsApp step A3 (`send()`, frappe_whatsapp). Building the page now would
   mean two placeholder steps. It moves to a later task once A2 and A3 have merged; activation still
@@ -73,5 +75,5 @@
 
 ## Not in A1c
 
-The setup steps (after A2 and A3); opening South Africa (a person, after A4); Paystack (A1d);
+The setup steps (after A2 and A3); opening South Africa (a person's setting); Paystack (A1d);
 changing the Just-me practitioner permission when the clinic grows (Later).
