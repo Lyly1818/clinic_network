@@ -10,7 +10,9 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 import frappe
+from frappe.utils import add_days, today
 
+from clinic_network.tests.suspension_harness import as_user
 from clinic_network.tests.test_directory import PLATFORM_HOST, withdraw_consent
 from clinic_network.tests.test_public_profile import (
 	ProfileCase,
@@ -21,10 +23,23 @@ from clinic_network.tests.test_public_profile import (
 
 CALLS: list[tuple] = []
 HOURS = {
-	"rules": [{"weekday": 1, "start": "09:00", "end": "17:00", "timeZone": "Africa/Johannesburg", "x": 1}],
-	"exceptions": [{"date": "2031-03-04", "kind": "off", "note": "private"}],
+	"rules": [
+		{"weekday": 1, "start": "09:00", "end": "17:00", "timeZone": "Africa/Johannesburg", "x": 1},
+		{"weekday": "1", "start": "09:00", "end": "17:00", "timeZone": "Africa/Johannesburg"},
+		{"weekday": 2, "start": "09:00", "end": "17:00", "timeZone": "see https://example.test now"},
+		{"weekday": 3, "start": "09:00", "end": "17:00"},
+	],
+	"exceptions": [
+		{"date": "2031-03-04", "kind": "off", "note": "private"},
+		{"date": "2031-03-05", "kind": "Away: family matter"},
+		{"date": "March 6", "kind": "off"},
+	],
 }
-SLOTS = [{"starts_at": "2031-03-03T07:00:00Z", "ends_at": "2031-03-03T07:50:00Z", "client": "secret"}]
+SLOTS = [
+	{"starts_at": "2031-03-03T07:00:00Z", "ends_at": "2031-03-03T07:50:00Z", "client": "secret"},
+	{"starts_at": 7, "ends_at": "2031-03-03T08:50:00Z"},
+	"2031-03-03T09:00:00Z",
+]
 REQUEST = {
 	"slug": "amira-k",
 	"starts_at": "2031-03-03T07:00:00Z",
@@ -51,6 +66,18 @@ def stand_in_request(company, practitioner, values):
 
 def says_none(*args):
 	return None
+
+
+def fails_inside(*args):
+	frappe.throw("Healthcare Practitioner HLC-PRAC-SECRET not found", frappe.DoesNotExistError)
+
+
+def refuses_plainly(*args):
+	frappe.throw("This time is no longer free.")
+
+
+def answers_without_a_reference(*args):
+	return {"held_until": "2031-03-03T05:10:00Z"}
 
 
 @contextmanager
@@ -106,6 +133,13 @@ class TestHours(BookingCase):
 			self.assertEqual(answer["availability_exceptions"], [{"date": "2031-03-04", "kind": "off"}])
 		self.assertEqual({c[1:] for c in calls}, {(self.f.A.company, self.a2)})
 
+	def test_a_failing_app_leaves_the_list_up_and_says_nothing(self):
+		with clinical_app(clinic_directory_availability=[f"{__name__}.fails_inside"]):
+			listed = next(t for t in directory_list() if t["slug"] == "amira-k")
+			messages = list(frappe.local.message_log)
+		self.assertEqual((listed["availability_rules"], listed["availability_exceptions"]), ([], []))
+		self.assertNotIn("SECRET", str(messages))
+
 	def test_without_an_app_no_hours(self):
 		with clinical_app(clinic_directory_availability=[f"{__name__}.says_none"]):
 			entry = therapist("amira-k")
@@ -137,6 +171,43 @@ class TestSlots(BookingCase):
 			self.assertEqual(slots(host=self.f.A.domain), [])
 			withdraw_consent(frappe.db.get_value("Healthcare Practitioner", self.a2, "user_id"))
 			self.assertEqual(slots(), [])
+		self.assertEqual(calls, [])
+
+	def test_only_from_today_and_for_a_month(self):
+		first = add_days(today(), 3)
+		with clinical_app() as calls:
+			slots(from_date="2020-01-01", to_date=first)
+			self.assertEqual(calls[-1][3:5], (today(), first))
+			slots()
+			self.assertEqual(calls[-1][3:5], (today(), add_days(today(), 30)))
+			for dates in (
+				{"from_date": first, "to_date": add_days(first, 31)},
+				{"from_date": first, "to_date": add_days(first, -1)},
+				{"from_date": "2031-02-30"},
+				{"to_date": "9999-12-31"},
+			):
+				with self.subTest(**dates):
+					self.assertEqual(slots(**dates), [])
+		self.assertEqual(len(calls), 2)
+
+	def test_none_when_the_therapist_takes_no_requests_here(self):
+		for row in ({"accepts_new_clients": 0}, {"booking_link": "https://booking.example.test/amira"}):
+			with self.subTest(row=row):
+				self.edit(row={"accepts_new_clients": 1, "booking_link": None, **row})
+				with clinical_app() as calls:
+					self.assertEqual(slots(), [])
+				self.assertEqual(calls, [])
+
+	def test_a_failing_app_answers_none_quietly(self):
+		with clinical_app(clinic_directory_slots=[f"{__name__}.fails_inside"]):
+			self.assertEqual(slots(), [])
+			self.assertNotIn("SECRET", str(frappe.local.message_log))
+
+	def test_a_signed_in_caller_doesnt_reach_the_app(self):
+		with clinical_app() as calls, guest_request():
+			with as_user("Administrator"):
+				self.assertEqual(directory().get_slots("amira-k"), [])
+				self.assertEqual(directory().get_therapist("amira-k")["availability_rules"], [])
 		self.assertEqual(calls, [])
 
 	def test_whitelisted_for_guests(self):
@@ -219,6 +290,59 @@ class TestRequestBooking(BookingCase):
 			with self.assertRaises(frappe.RateLimitExceededError):
 				request_booking(service=self.service)
 			request_booking(service=self.service, ip="198.51.100.9")
+
+
+class TestBookingAbuse(BookingCase):
+	def test_long_values_never_reach_the_app(self):
+		for field, value in (
+			("client_name", "x" * 141),
+			("whatsapp_number", "+2" * 20),
+			("email", "a" * 135 + "@x.test"),
+			("starts_at", "2031-03-03T07:00:00Z" * 3),
+		):
+			with (
+				self.subTest(field=field),
+				clinical_app() as calls,
+				self.assertRaises(frappe.ValidationError),
+			):
+				request_booking(service=self.service, **{field: value})
+			self.assertEqual(calls, [])
+
+	def test_a_therapist_takes_so_many_requests_an_hour(self):
+		with patch.object(directory(), "BOOKINGS_PER_THERAPIST_HOUR", 2), clinical_app():
+			request_booking(service=self.service, ip="198.51.100.1")
+			request_booking(service=self.service, ip="198.51.100.2")
+			with self.assertRaises(frappe.RateLimitExceededError):
+				request_booking(service=self.service, ip="198.51.100.3")
+
+	def test_the_platform_takes_so_many_requests_an_hour(self):
+		with patch.object(directory(), "BOOKINGS_PER_PLATFORM_HOUR", 1), clinical_app():
+			request_booking(service=self.service, ip="198.51.100.1")
+			with self.assertRaises(frappe.RateLimitExceededError):
+				request_booking(service=self.service, ip="198.51.100.2")
+
+	def test_unreadable_addresses_share_one_count(self):
+		with patch.object(directory(), "BOOKINGS_PER_HOUR", 1), clinical_app():
+			request_booking(service=self.service, ip="forged-1")
+			with self.assertRaises(frappe.RateLimitExceededError):
+				request_booking(service=self.service, ip="forged-2")
+
+	def test_the_apps_own_refusal_reaches_the_guest(self):
+		with clinical_app(clinic_directory_booking_request=[f"{__name__}.refuses_plainly"]):
+			with self.assertRaisesRegex(frappe.ValidationError, "no longer free"):
+				request_booking(service=self.service)
+
+	def test_other_errors_say_nothing_about_the_clinic(self):
+		with clinical_app(clinic_directory_booking_request=[f"{__name__}.fails_inside"]):
+			with self.assertRaises(frappe.ValidationError) as caught:
+				request_booking(service=self.service)
+			self.assertNotIsInstance(caught.exception, frappe.DoesNotExistError)
+			self.assertNotIn("SECRET", str(caught.exception) + str(frappe.local.message_log))
+
+	def test_an_answer_without_a_reference_is_refused(self):
+		with clinical_app(clinic_directory_booking_request=[f"{__name__}.answers_without_a_reference"]):
+			with self.assertRaises(frappe.ValidationError):
+				request_booking(service=self.service)
 
 
 def refuse_challenge(challenge, ip):

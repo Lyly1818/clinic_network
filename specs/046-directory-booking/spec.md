@@ -26,6 +26,15 @@ answer that isn't None. They get only the published therapist's `company` and `p
 | `clinic_directory_booking_request` | `(company, practitioner, values)` | `{"reference", "held_until"}`; a `frappe.ValidationError` carries the client's message |
 
 With no app answering, a therapist has no hours and no slots, and a booking request is refused.
+Only a Guest's request reaches the hooks: they run as the caller, and swapping the session user
+mid-request isn't safe, so a signed-in caller gets no hours, no slots and no booking.
+
+What the directory keeps of an answer (review of 5ebf60d): rule and exception rows with only the
+web client's keys, each of its type (`weekday` 1-7, `HH:MM` times, a zone name, a `YYYY-MM-DD`
+date, `kind` `off` or `extra`), at most 200 rows; slots whose `starts_at` and `ends_at` are short
+strings, at most 1000. A read hook that fails is logged and answers as if empty. A booking hook's
+plain `frappe.ValidationError` (`frappe.throw`) reaches the Guest as it is; any other error is
+logged and answered "We couldn't record your request", so no DocType or record name leaks.
 
 ## Endpoints
 
@@ -39,13 +48,20 @@ the directory's documents).
 **`get_slots(slug, from_date=None, to_date=None, service=None)`** (Guest, GET, counted in the
 reads limit): the published therapist's open slots for one of their active session types
 (`service`, a session type's `id`; default the first), `[]` when there are none or the therapist
-isn't published. `minutes` is the session type's, never the Guest's.
+isn't published, doesn't accept new clients or uses an outside booking link. `minutes` is the
+session type's, never the Guest's. Dates are `YYYY-MM-DD`; the range starts no earlier than today
+and spans at most 31 days (default: today and 30 more); anything else answers `[]`.
 
 **`request_booking(slug, service, starts_at, client_name, whatsapp_number, email=None,
 consent_to_contact=0, challenge=None)`** (Guest, POST):
 
-- rate-limited per IP (`BOOKINGS_PER_HOUR`, the IPv4 address or IPv6 /64, as signup), then the
-  signup challenge hook (`clinic_signup_challenge`, a CAPTCHA or Turnstile adapter) as signup does;
+- rate-limited per IP (`BOOKINGS_PER_HOUR`, the IPv4 address or IPv6 /64, as signup; every
+  address that doesn't parse shares one count) and for the whole platform
+  (`BOOKINGS_PER_PLATFORM_HOUR`), then the signup challenge hook (`clinic_signup_challenge`, a
+  CAPTCHA or Turnstile adapter) as signup does;
+- name, number, email and start are strings of at most 140, 32, 140 and 40 characters;
+- then per therapist (`BOOKINGS_PER_THERAPIST_HOUR`, 10): a script can't hold all of one
+  therapist's times;
 - the published therapist must accept new clients and use Lumen booking (no `booking_link`);
 - `service` must be one of their active session types: its minutes, name and format go to the
   hook, with the Guest's name, number, email, start and consent;
@@ -74,4 +90,9 @@ in it, so the public shape is unchanged.
 - `list_therapists` calls the availability hook once per therapist per request: fine for launch,
   a cache keyed on the schedules later.
 - The booking limit counts per IP, like signup; the web client's server posts from one address, so
-  the proxy must pass the client's IP in `X-Forwarded-For` (A2's L5 applies).
+  the proxy must overwrite `X-Forwarded-For` with the client's IP (A2's L5 applies; the devbench
+  nginx appends instead). Until then the per-therapist and platform limits are what hold.
+- **No challenge hook, no challenge** (review H1): like signup, booking runs without a CAPTCHA
+  until a `clinic_signup_challenge` adapter is installed. Refusing bookings without one is safer
+  but blocks booking at launch: a person's decision. The challenge isn't tied to an action, so a
+  token solved for signup is accepted for booking.
