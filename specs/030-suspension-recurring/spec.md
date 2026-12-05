@@ -43,10 +43,20 @@ never restricts. Two upstream features create documents from it on a clinic's be
   Company or none and compares as the database does (PR #50 review L2).
 - `ClinicAutoRepeatMixin.create_documents`: the clinic is the reference document's `company`
   (`scope.company_of`), else the Auto Repeat's own.
+ 030-suspension-platform-billing-l5
 - `ClinicSubscriptionMixin.process`: the Subscription's `company`; returns False when skipped.
   The platform's Subscription for a clinic has the platform Company (never a clinic), so a
   Suspended clinic keeps being invoiced, which dunning needs. The clinic must not be resolved
   from the Subscription's party (PR #50 post-merge review L5).
+
+- `ClinicSubscriptionMixin.process`: the company ERPNext invoices under, the Subscription's
+  `company` else the default company (`erpnext.get_default_company()`, as `create_invoice`
+  resolves it; PR #50 post-merge review L2); returns False when skipped. Without the fallback a
+  Subscription with no `company` (saved before stamping, or one the backfill couldn't place)
+  was checked against no clinic and invoiced a Suspended default company. The party's company
+  is not checked: the platform's Subscription for a clinic has the platform Company and must
+  keep invoicing a Suspended clinic (PR #50 post-merge review L5).
+ main
   Whitelisted as upstream's is: Frappe resolves document methods on the extended class, so the
   form's "Fetch Subscription Updates" needs it (PR #50 review M2).
 - Process Statement Of Accounts (PR #50 review M1): ERPNext's daily `send_auto_email` lists every
@@ -62,22 +72,34 @@ never restricts. Two upstream features create documents from it on a clinic's be
   (`scheduled_job_type`; upstream marks `job_type` "not actually used, kept for logging"). This
   covers the daily run, a System Manager's "Execute" on the Scheduled Job Type and
   `bench trigger-scheduler-event`, which all go through `ScheduledJobType.enqueue`.
+- A member's direct call (PR #50 post-merge review L1): `send_auto_email` is a whitelisted POST
+  that writes through `send_emails` (queued mail, a Comment, `db.set_value` of the next date) and
+  runs in no job, so the hiding above doesn't apply. It is in `WRITES_WITHOUT_HOOKS`, so the
+  request gate needs `write`: a member of a Suspended or Cancelled clinic is refused at the
+  request, not only by the Comment insert failing.
 
 ## Tests (`tests/test_suspension_recurring.py`, clinic S of the suspension harness)
 
 - An Auto Repeat (Daily, submit on creation) on a submitted Journal Entry of clinic S creates no
   Journal Entry while S is Suspended or Cancelled, and stays enabled; it creates one while Active.
+ 030-suspension-platform-billing-l5
 - `Subscription.process` reaches upstream only while S is Active, and stays whitelisted.
 - `tests/test_billing.py` (`TestBillingPeriods.test_a_suspended_clinic_is_still_invoiced`): a
   clinic suspended through the real path (failed payment, grace period over) whose invoice is
   then settled by hand, while still Suspended, gets the next period's invoice from the
   platform's Subscription. It fails if the guard resolves the clinic from the party.
+- `Subscription.process` reaches upstream only while S is Active, and stays whitelisted. A
+  Subscription with no `company`, while S is the default company, reaches upstream only while S
+  is Active (not Suspended or Cancelled).
+ main
 - `send_auto_email` sends no statement of S while S is Suspended or Cancelled, sends it while
   Active; the desk still lists it while Suspended. The job runs as the scheduler runs it: the
   real Scheduled Job Type's `enqueue`, Frappe's `run_scheduled_job` and the worker's
   `execute_job` (only the queue, the commits and the mail are faked), and must log Complete.
   The first version of this test set `frappe.local.job.method` by hand to `send_auto_email`, a
   value the worker never sets, so it passed while production failed.
+- `tests/test_suspension.py` (`TestRequestGate`): a member's POST to `send_auto_email` passes the
+  request gate only in statuses that allow `write` (refused while Suspended or Cancelled).
 - `tests/test_extended_classes.py`: every `extend_doctype_class` override of a whitelisted
   upstream method is whitelisted.
 
@@ -94,9 +116,7 @@ never restricts. Two upstream features create documents from it on a clinic's be
   new period. Fixing it needs a billing policy (which missed periods to invoice on
   reactivation, and whether periods spent Suspended are billed) and a reactivation hook; a
   person decides the policy first.
-- `send_auto_email` called directly (a POST to the whitelisted method, `bench execute`) runs
-  in no job, so nothing is hidden. A Suspended member's POST fails today only because the
-  "Emails sent on" Comment is refused (PR #50 post-merge review L1: add `send_auto_email` to
-  `WRITES_WITHOUT_HOOKS`).
+- `send_auto_email` run outside a job by platform staff (`bench execute`, or a System
+  Manager's POST) sends every clinic's statements: platform staff are access class `all`.
 - Auto Repeat "Notify by Email" for an existing, already-created document is not affected (it is
   sent only from `create_documents`, which is skipped).
