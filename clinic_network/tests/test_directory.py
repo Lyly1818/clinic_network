@@ -64,11 +64,18 @@ def practitioner_user(practitioner: str, company: str) -> str:
 	return user
 
 
+def agree() -> dict:
+	"""The session user agrees to what their page shows: give_consent with the proposal's digest
+	(none when there is no proposal, which is refused anyway)."""
+	proposal = directory().proposal_for()
+	return directory().give_consent(proposal.digest if proposal else None)
+
+
 def give_consent(practitioner: str, company: str) -> str:
 	"""Consent as the practitioner's own user, through the real endpoint."""
 	user = practitioner_user(practitioner, company)
 	with as_user(user):
-		directory().give_consent()
+		agree()
 	return user
 
 
@@ -732,7 +739,7 @@ class TestConsent(DirectoryCase):
 		self.propose()
 		practitioner_user(self.a2, self.f.A.company)  # linked to someone else
 		with as_user(self.admin_a), self.assertRaises(frappe.PermissionError):
-			directory().give_consent()
+			agree()
 		with as_user(self.admin_a), self.assertRaises(frappe.PermissionError):
 			self.forge_consent()
 		self.assertNotIn("Directory Second A", self.listed())
@@ -744,7 +751,7 @@ class TestConsent(DirectoryCase):
 		for user in (self.platform_sm, "Administrator"):
 			with self.subTest(user=user):
 				with as_user(user), self.assertRaises(frappe.PermissionError):
-					directory().give_consent()
+					agree()
 				with as_user(user), self.assertRaises(frappe.PermissionError):
 					self.forge_consent()
 		self.assertNotIn("Directory Second A", self.listed())
@@ -808,7 +815,7 @@ class TestConsent(DirectoryCase):
 			directory().clear_cache()
 			self.assertNotIn("Directory Second A", self.listed())
 			with as_user(user), self.assertRaises(frappe.PermissionError):
-				directory().give_consent()
+				agree()
 		finally:
 			frappe.db.delete("User Permission", {"user": user, "for_value": self.f.B.company})
 			tenancy.clear_membership_cache()
@@ -825,7 +832,7 @@ class TestConsent(DirectoryCase):
 				self.assertEqual(self.listed(), [])
 				with as_user(user):
 					self.assertFalse(directory().proposal_for().covered)
-					directory().give_consent()
+					agree()
 				self.assertEqual(len(self.listed()), 1)
 		statuses = frappe.get_all(CONSENT, filters={"practitioner": self.a2}, pluck="status")
 		self.assertEqual(sorted(statuses), ["Given", "Superseded", "Superseded"])
@@ -844,7 +851,7 @@ class TestConsent(DirectoryCase):
 		self.assertIn("Directory Second A", html)
 		self.assertEqual(render(PLATFORM_HOST, "/directory-consent", user)[0], 404)
 		with as_user(user):
-			directory().give_consent()
+			agree()
 		self.assertIn("Withdraw my consent", render(self.f.A.domain, "/directory-consent", user)[1])
 
 
@@ -1083,7 +1090,7 @@ class TestConsentNotice(DirectoryCase):
 		doc.user_id = self.admin_a  # a normal save: leaves a Version
 		doc.save()
 		with as_user(self.admin_a):
-			directory().give_consent()  # it works: the account is the linked one
+			agree()  # it works: the account is the linked one
 		self.assertIn("Directory Second A", provider_names(directory().public_entries()))
 		consent = self.consent()
 		self.assertEqual((consent.user, consent.by_clinic_admin), (self.admin_a, 1))
@@ -1110,7 +1117,7 @@ class TestConsentNotice(DirectoryCase):
 		doc.user_id = self.admin_a
 		doc.save(ignore_version=False)  # relinked to the admin: a Version with the previous account
 		with as_user(self.admin_a):
-			directory().give_consent()
+			agree()
 		[mail] = self.sent
 		self.assertIn(previous, mail["recipients"])
 		self.assertIn(self.admin_a, mail["recipients"])  # the (changed) address on file
@@ -1124,7 +1131,7 @@ class TestConsentNotice(DirectoryCase):
 		doc.user_id = f"dir-{frappe.scrub(self.a2)}@practitioners.test"
 		doc.save(ignore_version=False)
 		with as_user(doc.user_id):
-			directory().give_consent()
+			agree()
 		consent = self.consent()
 		self.assertEqual(consent.by_clinic_admin, 0)
 		self.assertGreater(consent.user_linked_on, frappe.utils.add_days(frappe.utils.now_datetime(), -1))
@@ -1140,7 +1147,7 @@ class TestConsentNotice(DirectoryCase):
 		frappe.db.set_value("Healthcare Practitioner", self.a2, "creation", old, update_modified=False)
 		try:
 			with as_user(user):
-				directory().give_consent()
+				agree()
 		finally:
 			frappe.db.set_value(
 				"Healthcare Practitioner", self.a2, "creation", creation, update_modified=False

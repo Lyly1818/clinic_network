@@ -73,7 +73,15 @@ currency, accepts new clients, instant booking, free consult.
 A consent given before A2 has no `published_profile`: it still covers a row whose new personal
 fields are all empty, so today's listings stay published.
 
-The consent text lists every covered value, as it lists name and specialty today.
+The consent text lists every covered value, as it lists name and specialty today, and the clinic's
+settings on the profile (address, country, formats, session types and prices, the three flags),
+saying that those may change without asking. Consents are compared field by field (a key either
+side lacks reads as empty), so a personal field added later doesn't void the consents given before.
+
+The consent page shows the photo, through `directory.proposal_photo` (the session user's own
+proposal only, `proposal_for`'s rules; 404 for anyone else). It carries a digest of the text and
+profile shown (`proposal_digest`); `give_consent(digest)` refuses when the proposal changed since the
+page was read, so a consent is recorded only for what the practitioner read.
 
 ## Endpoints (Guest, GET, platform host only, rate-limited per IP)
 
@@ -138,3 +146,15 @@ change, and is a backstop of 600 seconds otherwise).
   set high (`READS_PER_HOUR`); exempting the web server would need a shared secret.
 - The photo is the one clinic file a Guest can read: only through `therapist_photo`, only for a
   published therapist, only the file the row names, and the consent covers its content.
+
+Left from the security review (`reviews/cn-a2-public-profile-review-ddd3905.md`, no High; M1 and M2
+fixed here):
+
+- Slugs (L2): a clinic admin learns whether a slug is used by any clinic, and two concurrent saves
+  can take the same slug (no unique index). A unique index needs a decision on empty values.
+- Photo response (L3): no `nosniff`, CSP or `Cache-Control` header, and the image isn't re-encoded,
+  so PNG/WebP metadata (GPS) is kept.
+- The consent binds to the File's MD5 `content_hash` (L4), not a hash of the bytes served; it holds
+  because `file_guard` refuses `content_hash` writes.
+- One rate-limit bucket per IP for the three endpoints (L5); the web server's IP shares it, so the
+  proxy must overwrite `X-Forwarded-For`.

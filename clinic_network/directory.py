@@ -14,6 +14,7 @@ The public profiles are read through three Guest endpoints for the web client (`
 `get_therapist`, `therapist_photo`), from the same cached projection.
 """
 
+import hashlib
 import json
 import re
 from contextlib import suppress
@@ -207,7 +208,9 @@ def provider_specialty(row) -> str | None:
 
 
 def _text(value) -> str | None:
-	return (value or "").strip() or None if isinstance(value, str) or value is None else value
+	if isinstance(value, str) or value is None:
+		return (value or "").strip() or None
+	return value
 
 
 def _licence(row) -> dict:
@@ -235,13 +238,20 @@ def personal_profile(row, licences=(), photo_hash: str | None = None) -> str:
 EMPTY_PROFILE = personal_profile({})
 
 
+def _same_profile(consented: str | None, current: str) -> bool:
+	"""Whether two personal profiles hold the same values. Compared field by field, a missing or empty
+	value reading as None: a field added later doesn't void the consents given before it."""
+	a, b = json.loads(consented or EMPTY_PROFILE), json.loads(current)
+	return all((a.get(key) or None) == (b.get(key) or None) for key in a.keys() | b.keys())
+
+
 def consent_covers(consent, name: str | None, specialty: str | None, profile: str = EMPTY_PROFILE) -> bool:
 	"""A consent covers a row while its public name, specialty and personal profile are the ones
 	consented to."""
 	return (
 		(consent.published_name or "") == (name or "")
 		and (consent.published_specialty or "") == (specialty or "")
-		and (consent.get("published_profile") or EMPTY_PROFILE) == profile
+		and _same_profile(consent.get("published_profile"), profile)
 	)
 
 
@@ -806,7 +816,12 @@ def therapist_photo(slug: str | None = None, v: str | None = None) -> None:
 	"""The photo of a published therapist, inline; 404 otherwise. The one clinic file a Guest can
 	read: only the File the consented row names, only while its content is the one consented to."""
 	therapist = _find(slug)
-	photo = therapist and therapist["photo"]
+	_serve_photo(therapist and therapist["photo"], slug)
+
+
+def _serve_photo(photo: dict | None, filename: str) -> None:
+	"""Answers with the photo File `photo` names (`name`, `content_hash`), inline, while its content is
+	still that hash and an image; else 404."""
 	file = photo and frappe.get_doc("File", photo["name"])
 	if not file or file.content_hash != photo["content_hash"]:
 		raise frappe.DoesNotExistError
@@ -817,7 +832,7 @@ def therapist_photo(slug: str | None = None, v: str | None = None) -> None:
 	frappe.local.response.update(
 		{
 			"type": "download",
-			"filename": f"{slug}.{kind.split('/')[1]}",
+			"filename": f"{filename}.{kind.split('/')[1]}",
 			"filecontent": content,
 			"content_type": kind,
 			"display_content_as": "inline",
@@ -826,6 +841,14 @@ def therapist_photo(slug: str | None = None, v: str | None = None) -> None:
 
 
 # --- the practitioner's consent ------------------------------------------------------------------------
+
+
+@frappe.whitelist(methods=["GET"])
+def proposal_photo(v: str | None = None) -> None:
+	"""The photo the session user's clinic proposes to publish, for their consent page; 404 for anyone
+	else (proposal_for's rules). `v` only busts the browser's cache."""
+	proposal = proposal_for()
+	_serve_photo(proposal and proposal.photo, "photo")
 
 
 def _refuse():
@@ -858,7 +881,7 @@ def proposal_for(user: str | None = None) -> frappe._dict | None:
 	listing = frappe.db.get_value(
 		LISTING,
 		{"company": clinic},
-		["name", "display_name", "location", "virtual", "languages", "booking_link"],
+		["name", "display_name", "location", "virtual", "languages", "booking_link", "country", "currency"],
 		as_dict=True,
 	)
 	if not listing:
@@ -897,8 +920,28 @@ def proposal_for(user: str | None = None) -> frappe._dict | None:
 		booking_link=_link(row.booking_link) or _link(listing.booking_link),
 		profile=personal_profile(row, licences, photo.content_hash if photo else None),
 		has_photo=bool(photo),
+		photo=photo,
+		slug=row.slug or None,
+		in_person=bool(row.in_person),
+		country=listing.country or None,
+		session_types=frappe.get_all(
+			SESSION_TYPE,
+			filters={
+				"parenttype": LISTING,
+				"parent": listing.name,
+				"practitioner": practitioner.name,
+				"active": 1,
+			},
+			fields=["session_name", "minutes", "price"],
+			order_by="idx asc",
+		),
+		currency=listing.currency or None,
+		accepts_new_clients=bool(row.accepts_new_clients),
+		instant_booking=bool(row.instant_booking),
+		free_consult=bool(row.free_consult),
 	)
 	proposal.consent_text = consent_text(proposal)
+	proposal.digest = proposal_digest(proposal)
 	proposal.consent = current_consent(clinic, practitioner.name)
 	proposal.covered = bool(
 		proposal.consent
@@ -936,12 +979,14 @@ def consent_text(p) -> str:
 		_("Languages: {0}").format(", ".join(p.languages) or none),
 		_("Booking link: {0}").format(p.booking_link or none),
 		*_profile_lines(p),
+		*_clinic_lines(p),
 		"",
 		_(
 			"This consent covers the name and specialty above, and my public profile: if {0} changes "
-			"any of them, I am taken off the directory until I agree again. The location, Virtual, "
-			"languages, booking link, profile address, session types and prices are set by {0} and "
-			"may change without asking me again."
+			"any of them, I am taken off the directory until I agree again. {0} sets the rest and may "
+			"change it without asking me again: the location, country, Virtual and in-person sessions, "
+			"languages, booking link, profile address, session names, lengths and prices, currency, "
+			"and whether I accept new clients, take instant bookings and offer a free consultation."
 		).format(p.clinic_name),
 		"",
 		_(
@@ -970,6 +1015,40 @@ PROFILE_LABELS = {
 }
 
 
+def _yes_no(value) -> str:
+	return _("Yes") if value else _("No")
+
+
+def _clinic_lines(p) -> list[str]:
+	"""The clinic's settings on a public profile, for the consent text (none without a profile
+	address: such a row is in the directory list only)."""
+	if not p.get("slug"):
+		return []
+	lines = [
+		_("Profile address: {0}").format(p.slug),
+		_("Country: {0}").format(p.country or _("(none)")),
+		_("In-person sessions: {0}").format(_yes_no(p.in_person)),
+		_("Accepts new clients: {0}").format(_yes_no(p.accepts_new_clients)),
+		_("Instant booking: {0}").format(_yes_no(p.instant_booking)),
+		_("Free consultation: {0}").format(_yes_no(p.free_consult)),
+	]
+	for session in p.session_types or ():
+		lines.append(
+			_("Session: {0}, {1} minutes, {2}").format(
+				session.session_name,
+				session.minutes,
+				f"{flt(session.price):.2f} {p.currency or ''}".strip() if session.price else _("no price"),
+			)
+		)
+	return lines
+
+
+def proposal_digest(p) -> str:
+	"""What the practitioner is shown, as a hash: the consent page sends it back, so a consent is
+	recorded only for the text and profile they read."""
+	return hashlib.sha256(f"{p.consent_text}\x00{p.profile}".encode()).hexdigest()
+
+
 def _profile_lines(p) -> list[str]:
 	"""The public profile's filled-in values, for the consent text (none for an empty profile)."""
 	profile = json.loads(p.get("profile") or EMPTY_PROFILE)
@@ -979,7 +1058,7 @@ def _profile_lines(p) -> list[str]:
 		if profile.get(field) not in (None, "")
 	]
 	if p.get("has_photo"):
-		lines.append(_("Photo: the photo on the clinic's listing"))
+		lines.append(_("Photo: the photo shown on this page"))
 	for licence in profile["licences"]:
 		lines.append(
 			_("Licence: {0} {1}, {2}{3}").format(
@@ -1004,13 +1083,21 @@ def _end(name: str, status: str, user: str) -> None:
 
 
 @frappe.whitelist(methods=["POST"])
-def give_consent() -> dict:
-	"""The session user consents to what their clinic proposes about them (proposal_for)."""
+def give_consent(digest: str | None = None) -> dict:
+	"""The session user consents to what their clinic proposes about them (proposal_for). `digest`:
+	the proposal's digest from the page they read; refused when the proposal changed since."""
 	proposal = proposal_for()
 	if not proposal:
 		_refuse()
 	if proposal.covered:
 		return {"consented": True}
+	if not digest or digest != proposal.digest:
+		frappe.throw(
+			_(
+				"Your clinic changed what it proposes since you opened the page. Please reload it and read it again."
+			),
+			frappe.ValidationError,
+		)
 	for name in frappe.get_all(
 		CONSENT,
 		filters={"company": proposal.company, "practitioner": proposal.practitioner, "status": GIVEN},

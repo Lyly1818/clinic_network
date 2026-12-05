@@ -24,9 +24,12 @@ from clinic_network.tests.test_directory import (
 	MARKED_TYPES,
 	PLATFORM_HOST,
 	DirectoryCase,
+	agree,
 	directory,
 	give_consent,
 	practitioner,
+	practitioner_user,
+	render,
 	set_listing,
 	withdraw_consent,
 )
@@ -408,6 +411,21 @@ class TestConsentCoversTheProfile(ProfileCase):
 		):
 			self.assertIn(shown, consent.consent_text)
 
+	def test_a_field_added_later_doesnt_void_the_consents(self):
+		"""Profiles are compared field by field: a key one side lacks reads as empty."""
+		self.publish()
+		name = frappe.db.get_value(CONSENT, {"practitioner": self.a2, "status": "Given"})
+		profile = json.loads(frappe.db.get_value(CONSENT, name, "published_profile"))
+		del profile["ages"]  # empty on the row
+		profile["a_later_field"] = None
+		frappe.db.set_value(CONSENT, name, "published_profile", json.dumps(profile))
+		directory().clear_cache()
+		self.assertEqual(slugs(), ["amira-k"])
+		profile["bio"] = "Not what the row says."
+		frappe.db.set_value(CONSENT, name, "published_profile", json.dumps(profile))
+		directory().clear_cache()
+		self.assertEqual(slugs(), [])
+
 	def test_a_consent_from_before_profiles_covers_an_empty_profile(self):
 		"""Today's listings stay published: their consents have no published_profile."""
 		set_listing(self.f.A.company, "Old Clinic", [{"practitioner": self.a2, "listed": 1}])
@@ -420,6 +438,68 @@ class TestConsentCoversTheProfile(ProfileCase):
 		self.assertNotIn(
 			"Directory Second A", [p["name"] for e in directory().public_entries() for p in e["providers"]]
 		)
+
+
+# --- what the practitioner reads before consenting ----------------------------------------------------
+
+
+def proposal_photo(user: str):
+	"""The consent page's photo route as `user`: the bytes, or None for its 404."""
+	with as_user(user):
+		frappe.local.response = frappe._dict()
+		try:
+			directory().proposal_photo()
+		except frappe.DoesNotExistError:
+			return None
+		return frappe.local.response.filecontent
+
+
+class TestConsentPage(ProfileCase):
+	def test_a_consent_is_recorded_only_for_what_was_read(self):
+		self.publish(consent=False)
+		user = practitioner_user(self.a2, self.f.A.company)
+		with as_user(user):
+			read = directory().proposal_for().digest
+		self.edit(row={"bio": "Changed while the page was open."})
+		with as_user(user):
+			for digest in (read, None, ""):
+				with self.subTest(digest=digest), self.assertRaises(frappe.ValidationError):
+					directory().give_consent(digest)
+		self.assertFalse(frappe.db.exists(CONSENT, {"practitioner": self.a2, "status": "Given"}))
+		with as_user(user):
+			agree()  # read again, then agreed
+		[consent] = frappe.get_all(
+			CONSENT, filters={"practitioner": self.a2, "status": "Given"}, pluck="published_profile"
+		)
+		self.assertEqual(json.loads(consent)["bio"], "Changed while the page was open.")
+
+	def test_the_practitioner_sees_the_photo_they_consent_to(self):
+		self.publish(consent=False)
+		self.edit(row={"photo": attach(self.f.A.company, PNG)})
+		user = practitioner_user(self.a2, self.f.A.company)
+		self.assertEqual(proposal_photo(user), PNG)
+		status, html = render(self.f.A.domain, "/directory-consent", user)
+		self.assertEqual(status, 200)
+		self.assertIn("/api/method/clinic_network.directory.proposal_photo?v=", html)
+		self.assertIn('data-digest="', html)
+		admin = make_user("profile-page-admin-a@clinic-a.test", [ADMIN_ROLE])
+		grant_clinic(admin, self.f.A.company)
+		for other in ("Guest", "Administrator", admin):
+			with self.subTest(user=other):
+				self.assertIsNone(proposal_photo(other))
+
+	def test_the_text_lists_the_clinics_settings(self):
+		self.publish(consent=False, row={"free_consult": 1})
+		with as_user(practitioner_user(self.a2, self.f.A.company)):
+			text = directory().proposal_for().consent_text
+		for shown in (
+			"Profile address: amira-k",
+			"Country: ZA",
+			"Free consultation: Yes",
+			"Session: Individual session, 50 minutes, 850.00 ZAR",
+			"may change it without asking me again",
+		):
+			self.assertIn(shown, text)
 
 
 # --- what a row must hold ----------------------------------------------------------------------------
@@ -523,6 +603,14 @@ class TestPhoto(ProfileCase):
 		other = PNG[:-12] + b"\x00" * 12  # different bytes, same name
 		self.edit(row={"photo": attach(self.f.A.company, other, "other.png")})
 		self.assertEqual(slugs(), [])
+		self.assertIsNone(photo("amira-k"))
+
+	def test_withdrawal_takes_the_photo_down_at_once(self):
+		self.publish(consent=False)
+		self.edit(row={"photo": attach(self.f.A.company, PNG)})
+		user = give_consent(self.a2, self.f.A.company)
+		self.assertIsNotNone(photo("amira-k"))
+		withdraw_consent(user)
 		self.assertIsNone(photo("amira-k"))
 
 	def test_only_jpeg_png_or_webp(self):
