@@ -14,6 +14,7 @@ from frappe.tests.classes.context_managers import change_settings, freeze_time, 
 from frappe.utils import add_days, getdate, today
 
 from clinic_network import lifecycle, tenancy, transaction
+from clinic_network.billing import plans
 from clinic_network.tests.fixtures import ensure_master_key, make_company, make_two_clinics, make_user
 
 STATUSES = ["Trial", "Active", "Past due", "Suspended", "Cancelled", "Archived"]
@@ -339,11 +340,24 @@ class TestTransitions(LifecycleTestCase):
 		self.assertIsNone(doc.purge_due_on)
 
 	def test_settings_drive_trial_and_grace_lengths(self):
-		with change_settings("Clinic Lifecycle Settings", trial_days=10, grace_days=3):
+		# The trial is the plan row's (A1a); the setting only when the row can't be read.
+		with (
+			change_settings("Clinic Lifecycle Settings", trial_days=10, grace_days=3),
+			patch.object(plans, "trial_days", return_value=None),
+		):
 			new_account(self.one)
 			self.assertEqual(getdate(account(self.one).trial_ends_on), getdate(add_days(today(), 10)))
 			lifecycle.transition(self.one, "Past due", "synthetic", "Billing")
 			self.assertEqual(getdate(account(self.one).grace_ends_on), getdate(add_days(today(), 3)))
+
+	def test_the_plan_row_drives_the_trial(self):
+		with patch.object(plans, "trial_days", return_value=21):
+			new_account(self.one)
+		self.assertEqual(getdate(account(self.one).trial_ends_on), getdate(add_days(today(), 21)))
+		with patch.object(plans, "trial_days", return_value=0):
+			new_account(self.one)
+		self.assertEqual(account(self.one).status, lifecycle.ACTIVE)  # no trial: Active at once
+		self.assertIsNone(account(self.one).trial_ends_on)
 
 	def test_settings_are_validated(self):
 		settings = frappe.get_doc("Clinic Lifecycle Settings")

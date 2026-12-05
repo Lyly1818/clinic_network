@@ -29,6 +29,22 @@ billing.apply_event(event)           dedup (event id) · lock profile · ownersh
                                      · Payment Entry · ordering · lifecycle.payment_* · Clinic Billing Event
 ```
 
+## Plans (A1a, specs/034-solo-plans)
+
+- Clinic Billing Settings holds one Clinic Billing Plan row per plan (Profile, Practice, Clinic),
+  seeded by `billing.ensure_plans_seeded()` on install and migrate and by the patch
+  `v2_0.billing_plans`. `billing.ensure_plans(s)` keeps one Subscription Plan per paid row; the
+  Clinic row keeps "Clinic Network Monthly".
+- A clinic's row is `Clinic Account.plan_code`. Its Customer's currency and its Subscription's plan
+  come from that row; the old `monthly_price`, `plan` and `currency` on the settings are read only
+  when the account has no `plan_code` (before the patch).
+- `billing.billed(company)`: a billed status **and** a paid plan (an empty `plan_code` counts as
+  paid). Every entry point in the money flow below checks it, so a clinic on the free Profile
+  plan gets no Customer, Subscription, profile or gateway customer, and is never charged. The
+  daily job cancels a running Subscription of a clinic that isn't billed.
+- The lifecycle ignores payment on a free plan: no trial end, grace or suspension, and
+  `payment_failed` does nothing. A new account's trial is its plan row's `trial_days`.
+
 ## Gateway adapter (`clinic_network.billing.gateway`)
 
 ```python

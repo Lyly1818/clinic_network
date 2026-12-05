@@ -18,7 +18,7 @@ from frappe.tests.test_api import FrappeAPITestCase, make_request
 from frappe.utils import add_days, add_months, cint, date_diff, get_test_client, getdate, today
 
 from clinic_network import billing, lifecycle, tenancy, transaction
-from clinic_network.billing import gateway, portal, webhook
+from clinic_network.billing import gateway, plans, portal, webhook
 from clinic_network.billing.gateway import (
 	PAYMENT_FAILED,
 	PAYMENT_METHOD_ATTACHED,
@@ -61,6 +61,9 @@ def ensure_fiscal_years():
 
 
 def enable_billing(platform_company: str):
+	"""Billing on, with the Clinic plan at 25 USD (every feature, a 30-day trial), as on a site
+	from before plans after the patch."""
+	billing.ensure_plans_seeded()
 	settings = frappe.get_doc("Clinic Billing Settings")
 	settings.update(
 		{
@@ -72,8 +75,29 @@ def enable_billing(platform_company: str):
 			"webhook_tolerance": 300,
 		}
 	)
+	plan_row(settings, "Clinic").update(
+		{
+			"monthly_price": 25,
+			"currency": "USD",
+			"on_sale": 1,
+			"trial_days": 30,
+			**dict.fromkeys(plans.FEATURES, 1),
+		}
+	)
 	settings.save()
 	frappe.local.conf[gateway.SECRET_KEY] = SECRET
+
+
+def plan_row(settings, plan_code: str):
+	return next(r for r in settings.plans if r.plan_code == plan_code)
+
+
+def set_plan(plan_code: str, **values) -> None:
+	"""Change one plan row through the settings form's save (validation and Subscription Plans)."""
+	frappe.clear_document_cache("Clinic Billing Settings")
+	settings = frappe.get_doc("Clinic Billing Settings")
+	plan_row(settings, plan_code).update(values)
+	settings.save()
 
 
 def disable_billing():
@@ -467,9 +491,9 @@ class TestSignupSetup(BillingTestCase):
 		self.assertEqual(
 			(sub.party_type, sub.party, sub.company), ("Customer", customer.name, self.platform_company)
 		)
-		settings = frappe.get_doc("Clinic Billing Settings")
-		self.assertEqual([(r.plan, r.qty) for r in sub.plans], [(settings.plan, 1)])
-		plan = frappe.get_doc("Subscription Plan", settings.plan)
+		clinic_plan = plan_row(frappe.get_doc("Clinic Billing Settings"), "Clinic").subscription_plan
+		self.assertEqual([(r.plan, r.qty) for r in sub.plans], [(clinic_plan, 1)])
+		plan = frappe.get_doc("Subscription Plan", clinic_plan)
 		self.assertEqual((plan.cost, plan.currency, plan.billing_interval), (25, "USD", "Month"))
 		self.assertEqual(plan.billing_interval_count, 1)
 
@@ -481,11 +505,9 @@ class TestSignupSetup(BillingTestCase):
 		self.assertEqual([(i.qty, i.rate) for i in doc.items], [(1, 25)])
 
 	def test_trial_matches_trial_days(self):
-		for days in (30, 14):
-			with patch.object(
-				lifecycle, "setting", side_effect=lambda f, d=days: d if f == "trial_days" else 14
-			):
-				fresh_account(self.one)
+		for days in (30, 14):  # the plan row's trial (A1a), no longer Clinic Lifecycle Settings'
+			set_plan("Clinic", trial_days=days)
+			fresh_account(self.one)
 			account = frappe.get_doc("Clinic Account", self.one)
 			sub = frappe.get_doc("Subscription", profile(self.one).subscription)
 			# The paid subscription starts when the trial ends: trial_days after signup.

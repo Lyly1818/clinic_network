@@ -16,3 +16,4 @@ clinic_network.patches.v2_0.add_clinic_network_to_site_dock
 clinic_network.patches.v2_0.add_clinic_network_to_site_dock #2
 clinic_network.patches.v2_0.rename_file_url_twins
 clinic_network.patches.v2_0.hide_healthcare_sidebar_items
+clinic_network.patches.v2_0.billing_plans

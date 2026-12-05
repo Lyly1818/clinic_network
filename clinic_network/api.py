@@ -1,4 +1,4 @@
-"""clinic_network.api v1: the only module other apps may import (contracts/api.md, ADR-002)."""
+"""clinic_network.api v1.1: the only module other apps may import (contracts/api.md, ADR-002, ADR-005)."""
 
 import sys
 from contextlib import contextmanager
@@ -20,6 +20,7 @@ __all__ = [
 	"current_clinic",
 	"decrypt",
 	"encrypt",
+	"has_feature",
 	"log_access",
 	"registered_modules",
 	"same_clinic_has_permission",
@@ -52,6 +53,16 @@ def decrypt(value: str | None, company: str) -> str | None:
 
 def log_access(doc, action: str, reason: str | None = None) -> None:
 	audit.enqueue(doc, action, reason)
+
+
+def has_feature(company: str, feature: str) -> bool:
+	"""Whether the clinic's plan includes `feature` (ADR-005 §1-2; v1.1). Feature names:
+	directory_profile, booking_page, messaging, reminders, checkins, clinical_records. An unknown
+	name raises ValueError. A clinic member may ask only about their own clinic, a guest only about
+	directory_profile and booking_page (PermissionError otherwise). Lifecycle isn't considered."""
+	from clinic_network.billing import plans
+
+	return plans.has_feature(company, feature)
 
 
 def registered_modules(company: str) -> list[dict]:

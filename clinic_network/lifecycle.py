@@ -185,9 +185,10 @@ def payment_succeeded(company: str, reason: str):
 def payment_failed(company: str, reason: str):
 	"""Billing: a payment failed. Past due and Suspended clinics stay where they are (the grace
 	period isn't restarted); Cancelled and Archived ones aren't billed."""
-	status = _locked(company).status
-	if status not in (TRIAL, ACTIVE):
-		return None
+	doc = _locked(company)
+	status = doc.status
+	if status not in (TRIAL, ACTIVE) or _on_free_plan(doc):
+		return None  # a free plan has nothing to pay (A1a)
 	return transition(company, PAST_DUE, reason, "Billing", expected_from=status)
 
 
@@ -231,6 +232,8 @@ def guard(doc) -> None:
 		return
 	if doc.is_new():
 		status = doc.status or TRIAL
+		if status == TRIAL and not _trial_days(doc):
+			status = ACTIVE  # a plan without a trial (Profile): `status` defaults to Trial (A1a)
 		if status not in INITIAL:
 			frappe.throw(_("A new clinic starts in Trial or Active, not {0}.").format(_(status)))
 		_enter(doc, status)
@@ -290,6 +293,8 @@ def _when_due(company: str, from_status: str, to_status: str, reason: str, is_du
 	"""The listing above wasn't locked: re-check status and date under the row lock, so a clinic
 	that paid in the meantime is left alone."""
 	doc = _locked(company)
+	if _on_free_plan(doc):
+		return  # trial end, grace and suspension are about payment: none on a free plan (A1a)
 	if doc.status == from_status and is_due(doc):
 		transition(company, to_status, reason, "Scheduler", expected_from=from_status)
 
@@ -444,7 +449,7 @@ def _enter(doc, status: str) -> None:
 			doc.set(field, None)
 	on = getdate(today())
 	if status == TRIAL:
-		doc.trial_ends_on = add_days(on, setting("trial_days"))
+		doc.trial_ends_on = add_days(on, _trial_days(doc))
 	elif status == PAST_DUE:
 		doc.past_due_since = on
 		doc.grace_ends_on = add_days(on, setting("grace_days"))
@@ -457,6 +462,20 @@ def _enter(doc, status: str) -> None:
 		doc.archived_on = on
 	doc.status = status
 	doc.status_since = now_datetime()
+
+
+def _trial_days(doc) -> int:
+	"""The account's plan row's trial; the lifecycle setting when the row can't be read (A1a)."""
+	from clinic_network.billing import plans  # billing imports this module
+
+	days = plans.trial_days(doc.get("plan_code"))
+	return setting("trial_days") if days is None else days
+
+
+def _on_free_plan(doc) -> bool:
+	from clinic_network.billing import plans
+
+	return not plans.is_paid(doc.get("plan_code"))
 
 
 def _set_purge_due(doc, purge_due) -> None:

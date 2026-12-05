@@ -1,6 +1,6 @@
 {
  "actions": [],
- "creation": "2026-11-28 20:00:00.000000",
+ "creation": "2026-11-28 20:00:00",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -14,60 +14,63 @@
   "sales_tax_template",
   "deposit_account",
   "plan_section",
+  "plans",
   "item",
   "plan"
  ],
  "fields": [
   {
+   "default": "0",
+   "description": "Off: new clinics get no Customer, Subscription or gateway customer.",
    "fieldname": "enabled",
    "fieldtype": "Check",
-   "label": "Enabled",
-   "default": "0",
-   "description": "Off: new clinics get no Customer, Subscription or gateway customer."
+   "label": "Enabled"
   },
   {
+   "description": "The platform's own Company, which invoices the clinics. Never a clinic.",
    "fieldname": "platform_company",
    "fieldtype": "Link",
    "label": "Platform Company",
-   "options": "Company",
    "mandatory_depends_on": "eval:doc.enabled",
-   "description": "The platform's own Company, which invoices the clinics. Never a clinic."
+   "options": "Company"
   },
   {
+   "default": "25",
+   "description": "Per clinic per month; no per-provider charge (spec 3.5).",
    "fieldname": "monthly_price",
    "fieldtype": "Currency",
+   "hidden": 1,
    "label": "Monthly Price",
-   "default": "25",
-   "options": "currency",
    "non_negative": 1,
-   "description": "Per clinic per month; no per-provider charge (spec 3.5)."
+   "options": "currency",
+   "read_only": 1
   },
   {
+   "default": "USD",
    "fieldname": "currency",
    "fieldtype": "Link",
    "label": "Currency",
-   "options": "Currency",
-   "default": "USD"
+   "options": "Currency"
   },
   {
    "fieldname": "column_break_1",
    "fieldtype": "Column Break"
   },
   {
+   "default": "Test",
+   "description": "Test makes no network calls (spec 8: mock provider for tests and staging).",
    "fieldname": "gateway",
    "fieldtype": "Select",
    "label": "Payment Gateway",
-   "options": "Test",
-   "default": "Test",
-   "description": "Test makes no network calls (spec 8: mock provider for tests and staging)."
+   "options": "Test"
   },
   {
+   "default": "300",
+   "description": "Webhooks signed longer ago than this are refused. The signing secret is read from site config (clinic_billing_webhook_secret), never stored here.",
    "fieldname": "webhook_tolerance",
    "fieldtype": "Int",
    "label": "Webhook Tolerance (Seconds)",
-   "default": "300",
-   "non_negative": 1,
-   "description": "Webhooks signed longer ago than this are refused. The signing secret is read from site config (clinic_billing_webhook_secret), never stored here."
+   "non_negative": 1
   },
   {
    "fieldname": "sales_tax_template",
@@ -76,16 +79,16 @@
    "options": "Sales Taxes and Charges Template"
   },
   {
+   "description": "Where gateway payments are booked. Default: the platform Company's default bank or cash account.",
    "fieldname": "deposit_account",
    "fieldtype": "Link",
    "label": "Deposit Account",
-   "options": "Account",
-   "description": "Where gateway payments are booked. Default: the platform Company's default bank or cash account."
+   "options": "Account"
   },
   {
    "fieldname": "plan_section",
    "fieldtype": "Section Break",
-   "label": "Plan"
+   "label": "Plans"
   },
   {
    "fieldname": "item",
@@ -97,43 +100,52 @@
   {
    "fieldname": "plan",
    "fieldtype": "Link",
+   "hidden": 1,
    "label": "Subscription Plan",
    "options": "Subscription Plan",
    "read_only": 1
+  },
+  {
+   "fieldname": "plans",
+   "fieldtype": "Table",
+   "label": "Plans",
+   "options": "Clinic Billing Plan"
   }
  ],
+ "issingle": 1,
+ "link_display_mode": "Search",
  "links": [],
- "modified": "2026-11-28 20:00:00.000000",
+ "modified": "2026-12-05 04:32:58.748788",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Billing Settings",
  "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "role": "System Manager",
+   "write": 1
+  },
+  {
+   "create": 1,
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "role": "Platform Admin",
+   "write": 1
+  },
+  {
+   "print": 1,
+   "read": 1,
+   "role": "Platform Billing"
+  }
+ ],
+ "row_format": "Dynamic",
  "sort_field": "modified",
  "sort_order": "DESC",
  "states": [],
- "issingle": 1,
- "track_changes": 1,
- "permissions": [
-  {
-   "role": "System Manager",
-   "create": 1,
-   "write": 1,
-   "read": 1,
-   "print": 1,
-   "email": 1
-  },
-  {
-   "role": "Platform Admin",
-   "create": 1,
-   "write": 1,
-   "read": 1,
-   "print": 1,
-   "email": 1
-  },
-  {
-   "role": "Platform Billing",
-   "read": 1,
-   "print": 1
-  }
- ]
+ "track_changes": 1
 }

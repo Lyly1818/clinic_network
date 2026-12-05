@@ -16,6 +16,7 @@ from frappe.utils import cint, flt, getdate, now_datetime, today
 
 from clinic_network import api, lifecycle, tenancy, transaction
 from clinic_network.billing import gateway as gateways
+from clinic_network.billing import plans
 from clinic_network.billing.gateway import PAYMENT_FAILED, PAYMENT_METHOD_ATTACHED, PAYMENT_SUCCEEDED
 from clinic_network.transaction import TransactionLost
 
@@ -51,38 +52,73 @@ def enabled() -> bool:
 	return bool(s.enabled and s.platform_company)
 
 
-def ensure_plan(s) -> None:
-	"""Clinic Billing Settings on_update: the one item and Subscription Plan, at the set price."""
-	with api.cross_clinic(_("billing: keep the platform's subscription plan")):
+ensure_plans_seeded = plans.ensure_plans_seeded
+
+
+def billed(company: str) -> bool:
+	"""Whether billing acts for the clinic (data model, "Billed"): a billed status and a paid plan.
+	An empty `plan_code` (before the patch) counts as paid, so billing fails safe."""
+	account = frappe.db.get_value("Clinic Account", company, ["status", "plan_code"], as_dict=True)
+	return bool(account) and account.status in BILLED and plans.is_paid(account.plan_code)
+
+
+def ensure_plans(s) -> None:
+	"""Clinic Billing Settings on_update: the item, and one ERPNext Subscription Plan per paid plan
+	row at its price. The Clinic row keeps "Clinic Network Monthly", so current subscriptions keep
+	their plan. A price change applies to every clinic on the plan from its next invoice (ERPNext
+	reads the plan's cost when it creates each invoice)."""
+	with api.cross_clinic(_("billing: keep the platform's subscription plans")):
 		item = s.item or frappe.db.exists("Item", ITEM_CODE)
 		if not item:
 			# Platform reference data, written only from the platform's own settings form.
 			item = _new_item().insert(ignore_permissions=True).name
-		plan_name = s.plan or frappe.db.exists("Subscription Plan", PLAN_NAME)
-		if not plan_name:
+	for row in s.get("plans") or []:
+		if flt(row.monthly_price) > 0 and row.currency:
+			_ensure_row_plan(row, item, s)
+	if s.item != item:
+		frappe.db.set_single_value(SETTINGS, "item", item)
+	frappe.clear_document_cache(SETTINGS)
+
+
+def _ensure_row_plan(row, item: str, s) -> None:
+	# Each plan row's own block: Semgrep sees the ignore_permissions calls inside it.
+	with api.cross_clinic(_("billing: keep a plan row's subscription plan")):
+		# Named by the plan code, never the label: a label is free text and could name another
+		# plan's Subscription Plan (review of #68, 2).
+		plan_name = plans.SUBSCRIPTION_PLAN_PREFIX + row.plan_code
+		name = row.subscription_plan
+		if not name and row.plan_code == plans.CLINIC:
+			name = s.plan or frappe.db.exists("Subscription Plan", PLAN_NAME)
+		# ours by name: the row lost its link (a restored backup, rows seeded again)
+		name = name or frappe.db.exists("Subscription Plan", plan_name)
+		if name and any(o.subscription_plan == name for o in s.plans if o is not row):
+			frappe.throw(_("The {0} plan's subscription plan belongs to another plan.").format(row.label))
+		if not name:
 			plan = frappe.get_doc(
 				{
 					"doctype": "Subscription Plan",
-					"plan_name": PLAN_NAME,
+					"plan_name": plan_name,
 					"item": item,
 					"price_determination": "Fixed Rate",
-					"cost": flt(s.monthly_price),
-					"currency": s.currency,
+					"cost": flt(row.monthly_price),
+					"currency": row.currency,
 					"billing_interval": "Month",
 					"billing_interval_count": 1,
 				}
 			)
 			plan.insert(ignore_permissions=True)
-			plan_name = plan.name
+			name = plan.name
 		else:
-			plan = frappe.get_doc("Subscription Plan", plan_name)
-			if flt(plan.cost) != flt(s.monthly_price) or plan.currency != s.currency:
-				plan.cost, plan.currency = flt(s.monthly_price), s.currency
+			plan = frappe.get_doc("Subscription Plan", name)
+			if flt(plan.cost) != flt(row.monthly_price) or plan.currency != row.currency:
+				plan.cost, plan.currency = flt(row.monthly_price), row.currency
 				plan.flags.ignore_permissions = True
 				plan.save()
-	if (s.item, s.plan) != (item, plan_name):
-		frappe.db.set_single_value(SETTINGS, {"item": item, "plan": plan_name})
-		frappe.clear_document_cache(SETTINGS)
+		if row.subscription_plan != name:
+			row.subscription_plan = name  # and in memory: a later save in this request keeps it
+			frappe.db.set_value(
+				"Clinic Billing Plan", row.name, "subscription_plan", name, update_modified=False
+			)
 
 
 def _new_item():
@@ -155,14 +191,14 @@ def on_lifecycle_event(event, method=None):
 	if event.event != lifecycle.TRANSITION:
 		return
 	if not event.from_status:
-		if enabled():
+		if enabled() and billed(event.company):
 			frappe.enqueue(
 				"clinic_network.billing.setup_clinic", company=event.company, enqueue_after_commit=True
 			)
 		return
 	if event.to_status == lifecycle.CANCELLED:
 		_safely(_cancel_subscription, event.company)
-	elif event.from_status == lifecycle.CANCELLED and event.to_status in BILLED and enabled():
+	elif event.from_status == lifecycle.CANCELLED and enabled() and billed(event.company):
 		# A new Subscription from today, by the setup job after commit. Not ERPNext's
 		# restart_subscription: it keeps start_date, so its next period ends before it starts and
 		# can_generate_new_invoice never lets it invoice again.
@@ -220,12 +256,12 @@ def setup_clinic(company: str) -> None:
 		account = frappe.db.get_value(
 			"Clinic Account",
 			company,
-			["company", "clinic_name", "status", "customer", "trial_ends_on"],
+			["company", "clinic_name", "status", "customer", "trial_ends_on", "plan_code"],
 			as_dict=True,
 			for_update=True,
 		)
-		if account.status not in BILLED:
-			return
+		if account.status not in BILLED or not plans.is_paid(account.plan_code):
+			return  # a free plan: no Customer, no profile, no gateway customer
 		profile = _profile(company)
 		customer = profile.customer or account.customer or _make_customer(account, s)
 		if account.customer != customer:
@@ -258,12 +294,17 @@ def _make_customer(account, s) -> str:
 			"customer_group": frappe.db.get_single_value("Selling Settings", "customer_group")
 			or _leaf("Customer Group"),
 			"territory": frappe.db.get_single_value("Selling Settings", "territory") or _leaf("Territory"),
-			"default_currency": s.currency,
+			"default_currency": _plan_currency(account, s),
 			"company": s.platform_company,  # the platform's customer, not a record of the clinic
 		}
 	)
 	customer.insert()
 	return customer.name
+
+
+def _plan_currency(account, s) -> str:
+	row = plans.row(account.get("plan_code"), s)
+	return (row and row.currency) or s.currency
 
 
 def _running(subscription: str | None) -> bool:
@@ -301,7 +342,7 @@ def _make_subscription(customer: str, account, s) -> str:
 			"party": customer,
 			"company": s.platform_company,
 			"start_date": start,
-			"plans": [{"plan": s.plan, "qty": 1}],
+			"plans": [{"plan": _subscription_plan(account, s), "qty": 1}],
 			"generate_invoice_at": "Beginning of the current subscription period",
 			"submit_invoice": 1,
 			"days_until_due": 0,
@@ -312,9 +353,20 @@ def _make_subscription(customer: str, account, s) -> str:
 	return sub.name
 
 
+def _subscription_plan(account, s) -> str:
+	"""The account's plan row's Subscription Plan; the settings' old one only before the patch (no
+	plan_code or no row), never in place of a paid row's own (review of #68, 3)."""
+	row = plans.row(account.get("plan_code"), s)
+	plan = row.subscription_plan if row else s.plan
+	if not plan:
+		frappe.throw(_("The {0} plan has no price yet.").format(_(account.get("plan_code") or "")))
+	return plan
+
+
 def ensure_gateway_customer(company: str) -> None:
-	"""Background job: the gateway's customer for the clinic (an external call)."""
-	if not frappe.db.exists(PROFILE, company):
+	"""Background job: the gateway's customer for the clinic (an external call). None for a clinic
+	that isn't billed: a free plan makes no external call."""
+	if not frappe.db.exists(PROFILE, company) or not billed(company):
 		return
 	with _system(_("billing: create the clinic's gateway customer")):
 		profile = frappe.get_doc(PROFILE, company, for_update=True)
@@ -341,13 +393,16 @@ def daily() -> None:
 	if not enabled():
 		return
 	for company in frappe.get_all("Clinic Account", filters={"status": ["in", BILLED]}, pluck="company"):
+		if not billed(company):
+			continue
 		profile = frappe.db.get_value(PROFILE, company, ["subscription", "gateway_customer"], as_dict=True)
 		if not (profile and _running(profile.subscription) and profile.gateway_customer):
 			_daily_step(company, _repair_setup, company)
 	for row in frappe.get_all(
 		PROFILE, filters={"subscription": ["is", "set"]}, fields=["company", "subscription"]
 	):
-		if lifecycle.status_of(row.company) not in BILLED and _running(row.subscription):
+		# also a clinic on a free plan: the safety net for a move to a free plan (change_plan)
+		if not billed(row.company) and _running(row.subscription):
 			_daily_step(row.company, _cancel_subscription, row.company)
 	unpaid_states = [lifecycle.PAST_DUE, lifecycle.SUSPENDED]
 	for company in frappe.get_all(
@@ -442,15 +497,15 @@ def queue_charge(doc, method=None):
 	if not enabled() or doc.company != settings().platform_company:
 		return
 	company = frappe.db.get_value(PROFILE, {"customer": doc.customer}, "company")
-	if not company or lifecycle.status_of(company) not in BILLED:
-		return  # not a clinic's invoice, or a cancelled/archived clinic: never charged automatically
+	if not company or not billed(company):
+		return  # not a clinic's invoice, a cancelled/archived clinic or a free plan: never charged
 	frappe.enqueue("clinic_network.billing.charge_invoice", invoice=doc.name, enqueue_after_commit=True)
 
 
 def _queue_unpaid(profile) -> None:
 	"""Charge the clinic's unpaid invoices again (a payment method was added). Only for a clinic
 	that is still billed, and never a cancelled Subscription's old debt: a person decides that."""
-	if not profile.customer or lifecycle.status_of(profile.company) not in BILLED:
+	if not profile.customer or not billed(profile.company):
 		return
 	for invoice in _open_invoices(profile.customer):
 		frappe.enqueue("clinic_network.billing.charge_invoice", invoice=invoice, enqueue_after_commit=True)
@@ -507,8 +562,8 @@ def charge_invoice(invoice: str) -> str | None:
 		)
 		if not profile or not profile.gateway_customer:
 			return None  # ensure_gateway_customer queues the unpaid invoices once the customer exists
-		if lifecycle.status_of(profile.company) not in BILLED:
-			return None  # cancelled or archived: never charged automatically
+		if not billed(profile.company):
+			return None  # cancelled, archived or on a free plan: never charged automatically
 		if _of_cancelled_subscription(inv):
 			return None  # a cancelled Subscription's old debt: a person decides
 		# One attempt per distinct failed gateway payment: a second failure event for the same
