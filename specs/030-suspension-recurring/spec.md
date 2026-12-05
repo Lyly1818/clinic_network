@@ -43,6 +43,12 @@ never restricts. Two upstream features create documents from it on a clinic's be
   Company or none and compares as the database does (PR #50 review L2).
 - `ClinicAutoRepeatMixin.create_documents`: the clinic is the reference document's `company`
   (`scope.company_of`), else the Auto Repeat's own.
+ 030-suspension-platform-billing-l5
+- `ClinicSubscriptionMixin.process`: the Subscription's `company`; returns False when skipped.
+  The platform's Subscription for a clinic has the platform Company (never a clinic), so a
+  Suspended clinic keeps being invoiced, which dunning needs. The clinic must not be resolved
+  from the Subscription's party (PR #50 post-merge review L5).
+
 - `ClinicSubscriptionMixin.process`: the company ERPNext invoices under, the Subscription's
   `company` else the default company (`erpnext.get_default_company()`, as `create_invoice`
   resolves it; PR #50 post-merge review L2); returns False when skipped. Without the fallback a
@@ -50,6 +56,7 @@ never restricts. Two upstream features create documents from it on a clinic's be
   was checked against no clinic and invoiced a Suspended default company. The party's company
   is not checked: the platform's Subscription for a clinic has the platform Company and must
   keep invoicing a Suspended clinic (PR #50 post-merge review L5).
+ main
   Whitelisted as upstream's is: Frappe resolves document methods on the extended class, so the
   form's "Fetch Subscription Updates" needs it (PR #50 review M2).
 - Process Statement Of Accounts (PR #50 review M1): ERPNext's daily `send_auto_email` lists every
@@ -75,9 +82,16 @@ never restricts. Two upstream features create documents from it on a clinic's be
 
 - An Auto Repeat (Daily, submit on creation) on a submitted Journal Entry of clinic S creates no
   Journal Entry while S is Suspended or Cancelled, and stays enabled; it creates one while Active.
+ 030-suspension-platform-billing-l5
+- `Subscription.process` reaches upstream only while S is Active, and stays whitelisted.
+- `tests/test_billing.py` (`TestBillingPeriods.test_a_suspended_clinic_is_still_invoiced`): a
+  clinic suspended through the real path (failed payment, grace period over) whose invoice is
+  then settled by hand, while still Suspended, gets the next period's invoice from the
+  platform's Subscription. It fails if the guard resolves the clinic from the party.
 - `Subscription.process` reaches upstream only while S is Active, and stays whitelisted. A
   Subscription with no `company`, while S is the default company, reaches upstream only while S
   is Active (not Suspended or Cancelled).
+ main
 - `send_auto_email` sends no statement of S while S is Suspended or Cancelled, sends it while
   Active; the desk still lists it while Suspended. The job runs as the scheduler runs it: the
   real Scheduled Job Type's `enqueue`, Frappe's `run_scheduled_job` and the worker's
