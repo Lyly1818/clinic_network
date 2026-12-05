@@ -11,7 +11,9 @@ to the exact public name and specialty, and to their public profile (specs/035-p
 their consent page. They can withdraw at any time.
 
 The public profiles are read through three Guest endpoints for the web client (`list_therapists`,
-`get_therapist`, `therapist_photo`), from the same cached projection.
+`get_therapist`, `therapist_photo`), from the same cached projection. Two more (`get_slots`,
+`request_booking`) hand a published therapist to a clinical app's `clinic_directory_*` hooks
+(specs/046-directory-booking): the app answers with open times or records a booking request.
 """
 
 import hashlib
@@ -112,6 +114,15 @@ BIO_LENGTH, QUOTE_LENGTH = 600, 280
 # SVG or anything a browser could run).
 PHOTO_TYPES = {b"\xff\xd8\xff": "image/jpeg", b"\x89PNG\r\n\x1a\n": "image/png"}
 READS_PER_HOUR = 3600  # per IP; the web client's server reads from one address (spec 035)
+BOOKINGS_PER_HOUR = 20  # booking requests per IP (spec 046)
+
+# Hooks a clinical app implements for a published therapist (spec 046): each gets the therapist's
+# company and practitioner, never a Guest's input for them; the first answer that isn't None wins.
+AVAILABILITY_HOOK = "clinic_directory_availability"
+SLOTS_HOOK = "clinic_directory_slots"
+BOOKING_HOOK = "clinic_directory_booking_request"
+RULE_KEYS = ("weekday", "start", "end", "timeZone")
+EXCEPTION_KEYS = ("date", "start", "end", "kind")
 
 # The allow-list: every field the directory reads. Nothing is read from Company or Patient.
 LISTING_FIELDS = [
@@ -625,7 +636,13 @@ def _therapist(listing, row, provider: dict, sessions, licences, photo, fraction
 		"clinic_name": listing.display_name,
 	}
 	profile = {field: (row.get(field) or "").strip() for field in PROFILE_KEYS}
-	return {"entry": entry, "profile": profile, "photo": dict(photo) if photo else None}
+	# the practitioner stays beside the entry, for the clinical app's hooks only (spec 046)
+	return {
+		"entry": entry,
+		"profile": profile,
+		"photo": dict(photo) if photo else None,
+		"practitioner": row.practitioner,
+	}
 
 
 def _generation() -> int | None:
@@ -776,7 +793,7 @@ def _public_therapists() -> list[dict]:
 	if not tenancy.in_request() or tenancy.request_clinic() or not on_platform_host():
 		return []
 	return [
-		therapist
+		{**therapist, "company": built["company"]}
 		for built in _cached()
 		if lifecycle.status_of(built["company"]) in LISTED_STATUSES
 		for therapist in built.get("therapists") or []
@@ -799,7 +816,7 @@ def _find(slug) -> dict | None:
 @frappe.whitelist(allow_guest=True, methods=["GET"])  # nosemgrep: guest-whitelisted-method
 def list_therapists() -> list[dict]:
 	"""Every published therapist, with exactly THERAPIST_KEYS, by name."""
-	therapists = [_copy(t["entry"]) for t in _public_therapists()]
+	therapists = [_with_hours(t) for t in _public_therapists()]
 	return sorted(therapists, key=lambda t: (t["full_name"] or "").casefold())
 
 
@@ -808,7 +825,7 @@ def get_therapist(slug: str | None = None) -> dict | None:
 	"""One published therapist with THERAPIST_KEYS and PROFILE_KEYS; None for unknown and
 	unpublished alike."""
 	therapist = _find(slug)
-	return {**_copy(therapist["entry"]), **therapist["profile"]} if therapist else None
+	return {**_with_hours(therapist), **therapist["profile"]} if therapist else None
 
 
 @frappe.whitelist(allow_guest=True, methods=["GET"])  # nosemgrep: guest-whitelisted-method
@@ -817,6 +834,142 @@ def therapist_photo(slug: str | None = None, v: str | None = None) -> None:
 	read: only the File the consented row names, only while its content is the one consented to."""
 	therapist = _find(slug)
 	_serve_photo(therapist and therapist["photo"], slug)
+
+
+# --- open slots and booking requests (spec 046) ------------------------------------------------------
+
+
+def _first_answer(hook: str, *args):
+	for path in frappe.get_hooks(hook) or []:
+		answer = frappe.get_attr(path)(*args)
+		if answer is not None:
+			return answer
+	return None
+
+
+def _only(rows, keys) -> list[dict]:
+	"""`rows` as dicts with at most `keys`: a hook's answer never adds a key to the public shape."""
+	if not isinstance(rows, list | tuple):
+		return []
+	return [{k: row[k] for k in keys if k in row} for row in rows if isinstance(row, dict)]
+
+
+def _with_hours(therapist: dict) -> dict:
+	"""The public entry with the clinical app's weekly hours and time off (read per request: they
+	change outside the directory's documents)."""
+	entry = _copy(therapist["entry"])
+	hours = _first_answer(AVAILABILITY_HOOK, therapist["company"], therapist["practitioner"])
+	hours = hours if isinstance(hours, dict) else {}
+	entry["availability_rules"] = _only(hours.get("rules"), RULE_KEYS)
+	entry["availability_exceptions"] = _only(hours.get("exceptions"), EXCEPTION_KEYS)
+	return entry
+
+
+def _service(therapist: dict, service) -> dict | None:
+	"""One of the therapist's published (active) session types: `service` is its `id`; None picks
+	the first."""
+	services = [s for s in therapist["entry"]["services"] if cint(s.get("minutes")) > 0]
+	if service in (None, ""):
+		return services[0] if services else None
+	return next((s for s in services if s["id"] == service), None)
+
+
+def _a_date(value) -> bool:
+	return value in (None, "") or (isinstance(value, str) and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)))
+
+
+# Reviewed guest endpoint (spec 046): A2's rules (platform host, published therapist, reads limit);
+# the minutes are the published session type's, and the clinical app gets the therapist's company
+# and practitioner from the projection.
+@frappe.whitelist(allow_guest=True, methods=["GET"])  # nosemgrep: guest-whitelisted-method
+def get_slots(
+	slug: str | None = None,
+	from_date: str | None = None,
+	to_date: str | None = None,
+	service: str | None = None,
+) -> list[dict]:
+	"""A published therapist's open slots for one of their session types, as
+	[{"starts_at", "ends_at"}] ISO UTC; [] for an unknown or unpublished slug or service."""
+	therapist = _find(slug)
+	session = therapist and _service(therapist, service)
+	if not session or not (_a_date(from_date) and _a_date(to_date)):
+		return []
+	slots = _first_answer(
+		SLOTS_HOOK,
+		therapist["company"],
+		therapist["practitioner"],
+		from_date,
+		to_date,
+		cint(session["minutes"]),
+	)
+	return [
+		{"starts_at": str(slot["starts_at"]), "ends_at": str(slot["ends_at"])}
+		for slot in slots or []
+		if isinstance(slot, dict) and "starts_at" in slot and "ends_at" in slot
+	]
+
+
+def _limit_bookings() -> None:
+	"""BOOKINGS_PER_HOUR per IP (IPv4 address or IPv6 /64)."""
+	if not tenancy.in_request():
+		return
+	bucket = provisioning.ip_bucket(getattr(frappe.local, "request_ip", None))
+	key = frappe.cache.make_key(f"rl:clinic_network.directory.bookings:{bucket}")
+	frappe.cache.set(key, 0, ex=60 * 60, nx=True)  # nosemgrep: frappe-cache-breaks-multitenancy
+	if frappe.cache.incrby(key, 1) > BOOKINGS_PER_HOUR:
+		frappe.throw(_("Too many requests. Please try again later."), frappe.RateLimitExceededError)
+
+
+def _check_challenge(challenge) -> None:
+	"""The signup's challenge hook (`clinic_signup_challenge`, a CAPTCHA or Turnstile adapter)."""
+	hooks = frappe.get_hooks("clinic_signup_challenge")
+	verifier = frappe.get_attr(hooks[-1]) if hooks else None
+	if verifier and not verifier(challenge, getattr(frappe.local, "request_ip", None)):
+		frappe.throw(_("Please complete the check and try again."))
+
+
+def _cannot_book():
+	# One message for unknown, unpublished, not accepting and outside booking alike.
+	frappe.throw(_("This therapist can't take booking requests here."))
+
+
+# Reviewed guest endpoint (spec 046): rate-limited per IP and challenged before anything is read;
+# then A2's rules; the clinical app validates the Guest's values and records the request.
+@frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
+def request_booking(
+	slug: str | None = None,
+	service: str | None = None,
+	starts_at: str | None = None,
+	client_name: str | None = None,
+	whatsapp_number: str | None = None,
+	email: str | None = None,
+	consent_to_contact=0,
+	challenge: str | None = None,
+) -> dict:
+	"""Ask a published therapist for one open slot. Returns {"reference", "held_until"}."""
+	_limit_bookings()
+	_check_challenge(challenge)
+	therapist = _find(slug)
+	entry = therapist and therapist["entry"]
+	if not entry or not entry["accepts_new_clients"] or entry["booking_link"]:
+		_cannot_book()
+	session = _service(therapist, service) if service else None
+	if not session:
+		frappe.throw(_("Please choose a session."))
+	values = {
+		"client_name": client_name,
+		"whatsapp_number": whatsapp_number,
+		"email": email,
+		"starts_at": starts_at,
+		"minutes": cint(session["minutes"]),
+		"session_name": session["name"],
+		"session_format": session["format"],
+		"consent_to_contact": consent_to_contact in (1, True, "1", "true"),
+	}
+	answer = _first_answer(BOOKING_HOOK, therapist["company"], therapist["practitioner"], values)
+	if not isinstance(answer, dict):
+		_cannot_book()
+	return {"reference": str(answer["reference"]), "held_until": str(answer["held_until"])}
 
 
 def _serve_photo(photo: dict | None, filename: str) -> None:
