@@ -13,14 +13,15 @@ import frappe
 from clinic_network import billing, lifecycle
 from clinic_network.billing.gateway import WebhookRejected
 from clinic_network.billing.paystack import PaystackGateway
-from clinic_network.tests.fixtures import make_user
-from clinic_network.tests.test_billing import status
+from clinic_network.tests.fixtures import give_role_past_guards, make_user
+from clinic_network.tests.test_billing import BillingTestCase, deliver, event, status
 from clinic_network.tests.test_paystack import PaystackCase
 
 DISPUTE = "Clinic Billing Dispute"
 BILLING_USER = "dispute-billing@platform.test"
 ADMIN_USER = "dispute-admin@platform.test"
 OTHER_USER = "dispute-bystander@platform.test"
+DISABLED_USER = "dispute-disabled@platform.test"
 
 
 def iso(moment: datetime) -> str:
@@ -136,7 +137,7 @@ class TestDisputes(DisputeCase):
 		self.send(self.dispute())
 		now = int(time.time())
 		self.assertEqual(self.send(self.dispute(), "charge.dispute.remind", now), "Applied")
-		self.assertEqual(self.send(self.dispute(), "charge.dispute.remind", now + 60), "Duplicate")
+		self.assertEqual(self.send(self.dispute(), "charge.dispute.remind", now), "Duplicate")  # a retry
 		self.assertEqual(len(self.sent.call_args_list), 2)
 		with patch("time.time", return_value=now + 86400):
 			self.assertEqual(self.send(self.dispute(), "charge.dispute.remind", now + 86400), "Applied")
@@ -162,11 +163,128 @@ class TestDisputes(DisputeCase):
 		row = self.row()
 		self.assertEqual((row.company, row.status, row.resolution), (self.one, "Resolved", "declined"))
 
-	def test_a_dispute_for_an_unknown_customer_is_recorded_and_told(self):
+	def test_a_dispute_for_an_unknown_customer_of_our_charge_is_recorded_and_told(self):
+		# the clinic and the invoice come from this site's own record of the charge
 		self.assertEqual(self.send(self.dispute(customer="CUS_nobody_" + secrets.token_hex(4))), "Applied")
 		row = self.row()
-		self.assertFalse(row.company)
+		self.assertEqual((row.company, row.invoice), (self.one, self.invoice))
 		self.assertTrue({BILLING_USER, ADMIN_USER} <= {a.for_user for a in self.alerts()})
+
+	def test_a_charge_this_site_didnt_make_names_no_clinic_and_no_invoice(self):
+		# another site on the same Paystack account; the customer (one per email) is ours
+		data = self.dispute()
+		data["transaction"]["reference"] = "cn-" + secrets.token_hex(8)
+		self.assertEqual(self.send(data), "Applied")
+		row = self.row()
+		self.assertEqual((row.company, row.invoice), (None, None))
+		self.assertEqual(row.payment, data["transaction"]["reference"])
+		(alert,) = self.alerts(BILLING_USER)
+		self.assertIn("no record of this charge", alert.email_content)
+		self.assertNotIn(self.invoice, alert.email_content)
+		recorded = frappe.get_all(
+			"Clinic Billing Event",
+			{"event_type": "dispute.opened", "payment": row.payment},
+			["company", "detail"],
+		)
+		self.assertEqual(recorded[0].company, None)
+		self.assertIn("not a charge this site made", recorded[0].detail)
+
+	def test_the_invoice_named_is_ours_not_the_payloads(self):
+		data = self.dispute()
+		data["transaction"]["metadata"] = json.dumps({"purpose": "invoice", "invoice": "ACC-SINV-OTHER-1"})
+		self.send(data)
+		self.assertEqual(self.row().invoice, self.invoice)
+
+	def test_a_charge_known_by_its_attempt_names_its_clinic(self):
+		# a success whose answer was lost (043): no Payment Entry yet, only the charge attempt
+		reference = "cn-" + secrets.token_hex(8)
+		frappe.get_doc(
+			{
+				"doctype": billing.ATTEMPT,
+				"gateway": "Paystack",
+				"idempotency_key": f"invoice:{self.invoice}:attempt-9",
+				"status": billing.STARTED,
+				"company": self.one,
+				"invoice": self.invoice,
+				"gateway_customer": self.customer,
+				"payment": reference,
+				"started_at": frappe.utils.now_datetime(),
+			}
+		).insert()
+		data = self.dispute()
+		data["transaction"]["reference"] = reference
+		self.send(data)
+		self.assertEqual((self.row().company, self.row().invoice), (self.one, self.invoice))
+
+	def test_create_after_resolve_keeps_it_resolved_and_tells_no_one(self):
+		self.send(self.dispute(status="resolved", resolution="merchant-accepted"), "charge.dispute.resolve")
+		count, mails = len(self.alerts()), len(self.sent.call_args_list)
+		self.assertEqual(self.send(self.dispute()), "Applied")
+		row = self.row()
+		self.assertEqual((row.status, row.gateway_status), ("Resolved", "resolved"))
+		self.assertEqual((len(self.alerts()), len(self.sent.call_args_list)), (count, mails))
+
+	def test_two_events_of_one_dispute_at_once_are_both_applied(self):
+		# the row is inserted by a concurrent event between this one's locking read and its insert
+		self.send(self.dispute())
+		original, calls = billing._dispute_row, []
+
+		def stale(gateway, dispute):
+			calls.append(dispute)
+			if len(calls) == 1:
+				return frappe.get_doc({"doctype": DISPUTE, "gateway": gateway, "dispute_id": dispute})
+			return original(gateway, dispute)
+
+		resolved = self.dispute(status="resolved", resolution="declined")
+		with patch("clinic_network.billing._dispute_row", side_effect=stale):
+			self.assertEqual(self.send(resolved, "charge.dispute.resolve"), "Applied")
+		self.assertEqual(len(calls), 2)
+		self.assertEqual((self.row().status, self.row().resolution), ("Resolved", "declined"))
+		self.assertTrue(
+			frappe.db.exists("Clinic Billing Event", {"event_type": "dispute.resolved", "outcome": "Applied"})
+		)
+
+	def test_only_enabled_platform_staff_are_told(self):
+		member = self.f.A.staff  # a clinic member holding Platform Billing anyway (past the guards)
+		give_role_past_guards(member, "Platform Billing")
+		make_user(DISABLED_USER, ["Platform Billing"])
+		frappe.db.set_value("User", DISABLED_USER, "enabled", 0)
+		self.send(self.dispute())
+		told = {a.for_user for a in self.alerts()}
+		(mailed,) = self.mailed_to()
+		for user in (member, DISABLED_USER, OTHER_USER):
+			self.assertNotIn(user, told)
+			self.assertNotIn(user, mailed)
+		self.assertEqual(told, mailed)
+
+	def test_a_clinic_name_is_escaped_in_the_alert(self):
+		frappe.db.set_value("Clinic Account", self.one, "clinic_name", "<img src=x onerror=alert(1)>")
+		self.send(self.dispute())
+		(alert,) = self.alerts(BILLING_USER)
+		self.assertNotIn("<img", alert.subject + alert.email_content)
+		self.assertIn("&lt;img", alert.email_content)
+
+	def test_an_event_undone_tells_no_one(self):
+		with (
+			patch("clinic_network.billing._record", side_effect=RuntimeError("after the alert")),
+			self.assertRaises(RuntimeError),
+		):
+			self.send(self.dispute())
+		self.assertEqual(self.alerts(), [])
+		self.assertFalse(frappe.db.exists(DISPUTE, f"Paystack:{self.dispute_id}"))
+
+	def test_a_mail_that_fails_leaves_the_record_and_the_alert(self):
+		self.sent.side_effect = OSError("no outgoing email account")
+		with patch("frappe.log_error") as log:
+			self.assertEqual(self.send(self.dispute()), "Applied")
+		self.assertIn("mail not sent", log.call_args.kwargs["title"])
+		self.assertEqual(log.call_args.kwargs["reference_name"], f"Paystack:{self.dispute_id}")
+		self.assertTrue(self.alerts(BILLING_USER))
+		self.assertEqual(self.row().status, "Open")
+
+	def test_an_amount_that_cant_be_read_is_not_given(self):
+		self.assertEqual(self.send(self.dispute(refund_amount="12.50")), "Applied")
+		self.assertIn("Amount in dispute: not given", self.alerts(BILLING_USER)[0].email_content)
 
 	def test_with_no_one_to_tell_an_error_log_is_written(self):
 		with (
@@ -239,3 +357,13 @@ class TestDisputeEvents(DisputeCase):
 		data["transaction"]["metadata"] = json.loads(self.paid["metadata"])
 		self.assertEqual(self.send(data), "Applied")
 		self.assertEqual(self.row().invoice, self.invoice)
+
+
+class TestDisputeWithoutId(BillingTestCase):
+	def test_a_dispute_event_without_a_dispute_id_is_ignored(self):
+		# the Test gateway passes any type through; a dispute needs its id (review of 044, L3)
+		self.assertEqual(deliver(event("dispute.opened", self.one, invoice=self.invoice)), "Ignored")
+		recorded = frappe.get_all(
+			"Clinic Billing Event", {"company": None, "event_type": "dispute.opened"}, ["detail"]
+		)
+		self.assertIn("No dispute id", [r.detail for r in recorded])

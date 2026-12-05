@@ -309,6 +309,10 @@ def _integer(value) -> int | None:
 	return value
 
 
+def _is_integer(value) -> bool:
+	return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _text(value) -> str | None:
 	return None if value in (None, "") else str(value)
 
@@ -357,6 +361,7 @@ def _event_from(payload: dict, timestamp: int) -> GatewayEvent:
 			event.dispute_status,
 			event.dispute_resolution,
 			event.dispute_category,
+			event.currency,
 		)
 	):
 		raise ValueError("value too long")
@@ -368,8 +373,8 @@ def _dispute(name: str, data: dict, timestamp: int) -> dict:
 	amount in dispute, and the dispute's own state. Never the card or the card holder's details.
 	A reminder's id carries the day it was signed: each day's reminder is told once, while
 	Paystack's retries of it stay duplicates."""
-	if data.get("id") in (None, ""):
-		raise ValueError("a dispute without an id")
+	if data.get("id") in (None, "") or len(str(data["id"])) > 120:  # name `Paystack:<id>`, 140 at most
+		raise ValueError("a dispute without a usable id")
 	transaction = data.get("transaction") if isinstance(data.get("transaction"), dict) else {}
 	event_id = f"{name}:{data['id']}"
 	if name == "charge.dispute.remind":
@@ -380,7 +385,8 @@ def _dispute(name: str, data: dict, timestamp: int) -> dict:
 		"type": DISPUTE_EVENTS[name],
 		"invoice": _text(_metadata(transaction.get("metadata")).get("invoice")),
 		"payment": _text(transaction.get("reference") or data.get("transaction_reference")),
-		"amount": _integer(data.get("refund_amount")),
+		# shown to a person, never booked: an amount that can't be read is "not given", not a forgery
+		"amount": data["refund_amount"] if _is_integer(data.get("refund_amount")) else None,
 		"currency": _text(data.get("currency") or transaction.get("currency")),
 		"reason": _text(data.get("category")),
 		"dispute": str(data["id"]),

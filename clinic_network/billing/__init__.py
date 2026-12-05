@@ -893,6 +893,9 @@ def apply_event(event: gateways.GatewayEvent, gateway: str) -> str:
 	name = f"{gateway}:{event.id}"
 	if _seen(name):
 		return DUPLICATE
+	# Before `_system`: inside it every user reads as cross-clinic, so platform_staff couldn't tell a
+	# clinic member holding a platform role from platform staff.
+	told = _dispute_recipients() if event.type in gateways.DISPUTE_TYPES else []
 	with _system(_("billing: verified payment webhook")):
 		profile_name = frappe.db.get_value(
 			PROFILE, {"gateway": gateway, "gateway_customer": event.customer}, "name"
@@ -906,10 +909,11 @@ def apply_event(event: gateways.GatewayEvent, gateway: str) -> str:
 			return DUPLICATE
 		try:
 			with transaction.atomic("clinic_billing_event"):
-				if event.type in gateways.DISPUTE_TYPES:
+				if event.type in gateways.DISPUTE_TYPES and not event.dispute:
+					outcome, detail, company = IGNORED, "No dispute id", None
+				elif event.type in gateways.DISPUTE_TYPES:
 					# Recorded and told whatever the customer: money is at stake either way (specs/044).
-					company = profile_name or None
-					outcome, detail = _apply_dispute(gateway, event, company)
+					outcome, detail, company = _apply_dispute(gateway, event, told)
 				elif not profile_name:
 					outcome, detail, company = IGNORED, "Unknown gateway customer", None
 				else:
@@ -942,18 +946,23 @@ DISPUTE_OPEN, DISPUTE_CLOSED = "Open", "Resolved"
 DISPUTE_ROLES = ("Platform Billing", "Platform Admin")
 
 
-def _apply_dispute(gateway: str, event, company: str | None) -> tuple[str, str]:
+def _apply_dispute(gateway: str, event, told: list[str], again: bool = True) -> tuple[str, str, str | None]:
 	"""The dispute's row, created by whichever of its events comes first and updated by each, then
-	the alert. Runs as the system (apply_event's `_system`), after the webhook's signature verified."""
-	name = f"{gateway}:{event.dispute}"
-	if frappe.db.exists(DISPUTE, name):
-		doc = frappe.get_doc(DISPUTE, name, for_update=True)
-	else:
-		doc = frappe.get_doc({"doctype": DISPUTE, "gateway": gateway, "dispute_id": event.dispute})
-		doc.opened_at = now_datetime()
+	the alert. Runs as the system (apply_event's `_system`), after the webhook's signature verified.
+	Its clinic and invoice come from this site's own record of the charge, never from the payload
+	alone: one Paystack account (one webhook URL) may serve other sites too (review of 044, M2)."""
+	ours = _our_charge(gateway, event.payment)
+	company, invoice = ours or (None, None)
+	doc = _dispute_row(gateway, event.dispute)
+	if doc.status == DISPUTE_CLOSED and event.type != gateways.DISPUTE_RESOLVED:
+		# A late reminder or create (retried after an outage): the resolved state stands, and no
+		# "respond by" alert goes out for a closed dispute (review of 044, L1).
+		doc.last_event = event.type
+		doc.save()
+		return APPLIED, "Dispute already resolved; no one told", doc.company or None
 	for field, value in (
 		("company", company),
-		("invoice", event.invoice),
+		("invoice", invoice),
 		("payment", event.payment),
 		("amount", event.amount),
 		("currency", event.currency),
@@ -968,14 +977,67 @@ def _apply_dispute(gateway: str, event, company: str | None) -> tuple[str, str]:
 		doc.status = DISPUTE_CLOSED
 		doc.resolution = event.dispute_resolution
 		doc.resolved_at = now_datetime()
-	elif doc.status != DISPUTE_CLOSED:  # a late reminder doesn't open a resolved dispute again
-		doc.status = DISPUTE_OPEN
-	if doc.is_new():
-		doc.insert()
 	else:
+		doc.status = DISPUTE_OPEN
+	if not _save_dispute(doc):
+		if not again:  # can't happen twice: the row is committed now, and read with a lock
+			raise frappe.ValidationError("Clinic Billing Dispute: inserted concurrently twice")
+		return _apply_dispute(gateway, event, told, again=False)
+	_tell_about_dispute(doc, event.type, ours is not None or bool(doc.company), told)
+	if ours is None and not doc.company:
+		return APPLIED, "Dispute recorded (not a charge this site made); platform billing told", None
+	return APPLIED, "Dispute recorded; platform billing told", doc.company
+
+
+def _dispute_row(gateway: str, dispute: str):
+	"""The dispute's row, locked; a new one if none is committed. The locking read sees the latest
+	row, not this transaction's snapshot (two events of one dispute may arrive together)."""
+	name = f"{gateway}:{dispute}"
+	if frappe.db.get_value(DISPUTE, name, "name", for_update=True):
+		return frappe.get_doc(DISPUTE, name, for_update=True)
+	doc = frappe.get_doc({"doctype": DISPUTE, "gateway": gateway, "dispute_id": dispute})
+	doc.opened_at = now_datetime()
+	return doc
+
+
+def _save_dispute(doc) -> bool:
+	"""Insert or save. False when a concurrent event of the same dispute inserted the row first (its
+	own savepoint undoes the attempt): the caller applies the event again to that row. Never lets
+	DuplicateEntryError out, which apply_event would read as this event's duplicate (review of 044,
+	M1)."""
+	if doc.get("creation"):  # read from the database (a new one has none until inserted)
 		doc.save()
-	_tell_about_dispute(doc, event.type)
-	return APPLIED, "Dispute recorded; platform billing told"
+		return True
+	try:
+		with transaction.atomic("clinic_billing_dispute"):
+			doc.insert()
+	except frappe.DuplicateEntryError:
+		return False
+	return True
+
+
+def _our_charge(gateway: str, payment: str | None) -> tuple[str | None, str | None] | None:
+	"""(clinic, invoice) of a charge this site made, from its own records: the platform's Payment
+	Entry booked for it, or the charge attempt it started. None for a charge this site didn't make."""
+	if not payment:
+		return None
+	platform = settings().platform_company
+	entries = frappe.get_all(
+		"Payment Entry",
+		filters={"reference_no": payment, "docstatus": 1, "company": platform, "party_type": "Customer"},
+		fields=["name", "party"],
+		limit=1,
+	)
+	if entries:
+		company = frappe.db.get_value(PROFILE, {"gateway": gateway, "customer": entries[0].party}, "company")
+		invoice = frappe.db.get_value(
+			"Payment Entry Reference",
+			{"parent": entries[0].name, "reference_doctype": "Sales Invoice"},
+			"reference_name",
+		)
+		return company, invoice
+	attempt = frappe.db.get_value(ATTEMPT, {"gateway": gateway, "payment": payment}, ["company", "invoice"])
+	return tuple(attempt) if attempt else None
 
 
 def _from_epoch(value: int | None):
@@ -988,19 +1050,21 @@ def _from_epoch(value: int | None):
 
 def _dispute_recipients() -> list[str]:
 	"""Enabled Platform Billing and Platform Admin users acting as platform staff (a clinic member
-	holding a platform role anyway never gets an alert naming a clinic: PR #49 review L1)."""
-	holders = frappe.qb.get_query(
-		"Has Role", fields=["parent"], filters={"role": ["in", DISPUTE_ROLES], "parenttype": "User"}
-	).run(pluck=True)
+	holding a platform role anyway never gets an alert naming a clinic: PR #49 review L1). Called
+	outside `api.cross_clinic`, where tenancy.access tells the two apart."""
+	holders = frappe.get_all(
+		"Has Role", filters={"role": ["in", DISPUTE_ROLES], "parenttype": "User"}, pluck="parent"
+	)
 	if not holders:
 		return []
 	users = frappe.get_all("User", filters={"name": ["in", list(set(holders))], "enabled": 1}, pluck="name")
 	return sorted(tenancy.platform_staff(users))
 
 
-def _tell_about_dispute(doc, event_type: str) -> None:
+def _tell_about_dispute(doc, event_type: str, ours: bool, users: list[str]) -> None:
 	"""An alert in the desk and an email, linked to the dispute. Names the clinic, the invoice and
-	the gateway payment: never the card or the card holder."""
+	the gateway payment: never the card or the card holder. `ours`: this site has a record of the
+	charge (otherwise it may be another site's on the same gateway account)."""
 	clinic = (doc.company and frappe.db.get_value("Clinic Account", doc.company, "clinic_name")) or (
 		doc.company or _("an unknown clinic")
 	)
@@ -1011,8 +1075,19 @@ def _tell_about_dispute(doc, event_type: str) -> None:
 		subject = _("Reminder: {0} dispute, {1}, respond by {2}").format(doc.gateway, clinic, respond_by)
 	else:
 		subject = _("{0} dispute: {1}, respond by {2}").format(doc.gateway, clinic, respond_by)
-	amount = f"{doc.amount / 100:.2f} {doc.currency or ''}".strip() if doc.amount is not None else ""
-	lines = [
+	amount = f"{doc.amount / 100:.2f} {doc.currency or ''}".strip() if doc.amount else ""
+	lines = (
+		[]
+		if ours
+		else [
+			_(
+				"This site has no record of this charge: it may be another site's on the same {0} "
+				"account. No clinic is named."
+			).format(doc.gateway),
+			"",
+		]
+	)
+	lines += [
 		_("Clinic: {0}").format(clinic),
 		_("Invoice: {0}").format(doc.invoice or _("not given")),
 		_("Gateway payment: {0}").format(doc.payment or _("not given")),
@@ -1031,7 +1106,6 @@ def _tell_about_dispute(doc, event_type: str) -> None:
 		).format(doc.gateway),
 	]
 	message = "<br>".join(escape_html(line) for line in lines)
-	users = _dispute_recipients()
 	if not users:
 		frappe.log_error(
 			title=_("Clinic billing: a dispute and no one to tell"),
@@ -1062,7 +1136,11 @@ def _tell_about_dispute(doc, event_type: str) -> None:
 			reference_name=doc.name,
 		)
 	except Exception as error:  # no outgoing email account: the desk alert stands
-		frappe.log_error(title=f"Clinic billing: dispute mail not sent: {type(error).__name__}")
+		frappe.log_error(
+			title=f"Clinic billing: dispute mail not sent: {type(error).__name__}",
+			reference_doctype=DISPUTE,
+			reference_name=doc.name,
+		)
 		frappe.clear_messages()
 
 
