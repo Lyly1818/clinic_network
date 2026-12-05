@@ -44,6 +44,12 @@ billing.apply_event(event)           dedup (event id) · lock profile · ownersh
   daily job cancels a running Subscription of a clinic that isn't billed.
 - The lifecycle ignores payment on a free plan: no trial end, grace or suspension, and
   `payment_failed` does nothing. A new account's trial is its plan row's `trial_days`.
+- **Changing plan (A1b, `specs/034-solo-plans/a1b-change-plan.md`):** `portal.change_plan(plan_code)`
+  for the clinic's admin. Up is at once; down waits for the last day of the paid period
+  (`pending_plan_code`, `plan_changes_on`, applied by `plan_change.daily`); a move to a free plan
+  from Trial, Past due or Suspended is at once and makes the clinic Active. `billing.sync_plan`
+  (queued after commit, and the daily repair) makes the Subscription follow: cancelled on a free
+  plan, set up when missing, switched to the row's plan from its next invoice.
 
 ## Gateway adapter (`clinic_network.billing.gateway`)
 

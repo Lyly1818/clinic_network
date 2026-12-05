@@ -13,7 +13,7 @@ doc_events = {
 	"Subscription Settings": {"validate": "clinic_network.billing.refuse_cancel_after_grace"},
 }
 
-scheduler_events = {"daily": ["clinic_network.billing.daily"]}
+scheduler_events = {"daily": ["clinic_network.billing.daily", "clinic_network.billing.plan_change.daily"]}
 
 # The plan rows (A1a; specs/034-solo-plans): Profile, Practice and Clinic, never changed once there.
 after_install = "clinic_network.billing.ensure_plans_seeded"

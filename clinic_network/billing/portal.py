@@ -10,6 +10,7 @@ from frappe import _
 from frappe.utils import add_days, cint, formatdate, get_url, today
 
 from clinic_network import api, billing, lifecycle, tenancy
+from clinic_network.billing import plan_change, plans
 
 ADMIN_ROLE = "Clinic Admin"
 INVOICE_FIELDS = [
@@ -60,7 +61,13 @@ def overview() -> dict:
 			order_by="posting_date desc",
 			limit=36,
 		)
+	plan = frappe.db.get_value(
+		"Clinic Account", company, ["plan_code", "pending_plan_code", "plan_changes_on"], as_dict=True
+	)
 	return {
+		"plan_code": plan.plan_code,
+		"pending_plan_code": plan.pending_plan_code or None,
+		"plan_changes_on": plan.plan_changes_on or None,
 		"status": lifecycle.status_of(company),
 		"deadlines": lifecycle.deadlines(company),
 		"payment_method_on_file": bool(profile.payment_method_on_file),
@@ -79,6 +86,31 @@ def payment_method_url() -> str:
 	return adapter.payment_method_url(
 		customer=profile.gateway_customer, return_url=get_url("/app/clinic-billing")
 	)
+
+
+@frappe.whitelist(methods=["GET"])
+def plans_on_sale() -> list[dict]:
+	"""The plans the clinic may move to (A1b): price, currency and features of each row on sale."""
+	_clinic_for_admin()
+	return [
+		{
+			"plan_code": r.plan_code,
+			"label": r.label,
+			"monthly_price": r.monthly_price,
+			"currency": r.currency,
+			"features": [f for f in plans.FEATURES if cint(r.get(f))],
+		}
+		for r in plans.settings().get("plans") or []
+		if cint(r.on_sale)
+	]
+
+
+@frappe.whitelist(methods=["POST"])
+def change_plan(plan_code: str) -> dict:
+	"""Moving up is at once, moving down at the end of the paid period (specs/034-solo-plans/
+	a1b-change-plan.md). The clinic is the request's, never an argument."""
+	company = _clinic_for_admin()
+	return plan_change.change_plan(company, plan_code)
 
 
 def _terms() -> dict:
