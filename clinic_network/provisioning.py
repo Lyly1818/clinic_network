@@ -139,7 +139,7 @@ def _clean(
 ) -> dict:
 	names = _clean_names(first_name, last_name)
 	if just_me:  # the clinic is the person (A1c)
-		clinic_name = " ".join(filter(None, names.values()))
+		clinic_name = " ".join(name for name in names.values() if name)
 		if len(clinic_name) > 80:
 			frappe.throw(_("Your name is too long for the clinic's name: untick Just me and enter one."))
 	clinic_name = " ".join(unicodedata.normalize("NFKC", clinic_name or "").split())
