@@ -20,7 +20,11 @@ doc_events = {
 	"Subscription Settings": {"validate": "clinic_network.billing.refuse_cancel_after_grace"},
 }
 
-scheduler_events = {"daily": ["clinic_network.billing.daily", "clinic_network.billing.plan_change.daily"]}
+scheduler_events = {
+	"daily": ["clinic_network.billing.daily", "clinic_network.billing.plan_change.daily"],
+	# specs/043: each Verify may wait for Paystack (30 s), beyond a daily job's timeout
+	"daily_long": ["clinic_network.billing.repair_lost_answers"],
+}
 
 # The plan rows (A1a; specs/034-solo-plans): Profile, Practice and Clinic, never changed once there.
 after_install = "clinic_network.billing.ensure_plans_seeded"

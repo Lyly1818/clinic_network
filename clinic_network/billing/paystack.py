@@ -170,9 +170,15 @@ class PaystackGateway(gateway.Gateway):
 	def payment_reference(self, idempotency_key: str) -> str:
 		return transaction_reference(idempotency_key)
 
-	def verify(self, *, customer: str, invoice: str, idempotency_key: str) -> gateway.Verified:
-		"""Verify Transaction for the attempt's reference (specs/043): a GET, never a charge."""
+	def verify(
+		self, *, customer: str, invoice: str, idempotency_key: str, payment: str | None
+	) -> gateway.Verified:
+		"""Verify Transaction for the attempt's reference (specs/043): a GET, never a charge. The
+		recorded reference must be the one this site makes for the key: after a restore with another
+		master key, asking for the new one would read "not found" for a card that was charged."""
 		ref = transaction_reference(idempotency_key)
+		if payment != ref:
+			raise PaystackNotThisCharge(None, "the recorded reference isn't this site's for the attempt")
 		try:
 			data = self._request("GET", f"/transaction/verify/{quote(ref, safe='')}")
 		except PaystackError as e:

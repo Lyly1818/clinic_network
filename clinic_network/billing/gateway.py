@@ -122,9 +122,10 @@ class Gateway:
 		"""The gateway payment a charge with this key gets, if known before the call."""
 		return None
 
-	def verify(self, *, customer: str, invoice: str, idempotency_key: str) -> Verified:
-		"""Read the charge started with `idempotency_key` again. Never charges. Raises GatewayError if
-		the gateway can't answer, or if the transaction found isn't this clinic's charge of `invoice`."""
+	def verify(self, *, customer: str, invoice: str, idempotency_key: str, payment: str | None) -> Verified:
+		"""Read the charge started with `idempotency_key` (recorded as `payment`) again. Never
+		charges. Raises GatewayError if the gateway can't answer, NotThisCharge if the transaction
+		found isn't this clinic's charge of `invoice`, or if `payment` isn't the key's reference."""
 		raise NotImplementedError
 
 	def parse_webhook(self, body: bytes, headers) -> GatewayEvent:
