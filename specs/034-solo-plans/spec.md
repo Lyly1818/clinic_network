@@ -14,13 +14,19 @@
 
 1. **Clinic Billing Plan**, a child table of Clinic Billing Settings (field `plans`), with the
    fields and validation of the data model. Each paid row also has a `gateway` (data model, review
-   L10); only `Test` exists until A1d.
+   L10); only `Test` exists until A1d. Also refused (review of #68): changing a row's plan code,
+   and leaving a row that clinics use (`plan_code` or `pending_plan_code`) without a price, since
+   a free row isn't billed and the daily job would cancel those clinics' Subscriptions.
 2. **`billing.ensure_plans(s)`** replaces `ensure_plan(s)`: one ERPNext Subscription Plan per paid
-   row (`Clinic Network <label>`), updated when its price changes. The Clinic row keeps "Clinic
-   Network Monthly", so current subscriptions keep their plan. A row priced 0 or unset gets none.
+   row (`Clinic Network <plan code>`: never the label, which is free text), updated when its price
+   changes. The Clinic row keeps "Clinic Network Monthly", so current subscriptions keep their
+   plan. A row priced 0 or unset gets none. A Subscription Plan another row links to is never
+   taken over.
 3. **`billing.ensure_plans_seeded()`** from `after_install` and `after_migrate`: Profile (default for
-   signup), Practice (off sale, price unset), Clinic (from the settings' old price and currency, or
-   off sale and unset on a new site). It never changes existing rows.
+   signup), Practice (off sale, price unset), Clinic (from the settings' price and currency: the old
+   values on an existing site, the schema defaults, 25 USD, on a new one). It never changes
+   existing rows, and it validates only the rows, so a setting that changed since the settings were
+   last saved can't make migrate fail.
 4. **Clinic Account** gains `plan_code`, `pending_plan_code` and `plan_changes_on`, guarded like the
    lifecycle fields: they change only under the `plan_change` flag (the patch now; `change_plan` in
    A1b, signup in A1c).
@@ -29,7 +35,9 @@
    `ensure_gateway_customer`, `daily`, `queue_charge`, `charge_invoice`. `daily` also cancels a
    running Subscription of a clinic on a free plan.
 6. **The Subscription and Customer come from the account's plan row**: `_make_subscription` uses the
-   row's `subscription_plan`, and `_make_customer` the row's currency.
+   row's `subscription_plan`, and `_make_customer` the row's currency. The settings' old `plan` is
+   used only when the account has no row (before the patch); a paid row without its Subscription
+   Plan is an error, never a subscription at another plan's price.
 7. **Lifecycle on a free plan**: the daily trial-end, grace and suspension transitions skip it, and
    `payment_failed` ignores it. A new account's trial length is its plan row's `trial_days`
    (Active at once when 0). An account whose row can't be read keeps `Clinic Lifecycle Settings`'

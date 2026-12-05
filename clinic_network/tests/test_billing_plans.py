@@ -125,6 +125,54 @@ class TestPlanRows(BillingTestCase):
 			s.save()
 
 
+class TestRowsClinicsUse(BillingTestCase):
+	"""Review of #68, finding 1-4: a row clinics are on keeps billing them as it did."""
+
+	def test_a_used_row_stays_priced(self):
+		# the Clinic row is in use (setUp's clinic): taking it off sale and clearing its price
+		# would cancel every clinic's Subscription in the next daily run
+		with self.assertRaisesRegex(frappe.ValidationError, "Clinics are on the Clinic plan"):
+			set_plan("Clinic", monthly_price=0, on_sale=0, trial_days=0)
+		# a row nobody uses may stay unpriced
+		set_plan("Practice", monthly_price=40, currency="USD", on_sale=1)
+		set_plan("Practice", monthly_price=0, on_sale=0)
+
+	def test_a_rows_plan_code_never_changes(self):
+		frappe.clear_document_cache("Clinic Billing Settings")
+		s = frappe.get_doc("Clinic Billing Settings")
+		plan_row(s, "Clinic").plan_code, plan_row(s, "Practice").plan_code = "Practice", "Clinic"
+		with self.assertRaisesRegex(frappe.ValidationError, "plan code"):
+			s.save()
+
+	def test_a_row_never_takes_another_plans_subscription_plan(self):
+		clinic = plan_row(settings(), "Clinic").subscription_plan
+		set_plan("Practice", label="Monthly", monthly_price=40, currency="USD", on_sale=1)
+		practice = plan_row(settings(), "Practice").subscription_plan
+		self.assertNotEqual(practice, clinic)
+		self.assertNotEqual(practice, billing.PLAN_NAME)
+		self.assertEqual(frappe.db.get_value("Subscription Plan", clinic, "cost"), 25)
+		self.assertEqual(frappe.db.get_value("Subscription Plan", practice, "cost"), 40)
+
+	def test_a_row_without_its_plan_is_refused_not_billed_at_the_clinic_price(self):
+		set_plan("Practice", monthly_price=40, currency="USD", on_sale=1)
+		row = plan_row(settings(), "Practice")
+		frappe.db.set_value("Clinic Billing Plan", row.name, "subscription_plan", None)
+		frappe.clear_document_cache("Clinic Billing Settings")
+		frappe.db.set_value("Clinic Account", self.one, "plan_code", "Practice")
+		frappe.clear_document_cache("Clinic Account", self.one)
+		old = profile(self.one).subscription
+		frappe.db.set_value("Subscription", old, "status", "Cancelled")
+		with self.assertRaises(frappe.ValidationError):
+			billing.setup_clinic(self.one)
+
+	def test_seeding_checks_only_the_rows(self):
+		"""after_migrate and the patch must not fail on a setting that drifted since its last save."""
+		clear_plans()
+		frappe.db.set_single_value("Subscription Settings", "cancel_after_grace", 1)
+		billing.ensure_plans_seeded()  # validate_enabling would refuse this save
+		self.assertEqual(len(settings().plans), 3)
+
+
 class TestPlanCodeOnTheAccount(BillingTestCase):
 	def test_an_account_inserted_without_a_plan_is_on_clinic(self):
 		"""Until signup chooses (A1c), any other insert keeps today's paid plan (spec: deviation)."""
@@ -141,6 +189,12 @@ class TestPlanCodeOnTheAccount(BillingTestCase):
 				account.set(field, value)
 				with self.assertRaises(frappe.PermissionError):
 					account.save()
+
+	def test_db_set_cannot_change_the_plan(self):
+		account = frappe.get_doc("Clinic Account", self.one)
+		for field, value in (("plan_code", "Profile"), ("pending_plan_code", "Profile")):
+			with self.subTest(field=field), self.assertRaises(frappe.PermissionError):
+				account.db_set(field, value)
 
 	def test_an_insert_cannot_pick_a_plan_without_billing(self):
 		frappe.db.delete("Clinic Account", {"company": self.one})
@@ -246,6 +300,26 @@ class TestPatch(BillingTestCase):
 			self.assertEqual(plan_row(settings(), "Clinic").subscription_plan, sub_plans[0])
 			self.assertEqual(invoices(self.one)[0].grand_total, 25)
 
+	def test_the_patch_keeps_the_legacy_subscription_plan(self):
+		"""A site shaped like one from before plans: the old `plan`, no rows."""
+		legacy = frappe.get_doc("Subscription", profile(self.one).subscription).plans[0].plan
+		frappe.db.set_single_value(
+			"Clinic Billing Settings", {"plan": legacy, "monthly_price": 25, "currency": "USD"}
+		)
+		clear_plans()
+		frappe.db.set_value("Clinic Account", self.one, "plan_code", None)
+		plans_before = frappe.db.count("Subscription Plan")
+		for _run in range(2):
+			patch_billing_plans.execute()
+			clinic = plan_row(settings(), "Clinic")
+			self.assertEqual(clinic.subscription_plan, legacy)
+			cost, currency = frappe.db.get_value("Subscription Plan", legacy, ["cost", "currency"])
+			self.assertEqual((cost, currency), (25, "USD"))
+			self.assertEqual(frappe.db.count("Subscription Plan"), plans_before)
+			self.assertEqual(
+				frappe.get_doc("Subscription", profile(self.one).subscription).plans[0].plan, legacy
+			)
+
 	def test_patch_fills_the_clinic_row_from_the_old_settings(self):
 		clear_plans()
 		frappe.db.set_single_value("Clinic Billing Settings", {"monthly_price": 25, "currency": "USD"})
@@ -308,6 +382,32 @@ class TestHasFeature(BillingTestCase):
 			self.assertTrue(api.has_feature(self.f.B.company, "booking_page"))
 			with self.assertRaises(frappe.PermissionError):
 				api.has_feature(self.f.B.company, "clinical_records")
+
+	def test_a_member_of_two_clinics_asks_only_about_public_features(self):
+		from clinic_network.tests.fixtures import make_user
+
+		user = make_user("billing-plans-two@clinics.test", ["Physician"])
+		for company in (self.f.A.company, self.f.B.company):
+			frappe.get_doc(
+				{"doctype": "User Permission", "user": user, "allow": "Company", "for_value": company}
+			).db_insert()  # past the one-clinic guard: data from before it
+		tenancy.clear_membership_cache()
+		self.assertEqual(tenancy.access(user)[0], tenancy.NOBODY)
+		with set_user(user):
+			self.assertTrue(api.has_feature(self.f.B.company, "booking_page"))
+			with self.assertRaises(frappe.PermissionError):
+				api.has_feature(self.f.B.company, "clinical_records")
+
+	def test_a_support_grant_asks_only_about_its_clinic(self):
+		from clinic_network.tests.fixtures import make_user
+
+		support = make_user("billing-plans-support@platform.test", ["Platform Admin"])
+		with patch.object(tenancy, "_support_grant_clinic", return_value=self.f.A.company):
+			self.assertEqual(tenancy.access(support), (tenancy.CLINIC, self.f.A.company))
+			with set_user(support):
+				self.assertFalse(api.has_feature(self.f.A.company, "reminders"))  # A is on Profile
+				with self.assertRaises(frappe.PermissionError):
+					api.has_feature(self.f.B.company, "reminders")
 
 	def test_platform_staff_and_jobs_ask_about_any_clinic(self):
 		staff = "billing-plans-platform@platform.test"

@@ -83,12 +83,16 @@ def ensure_plans(s) -> None:
 def _ensure_row_plan(row, item: str, s) -> None:
 	# Each plan row's own block: Semgrep sees the ignore_permissions calls inside it.
 	with api.cross_clinic(_("billing: keep a plan row's subscription plan")):
-		plan_name = plans.SUBSCRIPTION_PLAN_PREFIX + row.label
+		# Named by the plan code, never the label: a label is free text and could name another
+		# plan's Subscription Plan (review of #68, 2).
+		plan_name = plans.SUBSCRIPTION_PLAN_PREFIX + row.plan_code
 		name = row.subscription_plan
 		if not name and row.plan_code == plans.CLINIC:
 			name = s.plan or frappe.db.exists("Subscription Plan", PLAN_NAME)
 		# ours by name: the row lost its link (a restored backup, rows seeded again)
 		name = name or frappe.db.exists("Subscription Plan", plan_name)
+		if name and any(o.subscription_plan == name for o in s.plans if o is not row):
+			frappe.throw(_("The {0} plan's subscription plan belongs to another plan.").format(row.label))
 		if not name:
 			plan = frappe.get_doc(
 				{
@@ -350,9 +354,10 @@ def _make_subscription(customer: str, account, s) -> str:
 
 
 def _subscription_plan(account, s) -> str:
-	"""The account's plan row's Subscription Plan; before the patch (no plan_code), the settings'."""
+	"""The account's plan row's Subscription Plan; the settings' old one only before the patch (no
+	plan_code or no row), never in place of a paid row's own (review of #68, 3)."""
 	row = plans.row(account.get("plan_code"), s)
-	plan = (row and row.subscription_plan) or s.plan
+	plan = row.subscription_plan if row else s.plan
 	if not plan:
 		frappe.throw(_("The {0} plan has no price yet.").format(_(account.get("plan_code") or "")))
 	return plan

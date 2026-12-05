@@ -101,9 +101,17 @@ def _validate_row(s, r) -> None:
 					s.currency, label, r.currency
 				)
 			)
-	if r.subscription_plan and r.name:
-		before = frappe.db.get_value("Clinic Billing Plan", r.name, "currency")
-		if before and r.currency != before and _plan_in_use(r.subscription_plan):
+	before = r.name and frappe.db.get_value(
+		"Clinic Billing Plan", r.name, ["plan_code", "currency"], as_dict=True
+	)
+	if before and before.plan_code != r.plan_code:
+		# a row is its plan: swapping codes would move every clinic to another price
+		frappe.throw(_("A plan row's plan code can't change; add a row for the other plan."))
+	if r.plan_code != PROFILE and price <= 0 and _code_in_use(r.plan_code):
+		# a free row isn't billed: the daily job would cancel every clinic's Subscription on it
+		frappe.throw(_("Clinics are on the {0} plan, so it keeps a monthly price.").format(label))
+	if r.subscription_plan and before and before.currency and r.currency != before.currency:
+		if _plan_in_use(r.subscription_plan):
 			frappe.throw(
 				_("Clinics are subscribed to the {0} plan, so its currency can't change.").format(label)
 			)
@@ -113,13 +121,18 @@ def _plan_in_use(subscription_plan: str) -> bool:
 	return bool(frappe.db.exists("Subscription Plan Detail", {"plan": subscription_plan}))
 
 
+def _code_in_use(plan_code: str) -> bool:
+	return bool(
+		frappe.db.exists("Clinic Account", {"plan_code": plan_code})
+		or frappe.db.exists("Clinic Account", {"pending_plan_code": plan_code})
+	)
+
+
 def _refuse_removing_used_rows(s, kept: set[str]) -> None:
 	before = s.get_doc_before_save()
 	removed = {r.plan_code for r in (before.get("plans") if before else []) or []} - kept
 	for code in removed:
-		if frappe.db.exists("Clinic Account", {"plan_code": code}) or frappe.db.exists(
-			"Clinic Account", {"pending_plan_code": code}
-		):
+		if _code_in_use(code):
 			frappe.throw(_("Clinics use the {0} plan, so its row can't be removed.").format(_(code)))
 
 
@@ -128,8 +141,10 @@ def _refuse_removing_used_rows(s, kept: set[str]) -> None:
 
 def ensure_plans_seeded() -> None:
 	"""When the settings have no plan rows: Profile (default for signup), Practice (off sale, price
-	unset) and Clinic (from the settings' old price and currency, or off sale and unset on a new
-	site). Never changes existing rows."""
+	unset) and Clinic (from the settings' price and currency: the old values on an existing site,
+	the defaults, 25 USD, on a new one; off sale and unset only if the price was cleared). Never
+	changes existing rows. Only the rows are validated: install, migrate and the patch must not
+	fail on another setting that changed since the settings were last saved (review of #68, 4)."""
 	s = frappe.get_doc(SETTINGS)
 	if s.get("plans"):
 		return
@@ -165,6 +180,8 @@ def ensure_plans_seeded() -> None:
 			**every,
 		},
 	)
+	validate_settings(s)
+	s.flags.ignore_validate = True  # the controller's other checks; the rows were checked above
 	s.save()  # as Administrator: install, migrate and the patch
 
 
