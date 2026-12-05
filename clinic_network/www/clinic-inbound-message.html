@@ -1,0 +1,23 @@
+{% extends "templates/web.html" %}
+{# Frappe's Jinja doesn't autoescape: every value is escaped here (a client writes the text) #}
+
+{% block title %}{{ _("WhatsApp message") }}{% endblock %}
+
+{% block page_content %}
+<div class="clinic-inbound-message">
+	<h1>{{ _("WhatsApp message from {0}").format(message.patient_name or message.from_number) | e }}</h1>
+	<p class="text-muted">
+		{{ _("Received") }}: {{ frappe.format_value(message.received_at, {"fieldtype": "Datetime"}) }}
+		&middot; {{ _("Number") }}: {{ message.from_number | e }}
+		{% if message.template %}&middot; {{ _("In reply to") }}: {{ message.template | e }}{% endif %}
+	</p>
+	{% if message.kind == "text" %}
+	<blockquote style="white-space: pre-wrap">{{ message.text | e }}</blockquote>
+	{% elif message.kind == "button" %}
+	<p>{{ _("The client pressed: {0}").format(message.action or _("a button")) | e }}</p>
+	{% else %}
+	<p>{{ _("The client sent a {0}. It isn't stored; ask them to send it another way if needed.").format(message.content_type) | e }}</p>
+	{% endif %}
+	<p class="text-muted small">{{ _("This text isn't copied into the client's record.") }}</p>
+</div>
+{% endblock %}
