@@ -66,7 +66,7 @@ directory.LISTED_STATUSES          # ("Trial", "Active")
 directory.CLINIC_KEYS              # keys of a public clinic entry
 directory.PROVIDER_KEYS            # keys of a public provider entry
 directory.public_entries(q=None, virtual=False) -> list[dict]
-directory.clear_cache(doc=None, method=None)   # doc_events handler
+directory.clear_cache(doc=None, method=None, *args, **kwargs)   # doc_events handler (specs/045)
 directory.on_platform_host() -> bool           # request host == platform_domain
 
 # the practitioner's consent (session user; whitelisted, POST)
@@ -196,6 +196,9 @@ session's CSRF token.
   served. Hooked on `on_update` / `on_trash` / `after_rename` of Clinic Directory Listing, Clinic
   Directory Consent, Healthcare Practitioner, User and User Permission. Clinic Account status is
   read live (above), so lifecycle events need no listener.
+- **Counter kept across clears** (specs/045): the generation key is in `persistent_cache_keys`, so
+  `frappe.clear_cache()` (every rename, DocType changes, deploys) drops the cached value but never
+  resets the counter, and no generation is reused.
 - **Rebuild lock**: `clinic_network:directory:rebuild` (`frappe.cache.lock`, 30 s timeout). A
   visitor on a cold cache takes it, re-checks the cache and builds; others wait up to 5 s and then
   get the cached build (or build without the lock, if the holder is slow or Redis fails).
