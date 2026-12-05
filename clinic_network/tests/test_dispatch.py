@@ -366,3 +366,28 @@ class TestRoutesThatRunNothing(FrappeAPITestCase):
 				send = self.get if http == "get" else self.post
 				response = send(path, {"sid": self.sid}, headers={"Accept": "application/json"})
 				self.assertGreaterEqual(response.status_code, 400, (path, response.data))
+
+
+class TestIndirectDispatchers(IntegrationTestCase):
+	"""A3b review H1: upload_file and the mapper call the whitelisted function named in `method`; the
+	link search, the one in `query`. The checks see that function too, so the Flow closure holds."""
+
+	def test_the_named_function_is_resolved(self):
+		for path, form in (
+			("/api/method/upload_file", {"method": FLOW_RUN}),
+			("/api/v2/method/upload_file", {"method": FLOW_RUN}),
+			("/api/method/frappe.model.mapper.make_mapped_doc", {"method": FLOW_RUN}),
+			("/api/method/frappe.model.mapper.map_docs", {"method": FLOW_RUN}),
+			("/api/method/frappe.desk.search.search_link", {"query": FLOW_RUN}),
+		):
+			with self.subTest(path=path), request(path, **form):
+				_method, _doc_method, functions = dispatch.resolve_request()
+				self.assertIn(FLOW_RUN, [dispatch.qualified_name(fn) for fn in functions])
+				self.assertTrue(tenancy.is_agent_interface_request())
+
+	def test_other_arguments_are_left_alone(self):
+		with request("/api/method/frappe.client.get_list", method=FLOW_RUN):
+			self.assertEqual(
+				[dispatch.qualified_name(fn) for fn in dispatch.resolve_request()[2]],
+				["frappe.client.get_list"],
+			)

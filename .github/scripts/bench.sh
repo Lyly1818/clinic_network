@@ -15,8 +15,9 @@ source "$pins"
 
 if [[ "${UPSTREAM:-pinned}" == "heads" ]]; then
 	FRAPPE_REF="$UPSTREAM_BRANCH" ERPNEXT_REF="$UPSTREAM_BRANCH" MARLEY_REF="$UPSTREAM_BRANCH"
+	FRAPPE_WHATSAPP_REF=master
 fi
-echo "frappe=$FRAPPE_REF erpnext=$ERPNEXT_REF marley=$MARLEY_REF"
+echo "frappe=$FRAPPE_REF erpnext=$ERPNEXT_REF marley=$MARLEY_REF frappe_whatsapp=$FRAPPE_WHATSAPP_REF"
 
 pip install frappe-bench
 bench init --skip-redis-config-generation --skip-assets \
@@ -25,7 +26,12 @@ cd ~/frappe-bench
 
 bench get-app --skip-assets --branch "$ERPNEXT_REF" https://github.com/frappe/erpnext
 bench get-app --skip-assets --branch "$MARLEY_REF" https://github.com/earthians/marley
-apps=(erpnext healthcare)
+# frappe_whatsapp is pinned to a commit: clone it, name the commit as a branch, get the app from
+# that clone (specs/036-messaging).
+git clone --quiet "$FRAPPE_WHATSAPP_REPO" /tmp/frappe_whatsapp
+git -C /tmp/frappe_whatsapp checkout --quiet -B pinned "$FRAPPE_WHATSAPP_REF"
+bench get-app --skip-assets --branch pinned /tmp/frappe_whatsapp
+apps=(erpnext healthcare frappe_whatsapp)
 for checkout in "$@"; do
 	bench get-app --skip-assets "$checkout"
 	apps+=("$(basename "$checkout")")

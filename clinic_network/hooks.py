@@ -9,8 +9,9 @@ app_license = "Proprietary"
 # ------------------
 
 # Entries are app names, not repo paths: Frappe v16 installs `earthians/marley` as an app
-# called "marley", but Marley's app name is "healthcare".
-required_apps = ["erpnext", "healthcare"]
+# called "marley", but Marley's app name is "healthcare". frappe_whatsapp is the WhatsApp provider
+# (specs/036-messaging).
+required_apps = ["erpnext", "healthcare", "frappe_whatsapp"]
 
 # Each item in the list will be shown as an app in the apps page
 # add_to_apps_screen = [

@@ -1,11 +1,11 @@
 """Delivery providers (specs/036-messaging, contract §5).
 
-A provider has a `channel`, `available(company, contact) -> bool` (contact: the recipient's resolved
-fields, see messaging._contact) and `deliver(log, contact, rendered) -> str` (the provider's message
-id). `deliver` raises one of the errors below; anything else is handled as a temporary failure.
+A provider has a `channel`, `available(company, contact, template=None, language=None) -> bool`
+(contact: the recipient's resolved fields, see messaging._contact; template: a registry name) and
+`deliver(log, contact, rendered) -> str` (the provider's message id). `deliver` raises one of the errors below; anything else is handled as a temporary failure.
 Errors carry a `code` and a short `text` from the provider, never message content.
 
-A3a has Email and Mock; WhatsApp arrives with A3b (until then no clinic has the channel).
+Email, WhatsApp (frappe_whatsapp; spec-a3b) and Mock.
 """
 
 import frappe
@@ -29,18 +29,6 @@ class ProviderTimeout(DeliveryError):
 	"""The message may have gone: not retried (contract §8, decision 4)."""
 
 
-class _NoWhatsApp:
-	"""Until A3b installs frappe_whatsapp, no clinic has a WhatsApp number."""
-
-	channel = "whatsapp"
-
-	def available(self, company: str, contact: dict) -> bool:
-		return False
-
-	def deliver(self, log, contact: dict, rendered) -> str:
-		raise PermanentError("unavailable", "WhatsApp is not set up")
-
-
 def get(channel: str):
 	"""The provider for `channel`. Tests replace providers for the current request or job only
 	(`frappe.local`), through `mock.use`."""
@@ -52,5 +40,7 @@ def get(channel: str):
 
 		return EmailProvider()
 	if channel == "whatsapp":
-		return _NoWhatsApp()
+		from clinic_network.messaging.providers.whatsapp import WhatsAppProvider
+
+		return WhatsAppProvider()
 	raise ValueError(f"Unknown channel {channel!r}")

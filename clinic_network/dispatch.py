@@ -30,6 +30,18 @@ RUN_DOC_METHOD = frozenset(
 	{"run_doc_method", "runserverobj", "frappe.handler.run_doc_method", "frappe.handler.runserverobj"}
 )
 
+# Whitelisted functions that call another whitelisted function named in one of their arguments
+# (A3b review H1): frappe.handler.upload_file (`method`, looked up without
+# override_whitelisted_methods), the mapper (`method`, with it) and the link search (`query`). The
+# checks must see the function they go on to call, not only the dispatcher.
+INDIRECT = {
+	"frappe.handler.upload_file": "method",
+	"frappe.model.mapper.make_mapped_doc": "method",
+	"frappe.model.mapper.map_docs": "method",
+	"frappe.desk.search.search_link": "query",
+	"frappe.desk.search.search_widget": "query",
+}
+
 # How each API route chooses what it runs.
 RPC_V1 = "v1 /method/<path:method>"  # frappe.handler with the first path segment
 RPC_V2 = "v2 /method/[<doctype>/]<method>"  # frappe.get_attr, or the DocType module's function
@@ -81,7 +93,7 @@ ENDPOINTS = {
 	("/api/v2/doctype/<doctype>/count", "frappe.api.v2.count"): NOTHING,
 }
 # The request arguments the resolver reads (with the path and HTTP method): resolve_request's key.
-_INPUTS = ("cmd", "dt", "docs", "document", "method", "run_method")
+_INPUTS = ("cmd", "dt", "docs", "document", "method", "run_method", "query")
 
 
 def requested_method(path: str, args: dict | None = None, http_method: str | None = "GET"):
@@ -128,10 +140,26 @@ def requested_method(path: str, args: dict | None = None, http_method: str | Non
 
 
 def resolve(path: str, args: dict | None = None, http_method: str | None = "GET"):
-	"""(dotted method, "DocType.method", the functions Frappe will call) for a request."""
+	"""(dotted method, "DocType.method", the functions Frappe will call) for a request. A dispatcher
+	that calls a whitelisted function named in its arguments (INDIRECT) adds that function."""
 	method, doc_method = requested_method(path, args, http_method)
 	functions = [called_function(method), doc_method_function(doc_method)]
-	return method, doc_method, [fn for fn in functions if fn is not None]
+	functions = [fn for fn in functions if fn is not None]
+	return method, doc_method, functions + indirect_functions(method, functions, args or {})
+
+
+def indirect_functions(method: str | None, functions: list, args: dict) -> list:
+	"""The functions an INDIRECT dispatcher goes on to call, the dispatcher known by the name the
+	request calls or by the function Frappe will call (clinic_network wraps the link search): the
+	one its argument names, with and without override_whitelisted_methods (upload_file looks it up
+	without, the mapper with), so a check sees both."""
+	found = []
+	dispatchers = {method, *(qualified_name(fn) for fn in functions)}
+	for argument in {INDIRECT[d] for d in dispatchers if d in INDIRECT}:
+		name = args.get(argument)
+		if isinstance(name, str) and name:
+			found += [f for f in (called_function(name, override=False), called_function(name)) if f]
+	return found
 
 
 def resolve_request():
@@ -209,12 +237,13 @@ def _doctype_module(doctype: str) -> str | None:
 	return module.__name__ if module else None
 
 
-def called_function(method: str | None):
-	"""The function Frappe calls for `method` (after override_whitelisted_methods), or None when there
-	is none: an API Server Script runs instead, or Frappe answers with an error."""
+def called_function(method: str | None, override: bool = True):
+	"""The function Frappe calls for `method` (after override_whitelisted_methods, unless `override`
+	is false), or None when there is none: an API Server Script runs instead, or Frappe answers with
+	an error."""
 	if not isinstance(method, str) or not method or method == UNRESOLVED:
 		return None
-	name = frappe.override_whitelisted_method(method)
+	name = frappe.override_whitelisted_method(method) if override else method
 	if not isinstance(name, str) or _server_script(name):
 		return None
 	if "." not in name:

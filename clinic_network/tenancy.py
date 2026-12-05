@@ -243,6 +243,8 @@ AGENT_MODULES = tuple(f"{p}." for p in AGENT_PACKAGES)
 
 FLOW_MODULE = "Flow"  # Frappe Flow's DocTypes
 FLOW_ROLES = frozenset({"Flow User"})  # frappe.flow.permissions.FLOW_USER_ROLE
+# frappe_whatsapp's bulk-messaging role: a clinic member never holds it (messaging contract §6)
+SENDER_ROLES = frozenset({"WhatsApp Manager"})
 FLOW_CALLBACK = "frappe.flow.daemon.callback.callback"
 
 
@@ -470,6 +472,8 @@ def validate_user_permission(doc, method=None):
 		frappe.throw(_("A clinic member can't hold a platform role."))
 	if set(frappe.get_roles(doc.user)) & FLOW_ROLES:
 		frappe.throw(_("A clinic member can't hold the Flow User role."))
+	if set(frappe.get_roles(doc.user)) & SENDER_ROLES:
+		frappe.throw(_("A clinic member can't hold the WhatsApp Manager role."))
 
 
 def validate_patient_portal_user(doc, method=None):
@@ -484,7 +488,7 @@ def validate_patient_portal_user(doc, method=None):
 	user = doc.user_id
 	if frappe.db.get_value("User", user, "name") != user:
 		frappe.throw(_("{0} isn't the name of an account.").format(user), frappe.PermissionError)
-	refused = PLATFORM_STAFF_ROLES | SUPERUSER_ROLES
+	refused = PLATFORM_STAFF_ROLES | SUPERUSER_ROLES | SENDER_ROLES
 	if user in ("Administrator", "Guest") or set(frappe.get_roles(user)) & refused:
 		frappe.throw(_("{0} can't be a portal client.").format(user), frappe.PermissionError)
 	staff_of = set(
@@ -518,3 +522,5 @@ def validate_user_roles(doc, method=None):
 		frappe.throw(_("A clinic member can't hold the System Manager role."))
 	if roles & PLATFORM_STAFF_ROLES and user_clinics(doc.name):
 		frappe.throw(_("A clinic member can't hold a platform role."))
+	if roles & SENDER_ROLES and user_clinics(doc.name):
+		frappe.throw(_("A clinic member can't hold the WhatsApp Manager role."))
