@@ -17,3 +17,10 @@ doc_events = {
 	"User": dict(_CHANGED),
 	"User Permission": dict(_CHANGED),
 }
+
+# Kept by frappe.clear_cache() (which runs at the end of every rename, on DocType changes and on
+# deploys): a counter reset to 0 would reuse generations, so a rebuild that read the data before a
+# change and stored it after a clear could be served again (specs/045, review M1). Same string as
+# directory.GENERATION_KEY (this module can't import it: hooks load without a site). The Guest
+# rate limiter (`rl:clinic_network.directory.reads:*`) is kept by Frappe's own "rl:*" entry.
+persistent_cache_keys = ["clinic_network:directory:generation"]
