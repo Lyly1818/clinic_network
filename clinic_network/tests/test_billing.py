@@ -84,6 +84,10 @@ def enable_billing(platform_company: str):
 			**dict.fromkeys(plans.FEATURES, 1),
 		}
 	)
+	# Practice as seeded (free, off sale, no trial), whatever an earlier module left committed: a
+	# Practice plan on sale in another currency would refuse this save (plans on sale share the
+	# billing currency). Its currency stays: a row clinics are subscribed to can't change it.
+	plan_row(settings, "Practice").update({"monthly_price": 0, "on_sale": 0, "trial_days": 0})
 	settings.save()
 	frappe.local.conf[gateway.SECRET_KEY] = SECRET
 
