@@ -398,6 +398,8 @@ def daily() -> None:
 		profile = frappe.db.get_value(PROFILE, company, ["subscription", "gateway_customer"], as_dict=True)
 		if not (profile and _running(profile.subscription) and profile.gateway_customer):
 			_daily_step(company, _repair_setup, company)
+		elif _on_another_plan(company, profile.subscription):
+			_daily_step(company, sync_plan, company)  # a lost sync job after a plan change (A1b)
 	for row in frappe.get_all(
 		PROFILE, filters={"subscription": ["is", "set"]}, fields=["company", "subscription"]
 	):
@@ -460,6 +462,44 @@ def _settlement_recorded(invoice: str):
 		limit=1,
 	)
 	return settled[0] if settled else None
+
+
+def sync_plan(company: str) -> None:
+	"""Background job after a plan change (A1b), and the daily repair: the clinic's Subscription
+	follows its plan. Idempotent. A clinic that isn't billed has its running Subscription cancelled
+	at once; a billed one without one is set up; one on another plan is switched, from its next
+	invoice (ERPNext reads the plan's cost when it creates each invoice)."""
+	if not enabled() or not frappe.db.exists("Clinic Account", company):
+		return
+	subscription = frappe.db.get_value(PROFILE, company, "subscription")
+	if not billed(company):
+		if _running(subscription):
+			_cancel_subscription(company)
+		return
+	if not _running(subscription):
+		_repair_setup(company)
+		return
+	with _system(_("billing: switch a clinic's subscription to its plan")):
+		account = frappe.db.get_value("Clinic Account", company, ["company", "plan_code"], as_dict=True)
+		wanted = _subscription_plan(account, settings())
+		sub = frappe.get_doc("Subscription", subscription, for_update=True)
+		if [r.plan for r in sub.plans] != [wanted]:
+			sub.plans = []
+			sub.append("plans", {"plan": wanted, "qty": 1})
+			sub.save()  # as Administrator (_system), as setup_clinic saves it
+
+
+def _on_another_plan(company: str, subscription: str) -> bool:
+	plan_code = frappe.db.get_value("Clinic Account", company, "plan_code")
+	row = plans.row(plan_code)
+	if row is None or not row.subscription_plan:
+		return False
+	running = frappe.get_all(
+		"Subscription Plan Detail",
+		filters={"parent": subscription, "parenttype": "Subscription"},
+		pluck="plan",
+	)
+	return running != [row.subscription_plan]
 
 
 def _repair_setup(company: str) -> None:
