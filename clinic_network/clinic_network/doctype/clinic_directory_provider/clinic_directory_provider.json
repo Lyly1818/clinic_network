@@ -1,6 +1,7 @@
 {
  "actions": [],
- "creation": "2026-11-29 00:00:00.000000",
+ "creation": "2026-11-29 00:00:00",
+ "description": "One provider the clinic proposes for the public directory, with what would be published.",
  "doctype": "DocType",
  "editable_grid": 1,
  "engine": "InnoDB",
@@ -13,16 +14,40 @@
   "location",
   "virtual",
   "languages",
-  "booking_link"
+  "booking_link",
+  "profile_section",
+  "slug",
+  "title",
+  "kind",
+  "years_experience",
+  "in_person",
+  "approach",
+  "specialities",
+  "styles",
+  "column_break_profile",
+  "photo",
+  "bio",
+  "quote",
+  "instant_booking",
+  "free_consult",
+  "accepts_new_clients",
+  "care_section",
+  "approach_name",
+  "approach_why",
+  "also_helps_with",
+  "column_break_care",
+  "methods",
+  "care_types",
+  "ages"
  ],
  "fields": [
   {
    "fieldname": "practitioner",
    "fieldtype": "Link",
+   "in_list_view": 1,
    "label": "Provider",
    "options": "Healthcare Practitioner",
-   "reqd": 1,
-   "in_list_view": 1
+   "reqd": 1
   },
   {
    "fetch_from": "practitioner.practitioner_name",
@@ -33,25 +58,25 @@
   },
   {
    "default": "0",
+   "description": "The clinic proposes this provider. They are shown only once they have consented themselves, from their Directory consent page.",
    "fieldname": "listed",
    "fieldtype": "Check",
-   "label": "Propose for Directory",
    "in_list_view": 1,
-   "description": "The clinic proposes this provider. They are shown only once they have consented themselves, from their Directory consent page."
+   "label": "Propose for Directory"
   },
   {
    "description": "Shown publicly. Empty: the provider's name. Changing it needs the provider's fresh consent.",
    "fieldname": "display_name",
    "fieldtype": "Data",
-   "label": "Public Name",
-   "in_list_view": 1
+   "in_list_view": 1,
+   "label": "Public Name"
   },
   {
    "description": "Shown publicly. Filled from the provider's Medical Department when left empty. Changing it needs the provider's fresh consent.",
    "fieldname": "specialty",
    "fieldtype": "Data",
-   "label": "Specialty",
-   "in_list_view": 1
+   "in_list_view": 1,
+   "label": "Specialty"
   },
   {
    "description": "Empty: the clinic's.",
@@ -63,8 +88,8 @@
    "default": "0",
    "fieldname": "virtual",
    "fieldtype": "Check",
-   "label": "Virtual",
-   "in_list_view": 1
+   "in_list_view": 1,
+   "label": "Virtual"
   },
   {
    "description": "Comma-separated. Empty: the clinic's.",
@@ -79,18 +104,147 @@
    "label": "Booking Link",
    "length": 500,
    "options": "URL"
+  },
+  {
+   "fieldname": "profile_section",
+   "fieldtype": "Section Break",
+   "label": "Public profile"
+  },
+  {
+   "description": "The profile's address, e.g. amira-k",
+   "fieldname": "slug",
+   "fieldtype": "Data",
+   "label": "Slug"
+  },
+  {
+   "fieldname": "title",
+   "fieldtype": "Data",
+   "label": "Title"
+  },
+  {
+   "fieldname": "kind",
+   "fieldtype": "Select",
+   "label": "Kind",
+   "options": "\npsychologist\ncouples\nchild"
+  },
+  {
+   "fieldname": "years_experience",
+   "fieldtype": "Int",
+   "label": "Years of experience"
+  },
+  {
+   "default": "0",
+   "fieldname": "in_person",
+   "fieldtype": "Check",
+   "label": "In-person sessions"
+  },
+  {
+   "fieldname": "approach",
+   "fieldtype": "Data",
+   "label": "Approach"
+  },
+  {
+   "description": "Comma-separated",
+   "fieldname": "specialities",
+   "fieldtype": "Small Text",
+   "label": "Specialities"
+  },
+  {
+   "description": "Comma-separated",
+   "fieldname": "styles",
+   "fieldtype": "Small Text",
+   "label": "Styles"
+  },
+  {
+   "fieldname": "column_break_profile",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "photo",
+   "fieldtype": "Attach Image",
+   "label": "Photo"
+  },
+  {
+   "description": "600 characters at most",
+   "fieldname": "bio",
+   "fieldtype": "Small Text",
+   "label": "Bio"
+  },
+  {
+   "description": "280 characters at most",
+   "fieldname": "quote",
+   "fieldtype": "Small Text",
+   "label": "Quote"
+  },
+  {
+   "default": "0",
+   "fieldname": "instant_booking",
+   "fieldtype": "Check",
+   "label": "Instant booking"
+  },
+  {
+   "default": "0",
+   "fieldname": "free_consult",
+   "fieldtype": "Check",
+   "label": "Free consultation"
+  },
+  {
+   "default": "0",
+   "fieldname": "accepts_new_clients",
+   "fieldtype": "Check",
+   "label": "Accepts new clients"
+  },
+  {
+   "fieldname": "care_section",
+   "fieldtype": "Section Break",
+   "label": "Approach and care details"
+  },
+  {
+   "fieldname": "approach_name",
+   "fieldtype": "Small Text",
+   "label": "Approach name"
+  },
+  {
+   "fieldname": "approach_why",
+   "fieldtype": "Small Text",
+   "label": "Why this approach"
+  },
+  {
+   "fieldname": "also_helps_with",
+   "fieldtype": "Small Text",
+   "label": "Also helps with"
+  },
+  {
+   "fieldname": "column_break_care",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "methods",
+   "fieldtype": "Small Text",
+   "label": "Methods"
+  },
+  {
+   "fieldname": "care_types",
+   "fieldtype": "Small Text",
+   "label": "Care types"
+  },
+  {
+   "fieldname": "ages",
+   "fieldtype": "Small Text",
+   "label": "Ages"
   }
  ],
  "istable": 1,
+ "link_display_mode": "Search",
  "links": [],
- "modified": "2026-11-29 12:00:00.000000",
+ "modified": "2026-12-05 21:58:56.774710",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Directory Provider",
  "owner": "Administrator",
  "permissions": [],
+ "row_format": "Dynamic",
  "sort_field": "modified",
  "sort_order": "DESC",
- "states": [],
- "description": "One provider the clinic proposes for the public directory, with what would be published."
+ "states": []
 }

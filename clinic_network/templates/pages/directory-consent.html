@@ -10,13 +10,16 @@
 		{% if proposal.covered %}
 		<p class="directory-consent-status">{{ _("You are listed in the public directory with the text below. You consented on {0}.").format(consented_on)|e }}</p>
 		{% elif proposal.consent %}
-		<p class="directory-consent-status">{{ _("Your clinic changed your public name or specialty since you consented, so you are not listed. Read the new text and consent again if you agree.")|e }}</p>
+		<p class="directory-consent-status">{{ _("Your clinic changed your public name, specialty or profile since you consented, so you are not listed. Read the new text and consent again if you agree.")|e }}</p>
 		{% else %}
 		<p class="directory-consent-status">{{ _("Your clinic proposes to list you in the public directory. You are not listed unless you consent.")|e }}</p>
 		{% endif %}
+		{% if proposal.photo %}
+		<img class="directory-consent-photo" style="max-width: 200px" alt="{{ _('The photo your clinic proposes to publish')|e }}" src="/api/method/clinic_network.directory.proposal_photo?v={{ proposal.photo.content_hash[:12]|e }}">
+		{% endif %}
 		<div class="directory-consent-text" style="white-space: pre-wrap">{{ proposal.consent_text|e }}</div>
 		{% if not proposal.covered %}
-		<button class="btn btn-primary btn-sm" data-directory-action="give_consent">{{ _("I agree") }}</button>
+		<button class="btn btn-primary btn-sm" data-directory-action="give_consent" data-digest="{{ proposal.digest|e }}">{{ _("I agree") }}</button>
 		{% endif %}
 	{% else %}
 		<p>{{ _("Your clinic doesn't propose to list you in the public directory.") }}</p>
@@ -38,6 +41,8 @@ document.querySelectorAll("[data-directory-action]").forEach((button) => {
 		const response = await fetch("/api/method/clinic_network.directory." + button.dataset.directoryAction, {
 			method: "POST",
 			headers: { "X-Frappe-CSRF-Token": frappe.csrf_token, Accept: "application/json" },
+			// the digest of the text read: the consent is refused if the proposal changed since
+			body: new URLSearchParams(button.dataset.digest ? { digest: button.dataset.digest } : {}),
 		});
 		if (response.ok) {
 			window.location.reload();

@@ -1,7 +1,7 @@
 {
  "actions": [],
  "autoname": "field:company",
- "creation": "2026-11-29 00:00:00.000000",
+ "creation": "2026-11-29 00:00:00",
  "description": "What the clinic publishes in the platform's public directory. Nothing is public until \"Show in Directory\" is ticked; never put patient information here.",
  "doctype": "DocType",
  "engine": "InnoDB",
@@ -15,34 +15,40 @@
   "virtual",
   "languages",
   "booking_link",
+  "country",
+  "currency",
   "providers_section",
-  "providers"
+  "providers",
+  "session_types_section",
+  "session_types",
+  "licences_section",
+  "licences"
  ],
  "fields": [
   {
    "fieldname": "company",
    "fieldtype": "Link",
+   "in_standard_filter": 1,
    "label": "Clinic",
    "options": "Company",
    "read_only": 1,
-   "unique": 1,
    "set_only_once": 1,
-   "in_standard_filter": 1
+   "unique": 1
   },
   {
    "default": "0",
    "description": "Show this clinic in the public directory (only while the clinic is in Trial or Active). Only the clinic's own Clinic Admin can turn this on.",
    "fieldname": "listed",
    "fieldtype": "Check",
-   "label": "Show in Directory",
-   "in_list_view": 1
+   "in_list_view": 1,
+   "label": "Show in Directory"
   },
   {
    "fieldname": "display_name",
    "fieldtype": "Data",
+   "in_list_view": 1,
    "label": "Public Name",
-   "reqd": 1,
-   "in_list_view": 1
+   "reqd": 1
   },
   {
    "fieldname": "specialty",
@@ -80,20 +86,56 @@
    "options": "URL"
   },
   {
+   "description": "Propose providers here. A provider is shown only after they consent themselves, on their Directory consent page (/directory-consent).",
    "fieldname": "providers_section",
    "fieldtype": "Section Break",
-   "label": "Providers",
-   "description": "Propose providers here. A provider is shown only after they consent themselves, on their Directory consent page (/directory-consent)."
+   "label": "Providers"
   },
   {
    "fieldname": "providers",
    "fieldtype": "Table",
    "label": "Providers",
    "options": "Clinic Directory Provider"
+  },
+  {
+   "description": "Two-letter code, e.g. ZA",
+   "fieldname": "country",
+   "fieldtype": "Data",
+   "label": "Country"
+  },
+  {
+   "description": "The currency of the session prices",
+   "fieldname": "currency",
+   "fieldtype": "Link",
+   "label": "Currency",
+   "options": "Currency"
+  },
+  {
+   "fieldname": "session_types_section",
+   "fieldtype": "Section Break",
+   "label": "Session types"
+  },
+  {
+   "fieldname": "session_types",
+   "fieldtype": "Table",
+   "label": "Session types",
+   "options": "Clinic Directory Session Type"
+  },
+  {
+   "fieldname": "licences_section",
+   "fieldtype": "Section Break",
+   "label": "Licences"
+  },
+  {
+   "fieldname": "licences",
+   "fieldtype": "Table",
+   "label": "Licences",
+   "options": "Clinic Directory Licence"
   }
  ],
+ "link_display_mode": "Search",
  "links": [],
- "modified": "2026-11-29 12:00:00.000000",
+ "modified": "2026-12-05 21:58:56.694810",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Directory Listing",
@@ -101,24 +143,25 @@
  "owner": "Administrator",
  "permissions": [
   {
-   "role": "System Manager",
    "create": 1,
    "delete": 1,
-   "read": 1,
-   "write": 1,
-   "report": 1,
    "export": 1,
-   "print": 1
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "write": 1
   },
   {
-   "role": "Clinic Admin",
    "create": 1,
+   "print": 1,
    "read": 1,
-   "write": 1,
    "report": 1,
-   "print": 1
+   "role": "Clinic Admin",
+   "write": 1
   }
  ],
+ "row_format": "Dynamic",
  "sort_field": "modified",
  "sort_order": "DESC",
  "states": [],
