@@ -1,6 +1,6 @@
 {
  "charts": [],
- "content": "[{\"id\": \"cnadm1\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Data Subject Requests\", \"col\": 3}}, {\"id\": \"cnadm2\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Processing Records\", \"col\": 3}}, {\"id\": \"cnadm3\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Retention Rules\", \"col\": 3}}, {\"id\": \"cnadm4\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Breach Records\", \"col\": 3}}, {\"id\": \"cnadm5\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Data Exports\", \"col\": 3}}, {\"id\": \"b6ba3c3439\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Audit Log\", \"col\": 3}}, {\"id\": \"cnplt0\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Clinic Accounts\", \"col\": 3}}, {\"id\": \"cnplt1\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Signups\", \"col\": 3}}, {\"id\": \"cnplt2\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Domains\", \"col\": 3}}, {\"id\": \"cnplt3\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Domain Claims\", \"col\": 3}}, {\"id\": \"cnplt4\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Billing Profiles\", \"col\": 3}}]",
+ "content": "[{\"id\": \"cnadm1\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Data Subject Requests\", \"col\": 3}}, {\"id\": \"cnadm2\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Processing Records\", \"col\": 3}}, {\"id\": \"cnadm3\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Retention Rules\", \"col\": 3}}, {\"id\": \"cnadm4\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Breach Records\", \"col\": 3}}, {\"id\": \"cnadm5\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Data Exports\", \"col\": 3}}, {\"id\": \"b6ba3c3439\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Audit Log\", \"col\": 3}}, {\"id\": \"beb025b54d\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Failed messages\", \"col\": 3}}, {\"id\": \"cnplt0\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Clinic Accounts\", \"col\": 3}}, {\"id\": \"cnplt1\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Signups\", \"col\": 3}}, {\"id\": \"cnplt2\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Domains\", \"col\": 3}}, {\"id\": \"cnplt3\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Domain Claims\", \"col\": 3}}, {\"id\": \"cnplt4\", \"type\": \"shortcut\", \"data\": {\"shortcut_name\": \"Billing Profiles\", \"col\": 3}}]",
  "creation": "2026-12-03 22:16:20.553375",
  "custom_blocks": [],
  "docstatus": 0,
@@ -13,7 +13,7 @@
  "label": "Clinic Network",
  "link_type": "DocType",
  "links": [],
- "modified": "2026-12-04 06:55:48.304721",
+ "modified": "2026-12-05 23:55:42.621292",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Network",
@@ -115,6 +115,15 @@
    "doc_view": "List",
    "label": "Billing Profiles",
    "link_to": "Clinic Billing Profile",
+   "type": "DocType"
+  },
+  {
+   "color": "Red",
+   "doc_view": "List",
+   "format": "{} failed",
+   "label": "Failed messages",
+   "link_to": "Clinic Message Log",
+   "stats_filter": "[[\"Clinic Message Log\", \"status\", \"=\", \"Failed\", false]]",
    "type": "DocType"
   }
  ],

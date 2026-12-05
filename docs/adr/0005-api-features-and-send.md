@@ -1,10 +1,8 @@
 # ADR-005: Plan features and messaging in `clinic_network.api`
 
-- **Status**: Proposed, not implemented. Changing `clinic_network.api` is a person's decision
-  (workflow §7). If accepted:
-  - A1 (`034-solo-plans`) implements `has_feature`.
-  - A3 (`036-messaging`) implements `send`.
-  - Each updates the api contract and spec 3.7 in its own PR.
+- **Status**: Accepted (merged 2026-12-04, PR #54). `has_feature` is implemented in v1.1 (A1a,
+  `034-solo-plans`); `send` in v1.2 (A3a, `036-messaging`). Each updated the api contract and
+  spec 3.7 in its own PR.
 - **Date**: 2026-12-03, revised the same day after an independent review
   (`reviews/cn-pr54-adr-005-review.md`: H1–H3, M1–M6, L1–L3, nits)
 - **Context documents**:

@@ -1,4 +1,4 @@
-"""clinic_network.api v1.1: the only module other apps may import (contracts/api.md, ADR-002, ADR-005)."""
+"""clinic_network.api v1.2: the only module other apps may import (contracts/api.md, ADR-002, ADR-005)."""
 
 import sys
 from contextlib import contextmanager
@@ -25,6 +25,7 @@ __all__ = [
 	"registered_modules",
 	"same_clinic_has_permission",
 	"same_clinic_query",
+	"send",
 ]
 
 
@@ -63,6 +64,31 @@ def has_feature(company: str, feature: str) -> bool:
 	from clinic_network.billing import plans
 
 	return plans.has_feature(company, feature)
+
+
+def send(
+	company: str,
+	to: tuple[str, str],
+	purpose: str,
+	template: str,
+	context: dict,
+	*,
+	channel: str | None = None,
+	key: str | None = None,
+	reference: tuple[str, str] | None = None,
+) -> str:
+	"""Queue a message to a person of a clinic; returns the Clinic Message Log name (ADR-005 §1, §3-5;
+	v1.2). `to` and `reference` are (doctype, name) of the clinic; `purpose` is reminder, booking,
+	checkin or followup; `template` a registered template of that purpose whose variables are exactly
+	`context`'s keys; `channel` None, "whatsapp" or "email"; `key` makes the call idempotent per
+	clinic. Class `all` may name any clinic, a clinic member only their own; platform staff and
+	guests are refused (PermissionError). A message the clinic's lifecycle, plan, consent or channels
+	don't allow is logged Skipped with its reason; delivery failures never raise."""
+	from clinic_network import messaging
+
+	return messaging.send(
+		company, to, purpose, template, context, channel=channel, key=key, reference=reference
+	)
 
 
 def registered_modules(company: str) -> list[dict]:
