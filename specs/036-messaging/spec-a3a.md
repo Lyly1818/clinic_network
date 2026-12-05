@@ -51,7 +51,26 @@ without WhatsApp: frappe_whatsapp, the WhatsApp provider and the webhook are A3b
 5. **Stale logs.** An attempt is committed before the provider is called (contract §1). A log
    that has an attempt but no outcome an hour later is Failed with `no_outcome` (its message may
    have gone, so it is not retried, as with a timeout); a Queued log never attempted after ten
-   minutes (a lost job) is enqueued again.
+   minutes (a lost job) is enqueued again. A job that fails before any attempt (a hook raised, the
+   values can't be decrypted) is counted on the log (`job_errors`): the third makes it Failed
+   `job_error`, so a log is never queued every minute for ever. A template that can't be rendered
+   is Failed `template_error` before the attempt is recorded: it certainly wasn't sent.
+6. **Only a clinic's staff send** (review L6). ADR-005 §1 says "a clinic member"; `user_clinics`
+   also counts a portal client (Patient.user_id) as one. `send()` refuses a client: a client must
+   not choose the recipient or the link of a message the clinic sends. A clinical app sends for a
+   client through its own validated code inside `cross_clinic`. For a person (below).
+7. **An email subject is fixed text** (review M1). The contract has a subject with variables, but
+   Frappe's redaction after sending keeps the email's headers, so a value in a subject (a date,
+   the therapist's name) would stay in Email Queue. `render()` refuses a subject with a
+   placeholder.
+8. **No unsubscribe link** (review L7). Frappe's link would cover only the one log, so a client
+   who clicked it would still get the next reminder. Withdrawing consent from an email is for a
+   person (below).
+9. **The idempotency race under snapshot isolation** (review M3). The loser of a race reads the
+   winner's row with a lock, which returns it under REPEATABLE READ. With MariaDB 11.8's
+   `innodb_snapshot_isolation` on (its default, and the devbench's), that read raises Frappe's
+   `QueryDeadlockError` instead, which Frappe's job runner retries; a request gets the error. The
+   race is not tested with two connections.
 
 ## Data
 
@@ -59,8 +78,13 @@ without WhatsApp: frappe_whatsapp, the WhatsApp provider and the webhook are A3b
 a provider call is under way, so a second worker never sends the same log). The contract's `key`
 column is `idempotency_key`: `key` is a reserved word in MariaDB, and Frappe's `add_unique` doesn't
 quote it. Unique index on (`company`, `idempotency_key`); it is NULL when the caller passes no key,
-so keyless logs don't collide. Index on `provider_message_id`. Permissions: Clinic Admin and System Manager read; the controller
-refuses every insert and save that doesn't come from `messaging` (flag `clinic_messaging`).
+so keyless logs don't collide. Index on `provider_message_id`. Permissions: Clinic Admin and System
+Manager read; the controller refuses every insert and save that doesn't come from `messaging` (flag
+`clinic_messaging`). Clinic Admin may delete a final log (a GDPR erasure does so with the admin's
+own permissions); a Queued or in-flight log can't be deleted, so a message never goes out with no
+record, and an erasure keeps it until it is final. Deleting a final log frees its key. No rename.
+`values_encrypted` is at permission level 1, which no role has, so its ciphertext never leaves the
+server. `job_errors` counts delivery jobs that failed before an attempt.
 
 **Clinic Message Channel** (`global`): one record per channel, named by it, created on install and
 migrate. **Clinic Communication Channel** (child, `via_parent`): `channel` (Link Clinic Message
@@ -103,3 +127,11 @@ their count), beside Audit Log; the sidebar gets "Message Log" (clinic administr
   encrypted, for a short time so an admin can retry, or leave retries to the caller (a new key).
   A3a does the second.
 - **The workspace list** is a link to the Failed logs, not a dashboard; A7 may want more.
+- **Portal clients don't send** (difference 6): confirm the narrowing of ADR-005 §1, or amend the
+  ADR to say "a clinic's staff".
+- **Withdrawing consent from an email** (difference 8): an unsubscribe link that clears the
+  channel on the recipient, or calls a consent hook, so it holds for every later message.
+- **Snapshot isolation** (difference 9): production runs MariaDB with `innodb_snapshot_isolation`
+  off (as frappe_docker does) or callers retry a `QueryDeadlockError`.
+- **For A8** (review Info 6): `send_account(company=None)` accepts any address, with no rate limit;
+  A8 adds per-address and per-IP limits before a Guest sign-in calls it.

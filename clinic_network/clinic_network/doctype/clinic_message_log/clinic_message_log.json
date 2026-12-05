@@ -1,7 +1,6 @@
 {
  "actions": [],
  "allow_bulk_edit": 1,
- "allow_rename": 1,
  "autoname": "hash",
  "creation": "2026-12-05 23:44:46.689778",
  "doctype": "DocType",
@@ -25,6 +24,7 @@
   "error",
   "column_break_2",
   "attempts",
+  "job_errors",
   "in_flight",
   "next_attempt_at",
   "provider_message_id",
@@ -234,6 +234,7 @@
    "fieldtype": "Long Text",
    "hidden": 1,
    "label": "Values (encrypted)",
+   "permlevel": 1,
    "read_only": 1
   },
   {
@@ -249,6 +250,13 @@
    "fieldtype": "Data",
    "label": "Idempotency Key",
    "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "job_errors",
+   "fieldtype": "Int",
+   "label": "Job Errors",
+   "read_only": 1
   }
  ],
  "grid_page_length": 50,
@@ -256,7 +264,7 @@
  "index_web_pages_for_search": 1,
  "link_display_mode": "Search",
  "links": [],
- "modified": "2026-12-05 23:53:39.206534",
+ "modified": "2026-12-06 00:12:55.631707",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Message Log",

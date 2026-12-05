@@ -39,6 +39,7 @@ MAX_ATTEMPTS = len(RETRY_MINUTES) + 1
 VALUES_KEPT_HOURS = 72  # after Sent with no later status (contract §1)
 NO_OUTCOME_MINUTES = 60  # an attempt that never reported back
 LOST_JOB_MINUTES = 10  # a Queued log never attempted
+MAX_JOB_ERRORS = 3  # delivery jobs that failed before any attempt: then the log is Failed (review L1)
 CONSENT_HOOK = "clinic_messaging_consent"
 RECIPIENT_HOOK = "clinic_message_recipients"
 ADMIN_ROLE = "Clinic Admin"
@@ -98,6 +99,9 @@ def send_account(company: str | None, to: tuple[str, str], template: str, contex
 		# Delivered now, in the caller's transaction: the attempt commits it (contract §1).
 		with api.cross_clinic("messaging: account message"):
 			_attempt(doc, contact, values)
+		# The outcome is on record too, whatever the caller does next: a rollback mustn't leave the
+		# log in flight, later reported to the clinic's admins as a code that never went (review L5).
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 	return doc.name
 
 
@@ -105,12 +109,20 @@ def send_account(company: str | None, to: tuple[str, str], template: str, contex
 
 
 def _check_caller(company: str) -> None:
-	"""ADR-005 §1: class `all` any clinic; a clinic member only their own (in a request or in a job
-	they enqueued); platform staff, support accounts under a grant, Guests and `nobody`: refused."""
+	"""ADR-005 §1: class `all` any clinic; a clinic's staff only their own (in a request or in a job
+	they enqueued); platform staff, support accounts under a grant, Guests, `nobody` and a clinic's
+	portal clients (a client mustn't message other clients in the clinic's name; review L6): refused.
+	A clinical app sends for a client through its own validated code inside cross_clinic."""
 	kind, clinic = tenancy.access()
 	if kind == tenancy.ALL:
 		return
-	if kind == tenancy.CLINIC and company == clinic and clinic in tenancy.user_clinics(frappe.session.user):
+	user = frappe.session.user
+	if (
+		kind == tenancy.CLINIC
+		and company == clinic
+		and clinic in tenancy.user_clinics(user)
+		and frappe.db.exists("User Permission", {"user": user, "allow": "Company", "for_value": company})
+	):
 		return
 	frappe.throw(_("You can't send messages for this clinic."), frappe.PermissionError)
 
@@ -183,7 +195,10 @@ def _contact(company: str, to) -> dict:
 		paths = (frappe.get_hooks(RECIPIENT_HOOK) or {}).get(doctype)
 		if not paths:
 			raise ValueError(f"{doctype} isn't a recipient kind")
-		data = frappe.get_attr(paths[-1] if isinstance(paths, list) else paths)(name)
+		try:
+			data = frappe.get_attr(paths[-1] if isinstance(paths, list) else paths)(name)
+		except Exception:
+			data = None  # unknown or not the clinic's: the same refusal either way (review Info 4)
 		if data:
 			contact = {
 				"company": data.get("company"),
@@ -325,12 +340,13 @@ def _mark_skipped(doc, reason: str) -> None:
 	doc.status, doc.reason, doc.values_encrypted = SKIPPED, reason, None
 
 
-def _by_key(company: str, key: str):
+def _by_key(company: str, key: str, *, for_update: bool = False):
 	return frappe.db.get_value(
 		LOG,
 		{"company": company, "idempotency_key": key},
 		["name", "recipient_doctype", "recipient", "purpose", "template"],
 		as_dict=True,
+		for_update=for_update,
 	)
 
 
@@ -347,7 +363,9 @@ def _same(existing, to, purpose, template) -> str:
 
 def _insert(doc, *, key=None, to=None, purpose=None, template=None) -> str:
 	"""Insert as a platform write. Two calls racing on one key: the second hits the unique index and
-	gets the first one's log."""
+	gets the first one's log, read with a lock, so it sees the winner's committed row under REPEATABLE
+	READ (review M3). With MariaDB's snapshot isolation on, that read raises Frappe's
+	QueryDeadlockError instead, which a background job retries."""
 	doc.flags.clinic_messaging = True
 	with api.cross_clinic("messaging: record a message"):
 		frappe.db.savepoint("clinic_message_log")
@@ -357,14 +375,22 @@ def _insert(doc, *, key=None, to=None, purpose=None, template=None) -> str:
 			doc.insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
 		except frappe.UniqueValidationError, frappe.DuplicateEntryError:
 			frappe.db.rollback(save_point="clinic_message_log")
-			existing = key and _by_key(doc.company, key)
+			frappe.clear_last_message()  # Frappe's "must be unique" message
+			existing = key and _by_key(doc.company, key, for_update=True)
 			if not existing:
 				raise
 			return _same(existing, to, purpose, template)
 	return doc.name
 
 
+def _in_cross_clinic() -> None:
+	"""The `nosemgrep` writes below rely on their caller's cross_clinic block (review Info 2)."""
+	if not frappe.flags.get("cross_clinic"):
+		raise RuntimeError("A message log is written inside api.cross_clinic only")
+
+
 def _save(doc) -> None:
+	_in_cross_clinic()
 	doc.flags.clinic_messaging = True
 	# A platform write, inside the caller's cross_clinic block (see _insert).
 	doc.save(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
@@ -387,14 +413,38 @@ def deliver(log: str) -> None:
 	except Exception as error:
 		frappe.db.rollback()
 		frappe.log_error(title="Clinic message delivery", message=f"{log}: {type(error).__name__}")
+		_count_job_error(log)
 	finally:
 		frappe.set_user(previous)  # nosemgrep: frappe-setuser
 
 
+def _count_job_error(name: str) -> None:
+	"""A job that failed before any attempt (a hook raised, the values can't be decrypted) leaves the
+	log Queued, and run_due would queue it every minute: after MAX_JOB_ERRORS it is Failed (review L1).
+	A log in flight is tidy()'s."""
+	try:
+		with api.cross_clinic("messaging: count a failed delivery job"):
+			if not frappe.db.exists(LOG, name):
+				return
+			doc = frappe.get_doc(LOG, name, for_update=True)
+			if doc.status != QUEUED or doc.in_flight:
+				return
+			doc.job_errors = cint(doc.job_errors) + 1
+			if doc.job_errors >= MAX_JOB_ERRORS:
+				_final(doc, FAILED, "job_error")
+			else:
+				_save(doc)
+		# Its own outcome, after the failed job's rollback (contract §1: platform writes).
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+	except Exception as error:
+		frappe.db.rollback()
+		frappe.log_error(title="Clinic message delivery", message=f"{name}: {type(error).__name__}")
+
+
 def _deliver(name: str) -> None:
-	if not frappe.db.get_value(LOG, name, "name", for_update=True):
+	if not frappe.db.exists(LOG, name):
 		return
-	doc = frappe.get_doc(LOG, name)
+	doc = frappe.get_doc(LOG, name, for_update=True)  # one worker at a time (review Info 1)
 	if doc.status != QUEUED or doc.in_flight:
 		return
 	if doc.purpose == ACCOUNT:
@@ -418,14 +468,19 @@ def _deliver(name: str) -> None:
 def _attempt(doc, contact: dict, values: dict) -> None:
 	"""One provider call. The attempt is committed first (contract §1): a crash between the call
 	and its outcome stays visible (in_flight), and no second worker sends the same log."""
+	entry = templates.get(doc.template)
+	try:
+		# Rendered before the attempt is on record: a template that can't be rendered is certainly
+		# not sent, so it isn't reported as "may have gone" (review L2).
+		rendered = templates.render(entry, doc.language or templates.DEFAULT_LANGUAGE, values)
+	except Exception as error:
+		return _final(doc, FAILED, "template_error", error)
 	doc.attempts = cint(doc.attempts) + 1
 	doc.in_flight, doc.next_attempt_at = 1, None
 	_save(doc)
 	# The attempt is on record before the provider is called (contract §1): a crash leaves it
 	# visible, and the in_flight mark keeps another worker from sending the log again.
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit
-	entry = templates.get(doc.template)
-	rendered = templates.render(entry, doc.language or templates.DEFAULT_LANGUAGE, values)
 	try:
 		message_id = providers.get(doc.channel).deliver(doc, contact, rendered)
 	except providers.ProviderTimeout as error:
@@ -504,6 +559,7 @@ def clinic_admins(company: str) -> list[str]:
 
 
 def _notify_admins(doc) -> None:
+	_in_cross_clinic()
 	for user in clinic_admins(doc.company):
 		if tenancy.user_clinics(user) != {doc.company}:
 			continue  # staff of several clinics see no clinic's data
@@ -555,7 +611,8 @@ def run_due() -> None:
 		limit=500,
 	)
 	for name in dict.fromkeys(due + lost):
-		frappe.enqueue(DELIVER, log=name, queue="short")
+		# One waiting job per log, however long the backlog (review Info 3).
+		frappe.enqueue(DELIVER, log=name, queue="short", job_id=f"clinic-message::{name}", deduplicate=True)
 
 
 def tidy() -> None:

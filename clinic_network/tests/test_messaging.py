@@ -60,6 +60,10 @@ def consent_hook(to, channel, purpose):
 	return ANSWERS.get((channel, purpose))
 
 
+def missing_recipient(name):
+	frappe.throw("not found", frappe.DoesNotExistError)
+
+
 @contextmanager
 def consent(**answers):
 	"""Register `consent_hook` as the only clinic_messaging_consent hook, answering `answers`
@@ -112,7 +116,7 @@ class MessagingCase(IntegrationTestCase):
 	def setUp(self):
 		super().setUp()
 		commit = patch.object(frappe.db, "commit")
-		commit.start()
+		self.committed = commit.start()
 		self.addCleanup(commit.stop)
 		enqueue = patch("frappe.enqueue")
 		self.enqueued = enqueue.start()
@@ -280,6 +284,28 @@ class TestWhoMaySend(MessagingCase):
 				with self.assertRaises(frappe.PermissionError):
 					self.send()
 
+	def test_a_portal_client_is_refused(self):
+		"""Review L6: a client is a member of the clinic, but never sends in its name."""
+		client = make_user("messages-client-a@example.test", ["Patient"])
+		frappe.db.set_value("Patient", self.f.A.patient, "user_id", client)
+		tenancy.clear_membership_cache()
+		self.assertIn(self.A, tenancy.user_clinics(client))
+		with mock.use(), as_user(client), self.assertRaises(frappe.PermissionError):
+			self.send()
+
+	def test_a_recipient_hook_that_fails_is_a_refusal(self):
+		"""Review Info 4: an unknown name and another clinic's look the same."""
+		original = frappe.get_hooks
+
+		def hooks(hook=None, *args, **kwargs):
+			if hook == messaging.RECIPIENT_HOOK:
+				return {"Probe Client": [f"{__name__}.missing_recipient"]}
+			return original(hook, *args, **kwargs)
+
+		with mock.use(), patch("frappe.get_hooks", side_effect=hooks):
+			with self.assertRaises(frappe.PermissionError):
+				api.send(self.A, ("Probe Client", "nobody"), "reminder", "session_reminder_24h", CONTEXT)
+
 	def test_a_member_naming_another_clinic_is_refused(self):
 		with mock.use(), as_user(self.f.B.staff), self.assertRaises(frappe.PermissionError):
 			self.send()
@@ -328,13 +354,18 @@ class TestIdempotency(MessagingCase):
 			real = messaging._by_key
 			calls = []
 
-			def missed_once(company, key):
-				calls.append(key)
-				return None if len(calls) == 1 else real(company, key)
+			def missed_once(company, key, for_update=False):
+				calls.append(for_update)
+				return None if len(calls) == 1 else real(company, key, for_update=for_update)
 
+			frappe.local.message_log = []
 			with patch.object(messaging, "_by_key", side_effect=missed_once):
 				self.assertEqual(self.send(key="race"), first)
 		self.assertEqual(frappe.db.count(LOG, {"company": self.A}), 1)
+		# Review M3: the loser reads the winner's row with a lock (the latest committed row under
+		# REPEATABLE READ), and Frappe's "must be unique" message is dropped.
+		self.assertEqual(calls, [False, True])
+		self.assertEqual(frappe.local.message_log, [])
 
 	def test_a_failed_or_skipped_log_keeps_its_key(self):
 		with mock.use() as m, consent(whatsapp_reminder=True):
@@ -404,6 +435,40 @@ class TestDelivery(MessagingCase):
 			log = self.deliver(name)
 		self.assertEqual((log.status, log.error), ("Queued", "RuntimeError"))
 
+	def test_a_job_failing_before_any_attempt_ends_failed(self):
+		"""Review L1: not queued every minute forever."""
+		with mock.use() as m, consent(whatsapp_reminder=True):
+			name = self.send()
+			with (
+				patch.object(messaging, "_decide", side_effect=RuntimeError),
+				patch.object(frappe.db, "rollback"),
+			):
+				for errors in range(1, messaging.MAX_JOB_ERRORS):
+					log = self.deliver(name)
+					self.assertEqual((log.status, log.job_errors, log.attempts), ("Queued", errors, 0))
+				log = self.deliver(name)
+		self.assertEqual((log.status, log.reason, log.job_errors), ("Failed", "job_error", 3))
+		self.assertFalse(log.values_encrypted)
+		self.assertEqual(m["whatsapp"].sent, [])
+
+	def test_a_template_that_cant_be_rendered_is_failed_not_attempted(self):
+		"""Review L2: certainly not sent, so not reported as "may have gone"."""
+		with mock.use() as m, consent(whatsapp_reminder=True):
+			name = self.send()
+			with patch.object(templates, "render", side_effect=KeyError("x")):
+				log = self.deliver(name)
+		self.assertEqual(
+			(log.status, log.reason, log.attempts, log.in_flight), ("Failed", "template_error", 0, 0)
+		)
+		self.assertEqual(m["whatsapp"].sent, [])
+
+	def test_a_log_is_written_inside_cross_clinic_only(self):
+		"""Review Info 2: the writes' nosemgrep relies on it."""
+		with mock.use():
+			doc = self.log(self.send())
+		with self.assertRaises(RuntimeError):
+			messaging._save(doc)
+
 	def test_a_timeout_is_not_retried(self):
 		with mock.use() as m, consent(whatsapp_reminder=True, email_reminder=True):
 			name = self.send()
@@ -466,6 +531,10 @@ class TestDelivery(MessagingCase):
 		self.enqueued.reset_mock()
 		messaging.run_due()
 		queued = set(self.deliveries())
+		for call in self.enqueued.call_args_list:  # review Info 3: one waiting job per log
+			if call.args[:1] == (messaging.DELIVER,):
+				self.assertEqual(call.kwargs["job_id"], f"clinic-message::{call.kwargs['log']}")
+				self.assertTrue(call.kwargs["deduplicate"])
 		self.assertEqual(
 			{n: n in queued for n in (due, later, lost, fresh)},
 			{due: True, later: False, lost: True, fresh: False},
@@ -571,8 +640,17 @@ class TestTemplates(IntegrationTestCase):
 		for t in templates.TEMPLATES.values():
 			for language, text in t.text.items():
 				with self.subTest(template=t.name, language=language):
-					used = set(templates.PLACEHOLDER.findall(text + t.subject[language]))
-					self.assertEqual(used, set(t.variables))
+					self.assertEqual(set(templates.PLACEHOLDER.findall(text)), set(t.variables))
+
+	def test_a_subject_is_fixed_text(self):
+		"""Review M1: Frappe's redaction keeps the headers, so a value in a subject would stay."""
+		for t in templates.TEMPLATES.values():
+			for language, subject in t.subject.items():
+				with self.subTest(template=t.name, language=language):
+					self.assertIsNone(templates.PLACEHOLDER.search(subject))
+		with self.assertRaises(ValueError):
+			bad = templates.Template("bad", "reminder", ("a",), {"en": "Hi {{ a }}"}, {"en": "{{ a }}"})
+			templates.render(bad, "en", {"a": "x"})
 
 	def test_values_are_data_never_template_code(self):
 		t = templates.get("session_reminder_1h")
@@ -601,14 +679,63 @@ class TestNoContent(MessagingCase):
 		self.assertNotIn(MARKER, json.dumps(frappe.db.get_value(LOG, name, "*", as_dict=True), default=str))
 
 	def test_the_email_provider_redacts_what_it_sent(self):
+		"""Every value has its own marker (review M1: the subject survives redaction)."""
+		markers = {k: f"{MARKER}-{k}" for k in CONTEXT}
 		with consent(email_reminder=True):
-			name = self.send(channel="email")
+			name = self.send(channel="email", context=markers)
 			log = self.deliver(name)
 		self.assertEqual(log.status, "Sent")
 		self.assertFalse(log.values_encrypted)  # email: Sent is final
 		queue = frappe.get_doc("Email Queue", log.provider_message_id)
 		self.assertEqual((queue.reference_doctype, queue.reference_name), (LOG, name))
+		self.assertEqual(queue.status, "Sent")
 		self.assertNotIn(MARKER, queue.message)
+		self.assertFalse(queue.add_unsubscribe_link)  # review L7: it would cover this log only
+
+	def test_an_email_the_queue_didnt_send_isnt_sent(self):
+		"""Review M2: a suspended queue, muted emails or a held row."""
+		frappe.db.set_default("suspend_email_queue", 1)
+		self.addCleanup(frappe.db.set_default, "suspend_email_queue", 0)
+		with consent(email_reminder=True):
+			name = self.send(channel="email")
+			log = self.deliver(name)
+		self.assertEqual(
+			(log.status, log.attempts, log.error), ("Queued", 1, "not_sent the email queue didn't send it")
+		)
+		self.assertTrue(log.values_encrypted)  # kept for the retry
+		queue = frappe.get_all("Email Queue", filters={"reference_name": name}, fields=["status", "message"])
+		self.assertEqual([q.status for q in queue], ["Error"])  # Frappe never sends it behind the log's back
+		self.assertNotIn(MARKER, queue[0].message)
+
+	def test_an_email_a_hook_held_is_failed(self):
+		from frappe.email.doctype.email_queue.email_queue import EmailQueue
+
+		def held(queue, *args, **kwargs):
+			frappe.db.set_value("Email Queue", queue.name, "status", "Error")
+
+		with consent(email_reminder=True), patch.object(EmailQueue, "send", held):
+			name = self.send(channel="email")
+			log = self.deliver(name)
+		self.assertEqual(
+			(log.status, log.reason, log.error), ("Failed", "provider_error", "held the email was held")
+		)
+		queue = frappe.get_all("Email Queue", filters={"reference_name": name}, pluck="message")
+		self.assertNotIn(MARKER, queue[0])
+
+	def test_an_smtp_timeout_after_data_is_not_retried(self):
+		"""Review M4: smtplib reports it as a lost connection; the server may have taken the mail."""
+		from frappe.email.doctype.email_queue.email_queue import EmailQueue
+
+		def timed_out(*args, **kwargs):
+			try:
+				raise TimeoutError("timed out")
+			except TimeoutError:
+				raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed: timed out")
+
+		with consent(email_reminder=True), patch.object(EmailQueue, "send", side_effect=timed_out):
+			name = self.send(channel="email")
+			log = self.deliver(name)
+		self.assertEqual((log.status, log.reason, log.attempts), ("Failed", "provider_timeout", 1))
 
 	def test_a_failed_email_is_closed_and_redacted(self):
 		from frappe.email.doctype.email_queue.email_queue import EmailQueue
@@ -625,7 +752,7 @@ class TestNoContent(MessagingCase):
 	def test_a_crashing_job_logs_only_the_log_name_and_class(self):
 		with mock.use(), consent(whatsapp_reminder=True):
 			name = self.send()
-			with patch.object(templates, "render", side_effect=RuntimeError(MARKER)):
+			with patch.object(messaging, "_decide", side_effect=RuntimeError(MARKER)):
 				with patch.object(frappe.db, "rollback"):
 					messaging.deliver(name)
 		errors = frappe.get_all("Error Log", filters={"method": "Clinic message delivery"}, pluck="error")
@@ -646,6 +773,27 @@ class TestIsolation(MessagingCase):
 			self.assertEqual(frappe.get_list(LOG, filters={"name": name}, pluck="name"), [])
 		with as_user(self.admin_a):
 			self.assertEqual(frappe.get_list(LOG, filters={"name": name}, pluck="name"), [name])
+
+	def test_only_a_final_log_may_be_deleted(self):
+		"""Review L3: a message still being delivered could go out with no record."""
+		with mock.use() as m, consent(whatsapp_reminder=True):
+			queued, failed = self.send(), self.send(channel="whatsapp")
+			m["whatsapp"].outcomes = ["permanent"]
+			self.deliver(failed)
+		with as_user(self.admin_a):
+			with self.assertRaises(frappe.ValidationError):
+				frappe.delete_doc(LOG, queued)
+			frappe.delete_doc(LOG, failed)
+		self.assertTrue(frappe.db.exists(LOG, queued))
+		self.assertFalse(frappe.db.exists(LOG, failed))
+		self.assertFalse(frappe.get_meta(LOG).allow_rename)
+
+	def test_the_ciphertext_never_leaves_the_server(self):
+		"""Review Info 5: no role has its permission level."""
+		self.assertEqual(frappe.get_meta(LOG).get_field("values_encrypted").permlevel, 1)
+		for user in (self.admin_a, self.f.A.staff):
+			with self.subTest(user=user):
+				self.assertNotIn(1, frappe.get_meta(LOG).get_permlevel_access("read", user=user))
 
 	def test_nobody_writes_a_log_through_the_desk(self):
 		with mock.use(), consent(whatsapp_reminder=True):
@@ -713,6 +861,16 @@ class TestSendAccount(MessagingCase):
 					self.assertEqual(self.log(name).status, expected)
 		finally:
 			put_in(self.A, "Active")
+
+	def test_the_outcome_is_committed(self):
+		"""Review L5: a caller's later rollback mustn't leave the log in flight."""
+		with self.registered(), mock.use():
+			self.committed.reset_mock()
+			name = messaging.send_account(
+				self.A, ("Patient", self.f.A.patient), "test_sign_in_code", {"code": "1"}
+			)
+		self.assertEqual(self.log(name).status, "Sent")
+		self.assertGreaterEqual(self.committed.call_count, 2)  # the attempt, then the outcome
 
 	def test_a_job_never_delivers_an_account_log(self):
 		with self.registered(), mock.use() as m:

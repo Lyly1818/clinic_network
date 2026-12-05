@@ -10,12 +10,18 @@ class ClinicMessageLog(Document):
 	"""One message to a person of a clinic (ADR-005 §3-4; specs/036-messaging, contract §1). A
 	`direct` clinic record. Only `clinic_network.messaging` writes it (send, delivery, the webhook),
 	as class `all`: every other insert or save is refused, whoever makes it (Clinic Admin, System
-	Manager, Administrator, REST, Desk, data import). A Clinic Admin may delete their clinic's logs,
-	as a GDPR erasure does with the admin's own permissions."""
+	Manager, Administrator, REST, Desk, data import). A Clinic Admin may delete their clinic's final
+	logs, as a GDPR erasure does with the admin's own permissions; a message still being delivered
+	can't be deleted, or it could go out with no record (review L3). Deleting a final log frees its
+	key: a caller sending with that key again sends again."""
 
 	def validate(self):
 		if not self.flags.get("clinic_messaging"):
 			frappe.throw(_("Message logs are written by the platform only."), frappe.PermissionError)
+
+	def on_trash(self):
+		if self.status == "Queued" or self.in_flight:
+			frappe.throw(_("A message that is still being delivered can't be deleted."))
 
 
 def on_doctype_update():

@@ -4,7 +4,12 @@ Sends inside the delivery job, so Sent means the mail server accepted it (Frappe
 send only after the commit). The Email Queue row is redacted once sent, and on a failure it is
 closed (status Error) and redacted too: retries are the log's own, so Frappe's queue must never
 send it again. Sent from the platform's default outgoing address, with the clinic's name as the
-display name.
+display name, and with no unsubscribe link: Frappe's would cover this one log only, not the client's
+consent (review L7).
+
+Sent means Frappe's queue row says Sent: `queue.send()` returns quietly when the queue is suspended,
+emails are muted, or a hook held the row (review M2). A timeout, even one smtplib reports as a lost
+connection, is a ProviderTimeout: the server may have taken the message (review M4).
 """
 
 import smtplib
@@ -13,7 +18,12 @@ from email.utils import formataddr
 import frappe
 from frappe.utils import validate_email_address
 
-from clinic_network.messaging.providers import PermanentError, ProviderTimeout, TemporaryError
+from clinic_network.messaging.providers import (
+	DeliveryError,
+	PermanentError,
+	ProviderTimeout,
+	TemporaryError,
+)
 
 LOG = "Clinic Message Log"
 
@@ -35,13 +45,22 @@ class EmailProvider:
 				reference_doctype=LOG,
 				reference_name=log.name,
 				redact_message_after_send=True,
+				add_unsubscribe_link=0,
 				now=False,
 			)
 			if not queue:
 				raise PermanentError("no_recipient", "the address was refused")
 			queue.send()
-		except PermanentError:
-			raise
+			status = frappe.db.get_value("Email Queue", queue.name, "status")
+			if status == "Error":
+				raise PermanentError("held", "the email was held")
+			if status != "Sent":
+				raise TemporaryError("not_sent", "the email queue didn't send it")
+		except DeliveryError as error:
+			if queue:
+				_close(queue)
+			frappe.clear_messages()
+			raise error from None
 		except Exception as error:
 			if queue:
 				_close(queue)
@@ -65,8 +84,19 @@ def _close(queue) -> None:
 	queue.redact_message()
 
 
+def _timed_out(error: BaseException | None) -> bool:
+	"""A timeout anywhere in the chain: smtplib turns one during DATA into SMTPServerDisconnected."""
+	seen = set()
+	while error is not None and id(error) not in seen:
+		if isinstance(error, TimeoutError):  # socket.timeout too
+			return True
+		seen.add(id(error))
+		error = error.__cause__ or error.__context__
+	return False
+
+
 def _classified(error: Exception):
-	if isinstance(error, TimeoutError):  # socket.timeout too
+	if _timed_out(error):
 		return ProviderTimeout("timeout", type(error).__name__)
 	if isinstance(error, smtplib.SMTPRecipientsRefused):
 		return PermanentError("recipient_refused", "SMTP")
