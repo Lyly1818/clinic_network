@@ -6,6 +6,7 @@ clinic_scope = {
 		"Clinic Billing Profile",
 		"Clinic Billing Event",
 		"Clinic Billing Charge Attempt",  # specs/043
+		"Clinic Billing Dispute",  # specs/044
 	]
 }
 

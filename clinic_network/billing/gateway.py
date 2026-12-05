@@ -20,6 +20,11 @@ import frappe
 PAYMENT_SUCCEEDED = "payment.succeeded"
 PAYMENT_FAILED = "payment.failed"
 PAYMENT_METHOD_ATTACHED = "payment_method.attached"
+# A customer disputed a charge (specs/044): recorded, and platform billing told; nothing else.
+DISPUTE_OPENED = "dispute.opened"
+DISPUTE_REMINDER = "dispute.reminder"
+DISPUTE_RESOLVED = "dispute.resolved"
+DISPUTE_TYPES = (DISPUTE_OPENED, DISPUTE_REMINDER, DISPUTE_RESOLVED)
 
 SECRET_KEY = "clinic_billing_webhook_secret"  # site config
 ALLOW_TEST_KEY = "clinic_billing_allow_test_gateway"  # site config, staging only
@@ -67,6 +72,13 @@ class GatewayEvent:
 	payment_method: str | None = field(default=None, repr=False)  # a secret: never in a repr
 	payment_method_label: str | None = None
 	refund_payment: str | None = None  # a gateway payment to give back (a card check)
+	# dispute.*: the gateway's dispute, its status and resolution as the gateway words them, and
+	# when it must be answered (unix time)
+	dispute: str | None = None
+	dispute_status: str | None = None
+	dispute_resolution: str | None = None
+	dispute_category: str | None = None
+	respond_by: int | None = None
 
 
 @dataclass(frozen=True)
