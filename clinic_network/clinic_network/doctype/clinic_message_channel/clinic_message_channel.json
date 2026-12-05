@@ -24,7 +24,7 @@
  "index_web_pages_for_search": 1,
  "link_display_mode": "Search",
  "links": [],
- "modified": "2026-12-05 23:57:05.286962",
+ "modified": "2026-12-06 00:04:14.650604",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Message Channel",
@@ -37,7 +37,6 @@
    "select": 1
   },
   {
-   "read": 1,
    "role": "Desk User",
    "select": 1
   }

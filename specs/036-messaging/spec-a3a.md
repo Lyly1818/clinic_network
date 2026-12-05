@@ -65,10 +65,12 @@ refuses every insert and save that doesn't come from `messaging` (flag `clinic_m
 **Clinic Message Channel** (`global`): one record per channel, named by it, created on install and
 migrate. **Clinic Communication Channel** (child, `via_parent`): `channel` (Link Clinic Message
 Channel). **Patient.communication_channels**: Custom Field, Table MultiSelect of it. Desk users
-may read the channel records (to pick them on the Patient form).
+may select the channel records (to pick them on the Patient form) but not read them, so the
+sidebar's "Message Channels" entry shows to System Managers only.
 
 The Clinic Network workspace gets a "Failed messages" shortcut (the clinic's Failed logs, with
-their count), beside Audit Log.
+their count), beside Audit Log; the sidebar gets "Message Log" (clinic administration) and
+"Message Channels" (platform settings).
 
 ## Acceptance (contract §7, the parts in A3a)
 
