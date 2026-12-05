@@ -4,15 +4,16 @@ An adapter creates gateway customers, hands out the hosted page where a clinic a
 charges, and verifies and parses webhooks. Charges are asynchronous: their outcome arrives only by
 webhook. Secrets are read from site config, never from the database or the repository.
 
-Only `TestGateway` ships: a Stripe-like double for tests and staging that makes no network call.
-A real provider is a subclass added to GATEWAYS by a person (specs/004-billing "Decisions for you").
+`TestGateway` is a Stripe-like double for tests and staging that makes no network call. Paystack
+(`billing/paystack.py`, A1d: specs/034-solo-plans/a1d-paystack.md) is the first real provider.
+Each adapter names the header its webhooks are signed in, so one endpoint serves them all.
 """
 
 import hashlib
 import hmac
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import frappe
 
@@ -34,6 +35,11 @@ class WebhookRejected(frappe.AuthenticationError):
 		super().__init__("Webhook rejected")
 
 
+class GatewayError(frappe.ValidationError):
+	"""A payment provider refused or couldn't be reached. Its message is for the Error Log; a
+	clinic admin sees a generic one."""
+
+
 def test_gateway_allowed() -> bool:
 	"""The Test gateway runs only on developer sites, in tests, or where a site's config says it's
 	staging (`clinic_billing_allow_test_gateway`)."""
@@ -51,23 +57,50 @@ class GatewayEvent:
 	amount: int | None = None  # minor units
 	currency: str | None = None
 	reason: str | None = None
+	# payment_method.attached: what the gateway needs to charge the method later (a secret, stored
+	# encrypted), and how a person recognises it ("visa 4081").
+	payment_method: str | None = field(default=None, repr=False)  # a secret: never in a repr
+	payment_method_label: str | None = None
+	refund_payment: str | None = None  # a gateway payment to give back (a card check)
+
+
+@dataclass(frozen=True)
+class Charge:
+	"""A charge started: the gateway payment id, and the outcome when the gateway already knows it
+	(applied like the webhook it stands for, with the same event id)."""
+
+	payment: str
+	event: GatewayEvent | None = None
 
 
 class Gateway:
 	"""The interface every payment provider implements."""
 
 	name = ""
+	HEADER = ""  # the header its webhooks are signed in
+	needs_payment_method = False  # True: charge only with a stored payment method
 
 	def create_customer(self, *, reference: str, name: str, email: str | None, idempotency_key: str) -> str:
 		raise NotImplementedError
 
-	def payment_method_url(self, *, customer: str, return_url: str) -> str:
+	def payment_method_url(self, *, customer: str, return_url: str, currency: str | None = None) -> str:
 		raise NotImplementedError
 
 	def charge(
-		self, *, customer: str, amount: int, currency: str, reference: str, idempotency_key: str
-	) -> str:
-		"""Start collecting `amount` (minor units). Returns the gateway payment id."""
+		self,
+		*,
+		customer: str,
+		amount: int,
+		currency: str,
+		reference: str,
+		idempotency_key: str,
+		payment_method_secret: str | None = None,
+	) -> Charge:
+		"""Start collecting `amount` (minor units). `payment_method_secret`: the stored method (a
+		secret; Frappe masks variables named *secret* in a traceback, so keep the name)."""
+		raise NotImplementedError
+
+	def refund(self, *, payment: str, idempotency_key: str) -> None:
 		raise NotImplementedError
 
 	def parse_webhook(self, body: bytes, headers) -> GatewayEvent:
@@ -90,6 +123,7 @@ class TestGateway(Gateway):
 	HEADER = "Clinic-Billing-Signature"
 	customers: dict[str, dict] = {}  # noqa: RUF012  (shared in-memory state, like a remote account)
 	charges: list[dict] = []  # noqa: RUF012
+	refunds: list[dict] = []  # noqa: RUF012
 
 	def __init__(self, tolerance: int = DEFAULT_TOLERANCE):
 		self.tolerance = tolerance
@@ -98,21 +132,29 @@ class TestGateway(Gateway):
 	def reset(cls):
 		cls.customers.clear()
 		cls.charges.clear()
+		cls.refunds.clear()
 
 	def create_customer(self, *, reference: str, name: str, email: str | None, idempotency_key: str) -> str:
 		customer = "cus_" + hashlib.sha256(reference.encode()).hexdigest()[:16]
 		self.customers.setdefault(customer, {"reference": reference, "name": name, "email": email})
 		return customer
 
-	def payment_method_url(self, *, customer: str, return_url: str) -> str:
+	def payment_method_url(self, *, customer: str, return_url: str, currency: str | None = None) -> str:
 		return f"https://gateway.test/setup/{customer}"
 
 	def charge(
-		self, *, customer: str, amount: int, currency: str, reference: str, idempotency_key: str
-	) -> str:
+		self,
+		*,
+		customer: str,
+		amount: int,
+		currency: str,
+		reference: str,
+		idempotency_key: str,
+		payment_method_secret: str | None = None,
+	) -> Charge:
 		for charge in self.charges:
 			if charge["idempotency_key"] == idempotency_key:
-				return charge["payment"]  # the gateway returns the first charge for a repeated key
+				return Charge(charge["payment"])  # the gateway returns the first charge for a repeated key
 		payment = "pay_" + hashlib.sha256(idempotency_key.encode()).hexdigest()[:16]
 		self.charges.append(
 			{
@@ -124,7 +166,10 @@ class TestGateway(Gateway):
 				"idempotency_key": idempotency_key,
 			}
 		)
-		return payment
+		return Charge(payment)
+
+	def refund(self, *, payment: str, idempotency_key: str) -> None:
+		self.refunds.append({"payment": payment, "idempotency_key": idempotency_key})
 
 	# --- webhooks ------------------------------------------------------------------------------
 
@@ -205,7 +250,12 @@ def _text(value) -> str | None:
 	return None if value in (None, "") else str(value)
 
 
-GATEWAYS = {TestGateway.name: TestGateway}
+GATEWAYS: dict[str, type[Gateway]] = {TestGateway.name: TestGateway}
+
+
+def register(adapter: type[Gateway]) -> type[Gateway]:
+	GATEWAYS[adapter.name] = adapter
+	return adapter
 
 
 def get(name: str | None = None, tolerance: int | None = None) -> Gateway:
@@ -213,3 +263,12 @@ def get(name: str | None = None, tolerance: int | None = None) -> Gateway:
 	if name not in GATEWAYS:
 		frappe.throw(f"Unknown payment gateway {name!r}")
 	return GATEWAYS[name](tolerance=tolerance or DEFAULT_TOLERANCE)
+
+
+def for_webhook(headers, names, tolerance: int | None = None) -> Gateway:
+	"""The adapter, among the gateways the settings use (`names`), whose signature header the
+	webhook carries. None or more than one: rejected, with the one generic answer."""
+	found = [n for n in sorted(names) if n in GATEWAYS and (headers or {}).get(GATEWAYS[n].HEADER)]
+	if len(found) != 1:
+		raise WebhookRejected
+	return get(found[0], tolerance)

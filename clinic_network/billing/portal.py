@@ -43,7 +43,7 @@ def overview() -> dict:
 		frappe.db.get_value(
 			billing.PROFILE,
 			company,
-			["customer", "payment_method_on_file", "last_payment_status"],
+			["customer", "payment_method_on_file", "payment_method_label", "last_payment_status"],
 			as_dict=True,
 		)
 		or frappe._dict()
@@ -71,6 +71,7 @@ def overview() -> dict:
 		"status": lifecycle.status_of(company),
 		"deadlines": lifecycle.deadlines(company),
 		"payment_method_on_file": bool(profile.payment_method_on_file),
+		"payment_method_label": profile.payment_method_label or None,
 		"last_payment_status": profile.last_payment_status or None,
 		"invoices": invoices,
 	}
@@ -79,13 +80,22 @@ def overview() -> dict:
 @frappe.whitelist(methods=["POST"])
 def payment_method_url() -> str:
 	company = _clinic_for_admin()
-	profile = frappe.db.get_value(billing.PROFILE, company, ["gateway", "gateway_customer"], as_dict=True)
+	profile = frappe.db.get_value(
+		billing.PROFILE, company, ["gateway", "gateway_customer", "customer"], as_dict=True
+	)
 	if not profile or not profile.gateway_customer:
 		frappe.throw(_("Billing for this clinic is still being set up. Please try again later."))
 	adapter = billing.gateways.get(profile.gateway)
-	return adapter.payment_method_url(
-		customer=profile.gateway_customer, return_url=get_url("/app/clinic-billing")
-	)
+	try:
+		return adapter.payment_method_url(
+			customer=profile.gateway_customer,
+			return_url=get_url("/app/clinic-billing"),
+			currency=frappe.db.get_value("Customer", profile.customer, "default_currency"),
+		)
+	except billing.gateways.GatewayError:
+		# The provider's own message is for a person (Error Log), not for the clinic.
+		frappe.log_error(title=_("Clinic billing: the card page couldn't be opened"), defer_insert=True)
+		frappe.throw(_("The payment provider couldn't be reached. Please try again later."))
 
 
 @frappe.whitelist(methods=["GET"])

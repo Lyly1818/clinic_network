@@ -16,7 +16,9 @@ from frappe.utils import cint, flt, getdate, now_datetime, today
 
 from clinic_network import api, lifecycle, tenancy, transaction
 from clinic_network.billing import gateway as gateways
-from clinic_network.billing import plans
+
+# paystack is imported for its side effect: it registers the Paystack gateway in gateway.GATEWAYS.
+from clinic_network.billing import paystack, plans
 from clinic_network.billing.gateway import PAYMENT_FAILED, PAYMENT_METHOD_ATTACHED, PAYMENT_SUCCEEDED
 from clinic_network.transaction import TransactionLost
 
@@ -267,7 +269,10 @@ def setup_clinic(company: str) -> None:
 		if account.customer != customer:
 			frappe.db.set_value("Clinic Account", company, "customer", customer, update_modified=False)
 		if profile.customer != customer or not profile.gateway:
-			profile.customer, profile.gateway = customer, profile.gateway or s.gateway
+			# A new clinic's gateway is its plan row's (data model, L10); an existing profile keeps its own.
+			row = plans.row(account.plan_code, s)
+			profile.customer = customer
+			profile.gateway = profile.gateway or (row.gateway if row else None) or s.gateway
 			profile.save()
 		if not _running(profile.subscription):
 			# None yet, lost, or cancelled (a reactivated clinic): a new one from today.
@@ -376,12 +381,26 @@ def ensure_gateway_customer(company: str) -> None:
 			"Clinic Account", company, ["clinic_name", "primary_contact"], as_dict=True
 		)
 		adapter = gateways.get(profile.gateway or settings().gateway)
-		profile.gateway_customer = adapter.create_customer(
+		customer = adapter.create_customer(
 			reference=company,
 			name=(account or {}).get("clinic_name") or company,
 			email=(account or {}).get("primary_contact"),
 			idempotency_key=f"customer:{company}",
 		)
+		# A gateway may key its customers by email (Paystack does): two clinics with one contact
+		# would share a gateway customer, and so each other's payments. A person sorts it out.
+		holder = frappe.db.get_value(
+			PROFILE, {"gateway": profile.gateway, "gateway_customer": customer, "name": ["!=", company]}
+		)
+		if holder:
+			frappe.log_error(
+				title=_("Clinic billing: a gateway customer is already another clinic's"),
+				message=_("{0}'s gateway customer is {1}'s ({2}). Give {0} its own billing email.").format(
+					company, holder, customer
+				),
+			)
+			return
+		profile.gateway_customer = customer
 		profile.save()
 		_queue_unpaid(profile)
 
@@ -529,7 +548,7 @@ def _daily_step(company: str, fn, *args, **kwargs) -> None:
 
 
 def _commit() -> None:
-	"""Scheduler only (daily); tests replace it."""
+	"""Background jobs only (daily; a charge's answer); tests replace it."""
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 
@@ -594,22 +613,27 @@ def minor_units(amount) -> int:
 
 def charge_invoice(invoice: str) -> str | None:
 	"""Background job: ask the gateway to collect an unpaid platform invoice. The outcome arrives
-	by webhook. One charge per attempt: a new attempt starts only after a failure was recorded."""
+	by webhook, or with the gateway's answer (applied as that webhook, same event id). One charge per
+	attempt: a new attempt starts only after a failure was recorded."""
 	with _system(_("billing: charge a platform invoice")):
 		inv = frappe.db.get_value("Sales Invoice", invoice, INVOICE_FIELDS, as_dict=True)
 		if not inv or inv.docstatus != 1 or inv.company != settings().platform_company:
 			return None
 		if flt(inv.outstanding_amount) <= 0:
 			return None
-		profile = frappe.db.get_value(
-			PROFILE, {"customer": inv.customer}, ["company", "gateway", "gateway_customer"], as_dict=True
-		)
+		name = frappe.db.get_value(PROFILE, {"customer": inv.customer}, "name")
+		profile = frappe.get_doc(PROFILE, name) if name else None
 		if not profile or not profile.gateway_customer:
 			return None  # ensure_gateway_customer queues the unpaid invoices once the customer exists
 		if not billed(profile.company):
 			return None  # cancelled, archived or on a free plan: never charged automatically
 		if _of_cancelled_subscription(inv):
 			return None  # a cancelled Subscription's old debt: a person decides
+		adapter = gateways.get(profile.gateway)
+		# "secret" in the name: Frappe masks the variable in a traceback (developer mode)
+		card_secret = profile.get_password("gateway_payment_method", raise_exception=False) or None
+		if adapter.needs_payment_method and not card_secret:
+			return None  # a card is added first; that queues the unpaid invoices again
 		# One attempt per distinct failed gateway payment: a second failure event for the same
 		# charge doesn't open a new attempt (that would charge twice).
 		failed = frappe.get_all(
@@ -623,13 +647,63 @@ def charge_invoice(invoice: str) -> str | None:
 			pluck="payment",
 		)
 		attempt = len(set(failed))
-		return gateways.get(profile.gateway).charge(
+		result = adapter.charge(
 			customer=profile.gateway_customer,
 			amount=minor_units(inv.outstanding_amount),
 			currency=inv.currency,
 			reference=inv.name,
 			idempotency_key=f"invoice:{inv.name}:attempt-{attempt}",
+			payment_method_secret=card_secret,
 		)
+	if result.event:
+		_apply_answer(result.event, adapter.name, inv.name)
+	return result.payment
+
+
+def _apply_answer(event: gateways.GatewayEvent, gateway: str, invoice: str) -> str:
+	"""Apply the gateway's answer to a charge as its webhook would be applied. The card was charged
+	(or declined) already, and a decline may have no webhook, so the answer must not be lost:
+
+	- commit first: the job has only read so far, and its snapshot predates the gateway call (up
+	  to its timeout); a fresh transaction sees what concurrent webhooks and jobs committed since;
+	- restart it when the database asks to, as the webhook endpoint does;
+	- if it still fails, an Error Log tells a person which invoice and gateway payment to check."""
+	from clinic_network.billing import webhook
+
+	_commit()
+	for attempt in range(1, webhook.ATTEMPTS + 1):
+		try:
+			return apply_event(event, gateway)
+		except Exception as e:
+			if attempt < webhook.ATTEMPTS and webhook.retryable(e):
+				frappe.db.rollback()
+				continue
+			frappe.db.rollback()
+			frappe.log_error(
+				title=_("Clinic billing: a charge's answer needs a person"),
+				message=_("Invoice {0}, {1} payment {2}: {3} not applied. Check it in the gateway.").format(
+					invoice, gateway, event.payment, event.type
+				),
+				reference_doctype="Sales Invoice",
+				reference_name=invoice,
+				defer_insert=True,  # kept when the job's transaction is rolled back
+			)
+			raise
+
+
+def refund_setup_charge(gateway: str, payment: str) -> None:
+	"""Background job: give back a card check (a gateway's charge made only to save a card). A
+	refusal is left to a person (Error Log): the clinic's card holder is owed the amount."""
+	with _system(_("billing: refund a card check")):
+		try:
+			gateways.get(gateway).refund(payment=payment, idempotency_key=f"refund:{gateway}:{payment}")
+		except gateways.GatewayError:
+			frappe.log_error(
+				title=_("Clinic billing: refund a card check by hand"),
+				message=_("{0} payment {1} was taken only to save a card and wasn't refunded.").format(
+					gateway, payment
+				),
+			)
 
 
 # --- webhooks ------------------------------------------------------------------------------------
@@ -669,6 +743,13 @@ def apply_event(event: gateways.GatewayEvent, gateway: str) -> str:
 					_flag_unbooked(gateway, event, company, outcome, detail)
 		except frappe.DuplicateEntryError:
 			return DUPLICATE
+	if event.refund_payment:  # money taken only to save a card: given back once this commits
+		frappe.enqueue(
+			"clinic_network.billing.refund_setup_charge",
+			gateway=gateway,
+			payment=event.refund_payment,
+			enqueue_after_commit=True,
+		)
 	return outcome
 
 
@@ -702,6 +783,12 @@ def _flag_unbooked(gateway: str, event, company: str | None, outcome: str, detai
 
 def _apply(profile, event) -> tuple[str, str]:
 	if event.type == PAYMENT_METHOD_ATTACHED:
+		adapter = gateways.GATEWAYS.get(profile.gateway)
+		if event.payment_method:
+			profile.gateway_payment_method = event.payment_method  # Password field: encrypted
+			profile.payment_method_label = event.payment_method_label
+		elif adapter and adapter.needs_payment_method:
+			return IGNORED, "The gateway can't charge this payment method again"
 		profile.payment_method_on_file = 1
 		profile.save()
 		_queue_unpaid(profile)

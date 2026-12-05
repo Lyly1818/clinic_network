@@ -52,6 +52,13 @@ def retryable(error: BaseException | None) -> bool:
 
 def process(body: bytes, headers) -> str:
 	settings = billing.settings()
-	adapter = gateway.get(settings.gateway, cint(settings.webhook_tolerance) or None)
+	# The adapter whose signature header the webhook carries, among the gateways in use: the
+	# settings', their plan rows' and the clinics' own (a clinic keeps its gateway when a row moves on).
+	names = {
+		settings.gateway,
+		*(row.gateway for row in settings.get("plans") or []),
+		*frappe.get_all(billing.PROFILE, fields=["gateway"], distinct=True, pluck="gateway"),
+	} - {None, ""}
+	adapter = gateway.for_webhook(headers, names, cint(settings.webhook_tolerance) or None)
 	event = adapter.parse_webhook(body, headers)  # raises WebhookRejected (HTTP 401)
 	return billing.apply_event(event, adapter.name)
