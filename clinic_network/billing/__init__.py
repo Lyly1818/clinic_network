@@ -9,6 +9,7 @@ Billing never edits a Clinic Account's lifecycle fields; it calls the lifecycle.
 """
 
 from contextlib import contextmanager
+from datetime import timedelta
 
 import frappe
 from frappe import _
@@ -25,10 +26,15 @@ from clinic_network.transaction import TransactionLost
 SETTINGS = "Clinic Billing Settings"
 PROFILE = "Clinic Billing Profile"
 EVENT = "Clinic Billing Event"
+ATTEMPT = "Clinic Billing Charge Attempt"
 ITEM_CODE = "Clinic Network Subscription"
 PLAN_NAME = "Clinic Network Monthly"
 
 APPLIED, STALE, IGNORED, REJECTED, DUPLICATE = "Applied", "Stale", "Ignored", "Rejected", "Duplicate"
+# A charge attempt's status (specs/043-paystack-lost-charge)
+STARTED, ANSWERED, NO_CHARGE, NEEDS_PERSON = "Started", "Answered", "No charge", "Needs a person"
+READ_AGAIN_AFTER = timedelta(hours=1)  # the job and the webhook have had their chance
+GIVE_UP_AFTER = timedelta(days=3)  # still undecided or unreadable: a person looks
 BILLED = (lifecycle.TRIAL, lifecycle.ACTIVE, lifecycle.PAST_DUE, lifecycle.SUSPENDED)
 INVOICE_FIELDS = (
 	"name",
@@ -430,6 +436,7 @@ def daily() -> None:
 		"Clinic Account", filters={"status": ["in", unpaid_states]}, pluck="company"
 	):
 		_daily_step(company, _reactivate_if_paid, company)
+	repair_lost_answers()
 
 
 def _reactivate_if_paid(company: str) -> None:
@@ -646,13 +653,18 @@ def charge_invoice(invoice: str) -> str | None:
 			},
 			pluck="payment",
 		)
-		attempt = len(set(failed))
+		key = f"invoice:{inv.name}:attempt-{len(set(failed))}"
+		if adapter.can_verify:
+			# Recorded and committed before the call (the job has only read so far): whatever happens
+			# to the answer, the daily repair can read this attempt again (specs/043).
+			_start_attempt(adapter, key, profile, inv.name)
+			_commit()
 		result = adapter.charge(
 			customer=profile.gateway_customer,
 			amount=minor_units(inv.outstanding_amount),
 			currency=inv.currency,
 			reference=inv.name,
-			idempotency_key=f"invoice:{inv.name}:attempt-{attempt}",
+			idempotency_key=key,
 			payment_method_secret=card_secret,
 		)
 	if result.event:
@@ -689,6 +701,129 @@ def _apply_answer(event: gateways.GatewayEvent, gateway: str, invoice: str) -> s
 				defer_insert=True,  # kept when the job's transaction is rolled back
 			)
 			raise
+
+
+# --- lost answers (specs/043-paystack-lost-charge) ---------------------------------------------------
+
+
+def _start_attempt(adapter, key: str, profile, invoice: str) -> None:
+	"""The attempt's record, Started. Sent again after "No charge" (the gateway never had it): Started
+	again. Any other record is left as it is: its answer is known, or a person has it."""
+	name = f"{adapter.name}:{key}"
+	current = frappe.db.get_value(ATTEMPT, name, "status")
+	if current == NO_CHARGE:
+		frappe.db.set_value(ATTEMPT, name, {"status": STARTED, "started_at": now_datetime(), "detail": None})
+	elif current is None:
+		try:
+			with transaction.atomic("clinic_billing_attempt"):
+				frappe.get_doc(
+					{
+						"doctype": ATTEMPT,
+						"gateway": adapter.name,
+						"idempotency_key": key,
+						"company": profile.company,
+						"invoice": invoice,
+						"gateway_customer": profile.gateway_customer,
+						"payment": adapter.payment_reference(key),
+						"status": STARTED,
+						"started_at": now_datetime(),
+					}
+				).insert()
+		except frappe.DuplicateEntryError:
+			pass  # a concurrent job for the same attempt recorded it
+
+
+def repair_lost_answers() -> None:
+	"""Daily: read again each charge attempt whose answer was never applied (Verify), and apply it as
+	the charge's answer is. Never charges. Each attempt is committed on its own; a failing one is
+	logged and read again tomorrow. Scheduler only."""
+	cutoff = now_datetime() - READ_AGAIN_AFTER
+	for name in frappe.get_all(
+		ATTEMPT,
+		filters={"status": STARTED, "started_at": ["<", cutoff]},
+		pluck="name",
+		order_by="started_at asc",
+	):
+		try:
+			_reread_attempt(name)
+		except TransactionLost as e:
+			if not e.rolled_back:
+				raise  # the connection can't be used again: end the job
+			frappe.log_error(title=_("Clinic billing: reading a charge attempt again failed"), message=name)
+		except Exception:
+			# _apply_answer rolled its own work back (and told a person); nothing else was written
+			frappe.log_error(title=_("Clinic billing: reading a charge attempt again failed"), message=name)
+		_commit()
+
+
+def _reread_attempt(name: str) -> None:
+	attempt = frappe.db.get_value(
+		ATTEMPT,
+		name,
+		[
+			"name",
+			"gateway",
+			"idempotency_key",
+			"invoice",
+			"gateway_customer",
+			"payment",
+			"status",
+			"started_at",
+		],
+		as_dict=True,
+	)
+	if not attempt or attempt.status != STARTED:
+		return
+	if attempt.payment and frappe.db.exists(
+		EVENT,
+		{
+			"gateway": attempt.gateway,
+			"payment": attempt.payment,
+			"event_type": ["in", (PAYMENT_SUCCEEDED, PAYMENT_FAILED)],
+		},
+	):
+		_close_attempt(name, ANSWERED, "")  # applied with the answer or by webhook: no call
+		return
+	overdue = now_datetime() - attempt.started_at > GIVE_UP_AFTER
+	try:
+		verified = gateways.get(attempt.gateway).verify(
+			customer=attempt.gateway_customer,
+			invoice=attempt.invoice,
+			idempotency_key=attempt.idempotency_key,
+		)
+	except gateways.NotThisCharge:
+		_attempt_to_person(
+			attempt, "the gateway's transaction with its reference isn't this invoice's charge"
+		)
+		return
+	except gateways.GatewayError:
+		if overdue:
+			_attempt_to_person(attempt, "the gateway couldn't be read for 3 days")
+		return  # read again tomorrow
+	if not verified.found:
+		_close_attempt(name, NO_CHARGE, "The gateway has no transaction for this attempt")
+	elif verified.event is None:
+		if overdue:
+			_attempt_to_person(attempt, "still undecided at the gateway after 3 days")
+	else:
+		outcome = _apply_answer(verified.event, attempt.gateway, attempt.invoice)
+		_close_attempt(name, ANSWERED, f"Read again: {verified.event.type} {outcome}")
+
+
+def _close_attempt(name: str, status: str, detail: str) -> None:
+	frappe.db.set_value(ATTEMPT, name, {"status": status, "detail": detail, "checked_at": now_datetime()})
+
+
+def _attempt_to_person(attempt, why: str) -> None:
+	frappe.log_error(
+		title=_("Clinic billing: a charge attempt needs a person"),
+		message=_("Invoice {0}, {1} payment {2}: {3}. Check it in the gateway and book it by hand.").format(
+			attempt.invoice, attempt.gateway, attempt.payment, why
+		),
+		reference_doctype="Sales Invoice",
+		reference_name=attempt.invoice,
+	)
+	_close_attempt(attempt.name, NEEDS_PERSON, why)
 
 
 def refund_setup_charge(gateway: str, payment: str) -> None:

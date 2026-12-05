@@ -1092,6 +1092,18 @@ class TestBillingIsolation(ClinicAdminCase):
 			for n in frappe.get_all("Payment Entry", {"company": self.platform_company}, pluck="name")
 		]
 		records += [("Clinic Billing Event", n) for n in frappe.get_all("Clinic Billing Event", pluck="name")]
+		attempt = frappe.get_doc(  # a Paystack charge attempt of clinic A (specs/043)
+			{
+				"doctype": "Clinic Billing Charge Attempt",
+				"gateway": "Paystack",
+				"idempotency_key": "invoice:ISOLATION:attempt-0",
+				"company": self.f.A.company,
+				"invoice": invoices(self.f.A.company)[0].name,
+				"payment": "cn-isolation",
+				"status": "Started",
+			}
+		).insert()
+		records.append(("Clinic Billing Charge Attempt", attempt.name))
 		return records
 
 	def test_no_clinic_member_reaches_any_platform_billing_record(self):

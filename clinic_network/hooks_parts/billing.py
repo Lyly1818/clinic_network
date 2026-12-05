@@ -1,6 +1,13 @@
 """Subscription billing (spec 3.5, 3.6, 8; specs/004-billing/contracts/billing.md)."""
 
-clinic_scope = {"platform": ["Clinic Billing Settings", "Clinic Billing Profile", "Clinic Billing Event"]}
+clinic_scope = {
+	"platform": [
+		"Clinic Billing Settings",
+		"Clinic Billing Profile",
+		"Clinic Billing Event",
+		"Clinic Billing Charge Attempt",  # specs/043
+	]
+}
 
 doc_events = {
 	"Clinic Lifecycle Event": {"after_insert": "clinic_network.billing.on_lifecycle_event"},
