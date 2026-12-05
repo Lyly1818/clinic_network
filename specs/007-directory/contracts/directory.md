@@ -66,7 +66,7 @@ directory.LISTED_STATUSES          # ("Trial", "Active")
 directory.CLINIC_KEYS              # keys of a public clinic entry
 directory.PROVIDER_KEYS            # keys of a public provider entry
 directory.public_entries(q=None, virtual=False) -> list[dict]
-directory.clear_cache(doc=None, method=None)   # doc_events handler
+directory.clear_cache(doc=None, method=None, *args, **kwargs)   # doc_events handler (specs/045)
 directory.on_platform_host() -> bool           # request host == platform_domain
 
 # the practitioner's consent (session user; whitelisted, POST)

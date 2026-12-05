@@ -6,6 +6,7 @@ Synthetic data only.
 """
 
 import inspect
+from unittest.mock import patch
 
 import frappe
 
@@ -60,12 +61,14 @@ class TestRename(DirectoryCase):
 		return name, frappe.db.get_value("Healthcare Practitioner", name, "user_id")
 
 	def assert_invalidated_by(self, rename):
-		frappe.db.after_commit.run()  # nothing queued from the setup
-		before = directory()._generation()
-		rename()
-		self.assertGreater(directory()._generation(), before)  # dropped now
-		self.assertIn(directory()._invalidate, list(frappe.db.after_commit._functions))  # and on commit
-		self.assertIn(directory()._invalidate, list(frappe.db.after_rollback._functions))
+		"""The contract's rule: invalidate now, and again after commit and after rollback. Watched
+		through a spy: rename_doc ends with frappe.clear_cache(), which drops every key of the site
+		(the generation counter too), so the counter's value can't show the handler ran."""
+		with patch.object(directory(), "_invalidate", wraps=directory()._invalidate) as invalidate:
+			rename()
+			invalidate.assert_called_once_with()  # now
+			self.assertIn(invalidate, list(frappe.db.after_commit._functions))
+			self.assertIn(invalidate, list(frappe.db.after_rollback._functions))
 
 	def test_renaming_a_listed_practitioner(self):
 		old, _user = self.listed_practitioner("Directory Rename Practitioner")
