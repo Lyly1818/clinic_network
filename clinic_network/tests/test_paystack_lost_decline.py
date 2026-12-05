@@ -3,12 +3,13 @@
 
 import json
 import re
+import secrets
 from unittest.mock import patch
 
 import frappe
 
 from clinic_network import billing, lifecycle
-from clinic_network.billing.paystack import PaystackError
+from clinic_network.billing.paystack import CARD_CHECK, PaystackError
 from clinic_network.tests.test_billing import status
 from clinic_network.tests.test_paystack_lost_answer import ATTEMPT, CHARGE, VERIFY, LostAnswerCase
 
@@ -17,6 +18,20 @@ class LostDeclineCase(LostAnswerCase):
 	def a_new_card(self):
 		"""The clinic adds another card (its card check's webhook); the unpaid invoice is then charged."""
 		self.new_card = self.card_on_file()["authorization"]["authorization_code"]
+
+	def the_same_card_again(self):
+		"""The clinic adds its card again (a new card check): Paystack gives the same authorization."""
+		saved = json.loads(self.card_secret())
+		data = self.charge_data(
+			reference="cn-chk-" + secrets.token_hex(6), amount=200, metadata={"purpose": CARD_CHECK}
+		)
+		data["authorization"]["authorization_code"] = saved["authorization_code"]
+		with patch("frappe.enqueue"):
+			self.assertEqual(self.deliver(data), "Applied")
+		self.new_card = saved["authorization_code"]
+
+	def card_secret(self):
+		return frappe.get_doc("Clinic Billing Profile", self.one).get_password("gateway_payment_method")
 
 	def paystack_charges(self, used: list[str], status="success"):
 		"""Charge Authorization as Paystack answers it: a reference already used is refused."""
@@ -107,8 +122,9 @@ class TestANewCardAfterALostAnswer(LostDeclineCase):
 		(sent,) = self.api.to(*CHARGE)
 		self.assertEqual(sent["authorization_code"], self.new_card)
 		self.assertEqual(self.outstanding(), 0)
-		(row,) = self.attempts()
+		(row,) = self.rows().values()
 		self.assertEqual((row.name, row.status), (first.name, "Started"))
+		self.assertEqual(row.card, billing.card_mark(self.card_secret()))  # sent with the new card
 
 	def test_an_old_attempt_still_processing_leaves_the_new_card_to_a_person(self):
 		self.lose_the_answer("failed")
@@ -140,6 +156,7 @@ class TestANewCardAfterALostAnswer(LostDeclineCase):
 			self.assertIsNone(self.charge_again())
 		self.assertEqual(self.calls(), [VERIFY])
 		self.assertIn("new card", log.call_args.kwargs["title"])
+		self.assertIn(self.invoice, log.call_args.kwargs["message"])
 		self.assertEqual([r.status for r in self.attempts()], ["Started"])
 
 	def test_a_transaction_that_isnt_this_invoices_goes_to_a_person(self):
@@ -153,6 +170,72 @@ class TestANewCardAfterALostAnswer(LostDeclineCase):
 		self.assertEqual([r.status for r in self.attempts()], ["Needs a person"])
 		self.assertFalse(frappe.db.exists("Clinic Billing Event", {"invoice": self.invoice}))
 
+	def test_a_decline_another_writer_recorded_first_still_charges_the_new_card(self):
+		"""Review of 047, L1: the repair (or a webhook) records the same decline while the job reads it."""
+		self.lose_the_answer("failed")
+		(first,) = self.attempts()
+		self.a_new_card()
+		self.paystack_holds("failed")
+		held = self.api.routes[VERIFY]
+
+		def verify_while_recorded(payload):
+			data = held(payload)
+			with patch("frappe.enqueue"):
+				self.assertEqual(self.deliver(data, event="charge.failed"), "Applied")
+			return data
+
+		self.api.routes[VERIFY] = verify_while_recorded
+		self.paystack_charges(used=[first.payment])
+		payment = self.charge_again()
+		self.assertEqual(self.calls(), [VERIFY, CHARGE])
+		self.assertNotEqual(payment, first.payment)
+		self.assertEqual(self.outstanding(), 0)
+		self.assertEqual(
+			frappe.db.count(
+				"Clinic Billing Event", {"invoice": self.invoice, "event_type": "payment.failed"}
+			),
+			1,
+		)
+
+	def test_a_decline_that_doesnt_count_leaves_the_new_card_to_a_person(self):
+		self.lose_the_answer("failed")
+		self.a_new_card()
+		self.paystack_holds("failed")
+		self.paystack_charges(used=[])
+		with (
+			patch.object(billing, "_apply", return_value=("Ignored", "not counted")),
+			patch("frappe.log_error") as log,
+		):
+			self.assertIsNone(self.charge_again())
+		self.assertEqual(self.calls(), [VERIFY])  # the same reference would only read the decline again
+		message = log.call_args.kwargs["message"]
+		self.assertIn(self.invoice, message)
+		self.assertIn("Check the earlier payment", message)  # the row is Answered: the repair won't read it
+		self.assertEqual([r.status for r in self.attempts()], ["Answered"])
+
+	def test_a_new_card_on_a_no_charge_attempt_uses_its_reference(self):
+		def unreachable(_payload):
+			raise PaystackError(None, "ConnectTimeout")
+
+		self.api.routes[CHARGE] = unreachable
+		with patch("frappe.db.rollback"), self.assertRaises(PaystackError):
+			billing.charge_invoice(self.invoice)
+		(first,) = self.attempts()
+
+		def not_found(_payload):
+			raise PaystackError(400, "Transaction reference not found")
+
+		self.api.routes[VERIFY] = not_found
+		self.age(hours=2)
+		with patch("frappe.log_error"):
+			self.repair()
+		self.assertEqual([r.status for r in self.attempts()], ["No charge"])
+		self.a_new_card()
+		self.paystack_charges(used=[])
+		self.assertEqual(self.charge_again(), first.payment)
+		self.assertEqual(self.calls(), [VERIFY, CHARGE])
+		self.assertEqual(self.outstanding(), 0)
+
 
 class TestTheSameCard(LostDeclineCase):
 	def test_the_same_card_sent_again_reads_the_first_transaction_without_verify_first(self):
@@ -165,6 +248,29 @@ class TestTheSameCard(LostDeclineCase):
 		self.assertEqual(self.api.to(*CHARGE)[0]["reference"], first.payment)
 		self.assertEqual(status(self.one), lifecycle.PAST_DUE)
 		self.assertEqual(len(self.attempts()), 1)
+
+	def test_the_same_card_added_again_is_a_new_card(self):
+		"""Review of 047, L2: a clinic tops up and adds the declined card again."""
+		self.lose_the_answer("failed")
+		(first,) = self.attempts()
+		self.the_same_card_again()
+		self.paystack_holds("failed")
+		self.paystack_charges(used=[first.payment])
+		payment = self.charge_again()
+		self.assertEqual(self.calls(), [VERIFY, CHARGE])
+		self.assertNotEqual(payment, first.payment)
+		self.assertEqual(self.api.to(*CHARGE)[0]["authorization_code"], self.new_card)
+		self.assertEqual(self.outstanding(), 0)
+
+	def test_the_repair_skips_an_attempt_sent_again_since_it_was_listed(self):
+		"""Review of 047, L3: a new card's call may be in flight; reading it now could say "No charge"."""
+		self.lose_the_answer("failed")
+		(first,) = self.attempts()
+		self.paystack_holds("failed")
+		self.api.calls.clear()
+		billing._reread_attempt(first.name)  # listed when it was old; sent again since (Started now)
+		self.assertEqual(self.api.calls, [])
+		self.assertEqual([r.status for r in self.attempts()], ["Started"])
 
 	def test_an_attempt_recorded_without_a_card_is_read_first(self):
 		self.lose_the_answer("failed")

@@ -253,7 +253,12 @@ class TestCardCheck(PaystackCase):
 		self.assertEqual(doc.payment_method_label, "visa 4081")
 		stored = json.loads(doc.get_password("gateway_payment_method"))
 		self.assertEqual(
-			stored, {"authorization_code": data["authorization"]["authorization_code"], "email": self.email}
+			stored,
+			{
+				"authorization_code": data["authorization"]["authorization_code"],
+				"email": self.email,
+				"card_check": data["reference"],  # each card add is told apart (specs/047)
+			},
 		)
 		self.assertNotIn(  # never in the row itself
 			"AUTH_", str(frappe.db.get_value("Clinic Billing Profile", self.one, "gateway_payment_method"))
@@ -384,6 +389,30 @@ class TestChargingTheSavedCard(PaystackCase):
 		payment = billing.charge_invoice(self.invoice)
 		self.assertEqual(self.api.calls[-1][:2], ("GET", f"/transaction/verify/{payment}"))
 		self.assertEqual(len(self.entries(payment)), 1)
+
+	def test_another_cards_decline_found_by_reference_tells_a_person(self):
+		"""Review of 047, I1: the earlier card's call won the reference while the new card's was sent."""
+		self.card_on_file()
+
+		def duplicate(payload):
+			raise PaystackError(400, "Duplicate Transaction Reference")
+
+		def verify(_payload):
+			(sent,) = self.api.to("POST", "/transaction/charge_authorization")
+			return self.charge_data(  # made with another card: charge_data's authorization is new
+				reference=sent["reference"],
+				amount=int(sent["amount"]),
+				status="failed",
+				metadata={"purpose": "invoice", "invoice": self.invoice},
+			)
+
+		self.api.routes[("POST", "/transaction/charge_authorization")] = duplicate
+		self.api.routes[("GET", "/transaction/verify/")] = verify
+		with patch("frappe.log_error") as log:
+			billing.charge_invoice(self.invoice)
+		titles = [c.kwargs.get("title") for c in log.call_args_list]
+		self.assertIn("Clinic billing: a new card wasn't charged", titles)
+		self.assertEqual(status(self.one), lifecycle.PAST_DUE)  # its decline is still applied
 
 	def test_the_webhook_arriving_before_the_answer_books_once(self):
 		self.card_on_file()

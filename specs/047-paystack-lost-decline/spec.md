@@ -32,6 +32,10 @@ answer was lost too, a fresh reference charges the invoice twice.
    saved payment method it was sent with (`crypto.derived_key("billing-card")`, HMAC-SHA256, 40 hex
    characters). Never the card or its authorization: the hash can't be turned back into either,
    and differs between sites. Set when the attempt is recorded and each time it is sent again.
+   Paystack's saved payment method also names the card check that saved it (`card_check`, its
+   reference; never sent with a charge), so **each card add** is told apart, even the same card
+   added again, whose authorization Paystack may give again (review L2): a clinic that tops up and
+   adds its declined card again is retrying on purpose.
 2. **`charge_invoice`, before sending an attempt again with another card.** When attempt-n's row
    exists, isn't Answered, and its `card` isn't the current card's (or is empty: rows from before
    this change), the old attempt is read first with Verify (a GET, never a charge):
@@ -47,9 +51,14 @@ answer was lost too, a fresh reference charges the invoice twice.
      repair still reads it;
    - **not this clinic's charge of this invoice**, or a reference this site wouldn't make: the
      attempt goes to a person (043's rule), and nothing is charged.
-3. **Unchanged for the same card.** A retried or concurrent job with the same card sends the same
-   reference and reads the first transaction (A1d). A declined card isn't charged again without a
-   new card.
+3. **Unchanged for the same card add.** A retried or concurrent job with the same saved card sends
+   the same reference and reads the first transaction (A1d). A declined card isn't charged again
+   until a card is added again.
+4. **The daily repair skips a row sent again since it was listed** (it reads the row again and
+   checks its hour, review L3): a new card's call may be in flight, and reading it then could
+   close it as "No charge" while the card is charged.
+5. **The race of seconds is told** (review I1): when the transaction found for a re-sent reference
+   was made with another card and declined, an Error Log says the new card wasn't charged.
 
 ## Not changed
 
@@ -63,8 +72,11 @@ answer was lost too, a fresh reference charges the invoice twice.
   adding the card again, or the next invoice, charges it. Charging it anyway could charge twice.
 - A race of seconds remains: the old card's call still in flight (Paystack has no transaction yet)
   when the new card's job reads it. The new card then takes the same reference, Paystack keeps
-  whichever call comes first, and the other reads that one's answer. Never two charges; at worst
-  the new card waits for the next invoice or a person, as before 047.
+  whichever call comes first, and the other reads that one's answer. Never two charges; when the
+  old card's decline wins, an Error Log tells a person the new card wasn't charged.
+- Saved cards from before 047 have no `card_check`; they work as before. No patch: `bench migrate`
+  adds the `card` column, and an empty `card` means "read first". Run migrate before the workers
+  restart (the usual `bench update` order): new code reads the column.
 
 ## Acceptance criteria
 
@@ -78,6 +90,12 @@ answer was lost too, a fresh reference charges the invoice twice.
       Log naming the invoice, the row still Started for the repair.
 - [ ] A transaction that isn't this invoice's: Needs a person, no charge.
 - [ ] The same card sent again (a retried job): no Verify first, the same reference (A1d unchanged).
+- [ ] The same card added again (a new card check) after a lost decline: read first, then charged
+      with a fresh reference.
+- [ ] A decline another writer recorded while the job read it: the new card is still charged; a
+      decline that isn't counted: no charge, an Error Log.
+- [ ] The daily repair doesn't read a row sent again since it was listed.
+- [ ] Another card's decline found by a re-sent reference: an Error Log for a person.
 - [ ] An attempt row from before this change (no `card`) is read first, as for a new card.
 - [ ] The attempt's `card` is a keyed hash, never the authorization or its code.
 - [ ] Ruff, import-linter, Semgrep (the app's rules and Frappe's) pass.
@@ -88,3 +106,25 @@ answer was lost too, a fresh reference charges the invoice twice.
 - After merge, with Paystack **test** keys: decline a charge with a test card, lose the answer
   (stop the worker after the call), add a good test card the same day, and check the invoice is
   paid by a second transaction with another reference.
+
+## Review
+
+`reviews/cn-047-paystack-lost-decline-review-ddc3980.md` (approve; no High or Medium). Fixed after the
+review:
+
+- **L1:** commit after the old attempt's answer is applied and its row closed, so the next key is
+  read fresh (a decline the repair recorded first no longer stops the new card). Test
+  `test_a_decline_another_writer_recorded_first_still_charges_the_new_card` (the bench has one
+  transaction, so it proves the Duplicate path; the snapshot itself isn't reproduced).
+- **L2:** each card add is told apart (`card_check` in Paystack's saved card). Test
+  `test_the_same_card_added_again_is_a_new_card`.
+- **L3 (043):** the repair skips a row sent again within the hour. Test
+  `test_the_repair_skips_an_attempt_sent_again_since_it_was_listed`.
+- **I1:** another card's decline read through a re-sent reference writes an Error Log. Test
+  `test_another_cards_decline_found_by_reference_tells_a_person` (test_paystack).
+- **I2:** no patch; deploy order written above and in the PR.
+- **Nits:** the Error Log says the repair reads the earlier attempt only when it does (a Started
+  row); `_reread_attempt` uses `ATTEMPT_FIELDS`. The `detail` string stays as 043's.
+- **Tests T1–T4:** a decline not counted (`test_a_decline_that_doesnt_count_leaves_the_new_card_to_a_person`),
+  the `card` written on a re-send, a new card on a "No charge" row, the invoice in the unreachable
+  test's Error Log.

@@ -750,24 +750,35 @@ def _settle_before_another_card(adapter, earlier) -> str | None:
 		return None
 	outcome = _apply_answer(verified.event, earlier.gateway, earlier.invoice)
 	_close_attempt(earlier.name, ANSWERED, f"Read before another card: {verified.event.type} {outcome}")
+	# Kept whatever happens next, and the key below sees what every writer recorded, such as the
+	# repair recording the same decline first (review of 047, L1). The repair commits the same way.
+	_commit()
 	key = _attempt_key(earlier.invoice)
 	if verified.event.type == PAYMENT_FAILED and key == earlier.idempotency_key:
 		# The decline wasn't counted (an ignored or refused event): the same reference would only read
 		# it again.
-		_new_card_waits(earlier, _("its decline was recorded as {0}").format(outcome))
+		_new_card_waits(earlier, _("its decline was recorded as {0}").format(outcome), watched=False)
 		return None
 	return key
 
 
-def _new_card_waits(earlier, why: str) -> None:
+def _new_card_waits(earlier, why: str, watched: bool | None = None) -> None:
+	"""Tell a person the new card wasn't charged. `watched`: the daily repair still reads the
+	earlier attempt (a Started row, unless the caller knows better)."""
+	if watched is None:
+		watched = earlier.status == STARTED
+	then = (
+		_("The daily repair reads the earlier attempt; once it is settled, charge")
+		if watched
+		else _("Check the earlier payment in the gateway, then charge")
+	)
 	frappe.log_error(
 		title=_("Clinic billing: a new card wasn't charged"),
 		message=_(
 			"Invoice {0}: an earlier attempt with another card, {1} payment {2}, wasn't answered and "
-			"{3}, so the new card wasn't charged (it could have charged the invoice twice). The daily "
-			"repair reads the earlier attempt; once it is settled, charge the invoice again (adding "
-			"the card again queues it) or book the payment by hand."
-		).format(earlier.invoice, earlier.gateway, earlier.payment, why),
+			"{3}, so the new card wasn't charged (it could have charged the invoice twice). {4} the "
+			"invoice again (adding the card again queues it) or book the payment by hand."
+		).format(earlier.invoice, earlier.gateway, earlier.payment, why, then),
 		reference_doctype="Sales Invoice",
 		reference_name=earlier.invoice,
 	)
@@ -882,23 +893,11 @@ def _overdue(attempt) -> bool:
 
 
 def _reread_attempt(name: str) -> None:
-	attempt = frappe.db.get_value(
-		ATTEMPT,
-		name,
-		[
-			"name",
-			"gateway",
-			"idempotency_key",
-			"invoice",
-			"gateway_customer",
-			"payment",
-			"status",
-			"started_at",
-		],
-		as_dict=True,
-	)
+	attempt = frappe.db.get_value(ATTEMPT, name, ATTEMPT_FIELDS, as_dict=True)
 	if not attempt or attempt.status != STARTED:
 		return
+	if now_datetime() - attempt.started_at < READ_AGAIN_AFTER:
+		return  # sent again since it was listed (a new card, specs/047): its call may be in flight
 	if attempt.payment and frappe.db.exists(
 		EVENT,
 		{
