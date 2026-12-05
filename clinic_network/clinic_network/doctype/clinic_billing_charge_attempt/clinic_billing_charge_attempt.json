@@ -14,6 +14,7 @@
   "invoice",
   "gateway_customer",
   "payment",
+  "card",
   "started_at",
   "checked_at"
  ],
@@ -92,6 +93,14 @@
    "fieldtype": "Datetime",
    "label": "Checked At",
    "read_only": 1
+  },
+  {
+   "description": "Which saved card the attempt was sent with: a keyed hash, never the card (specs/047).",
+   "fieldname": "card",
+   "fieldtype": "Data",
+   "label": "Card (Keyed Hash)",
+   "length": 40,
+   "read_only": 1
   }
  ],
  "grid_page_length": 50,
@@ -99,7 +108,7 @@
  "index_web_pages_for_search": 1,
  "link_display_mode": "Search",
  "links": [],
- "modified": "2026-12-06 00:52:11.937104",
+ "modified": "2026-12-06 03:10:25.091568",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Billing Charge Attempt",

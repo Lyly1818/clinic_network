@@ -174,6 +174,7 @@ class PaystackGateway(gateway.Gateway):
 			# it is this clinic's charge of this invoice.
 			data = self._request("GET", f"/transaction/verify/{quote(ref, safe='')}")
 			_check_ours(data, customer, reference)
+			_another_card_answered(data, authorization, reference, ref)
 		return Charge(ref, _answer_event(data, customer, reference, ref))
 
 	def payment_reference(self, idempotency_key: str) -> str:
@@ -251,6 +252,28 @@ def _check_ours(data: dict, customer: str, invoice: str) -> None:
 	owner = data.get("customer") if isinstance(data.get("customer"), dict) else {}
 	if owner.get("customer_code") != customer or _metadata(data.get("metadata")).get("invoice") != invoice:
 		raise PaystackNotThisCharge(None, "the transaction with this reference is not this invoice's charge")
+
+
+def _another_card_answered(data: dict, authorization: dict, invoice: str, reference: str) -> None:
+	"""The transaction found for a re-sent reference was made with another card (review of 047, I1:
+	the earlier card's call was still in flight when the new card's job read it). Its answer is
+	applied as usual; a decline means the card just added wasn't charged, so a person is told."""
+	used = data.get("authorization") if isinstance(data.get("authorization"), dict) else {}
+	if data.get("status") == "success" or used.get("authorization_code") in (
+		None,
+		authorization["authorization_code"],
+	):
+		return
+	frappe.log_error(
+		title=_("Clinic billing: a new card wasn't charged"),
+		message=_(
+			"Invoice {0}: Paystack payment {1} was made with an earlier card while the new card's charge "
+			"was being sent, so the new card wasn't charged. Charge the invoice again (adding the card "
+			"again queues it) or book the payment by hand."
+		).format(invoice, reference),
+		reference_doctype="Sales Invoice",
+		reference_name=invoice,
+	)
 
 
 def _card(payment_method_secret: str | None) -> dict:
@@ -408,6 +431,10 @@ def _saved_card(data: dict) -> dict:
 	brand = (authorization.get("brand") or authorization.get("card_type") or "card").strip()
 	label = f"{brand} {authorization.get('last4') or ''}"
 	saved = {"authorization_code": authorization["authorization_code"], "email": email}
+	if _text(data.get("reference")):
+		# Which card check saved it: each card add is told apart (specs/047), even for the same card,
+		# whose authorization Paystack may give again. Not sent with a charge.
+		saved["card_check"] = str(data["reference"])
 	return {
 		"payment_method": json.dumps(saved),
 		"payment_method_label": label.strip()[:140],

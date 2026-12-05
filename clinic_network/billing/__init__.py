@@ -8,6 +8,8 @@ into `lifecycle.payment_succeeded` / `payment_failed`. Contract: specs/004-billi
 Billing never edits a Clinic Account's lifecycle fields; it calls the lifecycle.
 """
 
+import hashlib
+import hmac
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
@@ -24,7 +26,7 @@ from frappe.utils import (
 	today,
 )
 
-from clinic_network import api, lifecycle, tenancy, transaction
+from clinic_network import api, crypto, lifecycle, tenancy, transaction
 from clinic_network.billing import gateway as gateways
 
 # paystack is imported for its side effect: it registers the Paystack gateway in gateway.GATEWAYS.
@@ -44,6 +46,17 @@ APPLIED, STALE, IGNORED, REJECTED, DUPLICATE = "Applied", "Stale", "Ignored", "R
 STARTED, ANSWERED, NO_CHARGE, NEEDS_PERSON = "Started", "Answered", "No charge", "Needs a person"
 READ_AGAIN_AFTER = timedelta(hours=1)  # the job and the webhook have had their chance
 GIVE_UP_AFTER = timedelta(days=3)  # still undecided or unreadable: a person looks
+ATTEMPT_FIELDS = (
+	"name",
+	"gateway",
+	"idempotency_key",
+	"invoice",
+	"gateway_customer",
+	"payment",
+	"card",
+	"status",
+	"started_at",
+)
 BILLED = (lifecycle.TRIAL, lifecycle.ACTIVE, lifecycle.PAST_DUE, lifecycle.SUSPENDED)
 INVOICE_FIELDS = (
 	"name",
@@ -649,23 +662,22 @@ def charge_invoice(invoice: str) -> str | None:
 		card_secret = profile.get_password("gateway_payment_method", raise_exception=False) or None
 		if adapter.needs_payment_method and not card_secret:
 			return None  # a card is added first; that queues the unpaid invoices again
-		# One attempt per distinct failed gateway payment: a second failure event for the same
-		# charge doesn't open a new attempt (that would charge twice).
-		failed = frappe.get_all(
-			EVENT,
-			filters={
-				"invoice": inv.name,
-				"event_type": PAYMENT_FAILED,
-				"outcome": ["in", (APPLIED, STALE)],
-				"payment": ["is", "set"],
-			},
-			pluck="payment",
-		)
-		key = f"invoice:{inv.name}:attempt-{len(set(failed))}"
+		key = _attempt_key(inv.name)
 		if adapter.can_verify:
+			card = card_mark(card_secret)
+			earlier = frappe.db.get_value(ATTEMPT, f"{adapter.name}:{key}", ATTEMPT_FIELDS, as_dict=True)
+			if earlier and earlier.status != ANSWERED and earlier.card != card:
+				# Sent before with another card, or before cards were recorded (specs/047): its reference
+				# would read that card's answer and never charge this one.
+				key = _settle_before_another_card(adapter, earlier)
+				if not key:
+					return None
+				inv.outstanding_amount = frappe.db.get_value("Sales Invoice", inv.name, "outstanding_amount")
+				if flt(inv.outstanding_amount) <= 0:
+					return None  # the earlier attempt paid it
 			# Recorded and committed before the call (the job has only read so far): whatever happens
 			# to the answer, the daily repair can read this attempt again (specs/043).
-			_start_attempt(adapter, key, profile, inv.name)
+			_start_attempt(adapter, key, profile, inv.name, card)
 			_commit()
 		result = adapter.charge(
 			customer=profile.gateway_customer,
@@ -678,6 +690,98 @@ def charge_invoice(invoice: str) -> str | None:
 	if result.event:
 		_apply_answer(result.event, adapter.name, inv.name)
 	return result.payment
+
+
+def _attempt_key(invoice: str) -> str:
+	"""The idempotency key of the invoice's next charge attempt. One attempt per distinct failed
+	gateway payment: a second failure event for the same charge doesn't open a new attempt (that
+	would charge twice)."""
+	failed = frappe.get_all(
+		EVENT,
+		filters={
+			"invoice": invoice,
+			"event_type": PAYMENT_FAILED,
+			"outcome": ["in", (APPLIED, STALE)],
+			"payment": ["is", "set"],
+		},
+		pluck="payment",
+	)
+	return f"invoice:{invoice}:attempt-{len(set(failed))}"
+
+
+def card_mark(card_secret: str | None) -> str | None:
+	"""Which saved payment method an attempt was sent with (specs/047): a keyed hash, so a new card
+	can be told from the old one while neither the card nor its authorization is stored. The key
+	comes from this site's master key."""
+	if not card_secret:
+		return None
+	return hmac.new(crypto.derived_key("billing-card"), card_secret.encode(), hashlib.sha256).hexdigest()[:40]
+
+
+def _settle_before_another_card(adapter, earlier) -> str | None:
+	"""An attempt that was sent with another card and never answered, read before a new card is
+	charged (specs/047). Verify only, never a charge: a fresh reference while the earlier charge may
+	still succeed could charge the invoice twice. Returns the key to charge the new card with, or
+	None when it mustn't be charged now (a person is told why).
+
+	- no transaction: the earlier card was never charged, and its reference is free: the same key;
+	- a final answer: applied as the charge's answer is (the webhook's event id), the row Answered;
+	  after a decline, the next attempt's key, so a fresh reference;
+	- still processing, unreadable, or not this invoice's charge: None."""
+	try:
+		verified = adapter.verify(
+			customer=earlier.gateway_customer,
+			invoice=earlier.invoice,
+			idempotency_key=earlier.idempotency_key,
+			payment=earlier.payment,
+		)
+	except gateways.NotThisCharge:
+		_attempt_to_person(
+			earlier, _("the gateway's transaction for its reference isn't this invoice's charge")
+		)
+		return None
+	except gateways.GatewayError:
+		_new_card_waits(earlier, _("the gateway couldn't be read"))
+		return None
+	if not verified.found:
+		return earlier.idempotency_key
+	if verified.event is None:
+		_new_card_waits(earlier, _("its charge is still processing at the gateway"))
+		return None
+	outcome = _apply_answer(verified.event, earlier.gateway, earlier.invoice)
+	_close_attempt(earlier.name, ANSWERED, f"Read before another card: {verified.event.type} {outcome}")
+	# Kept whatever happens next, and the key below sees what every writer recorded, such as the
+	# repair recording the same decline first (review of 047, L1). The repair commits the same way.
+	_commit()
+	key = _attempt_key(earlier.invoice)
+	if verified.event.type == PAYMENT_FAILED and key == earlier.idempotency_key:
+		# The decline wasn't counted (an ignored or refused event): the same reference would only read
+		# it again.
+		_new_card_waits(earlier, _("its decline was recorded as {0}").format(outcome), watched=False)
+		return None
+	return key
+
+
+def _new_card_waits(earlier, why: str, watched: bool | None = None) -> None:
+	"""Tell a person the new card wasn't charged. `watched`: the daily repair still reads the
+	earlier attempt (a Started row, unless the caller knows better)."""
+	if watched is None:
+		watched = earlier.status == STARTED
+	then = (
+		_("The daily repair reads the earlier attempt; once it is settled, charge")
+		if watched
+		else _("Check the earlier payment in the gateway, then charge")
+	)
+	frappe.log_error(
+		title=_("Clinic billing: a new card wasn't charged"),
+		message=_(
+			"Invoice {0}: an earlier attempt with another card, {1} payment {2}, wasn't answered and "
+			"{3}, so the new card wasn't charged (it could have charged the invoice twice). {4} the "
+			"invoice again (adding the card again queues it) or book the payment by hand."
+		).format(earlier.invoice, earlier.gateway, earlier.payment, why, then),
+		reference_doctype="Sales Invoice",
+		reference_name=earlier.invoice,
+	)
 
 
 def _apply_answer(event: gateways.GatewayEvent, gateway: str, invoice: str) -> str:
@@ -714,10 +818,11 @@ def _apply_answer(event: gateways.GatewayEvent, gateway: str, invoice: str) -> s
 # --- lost answers (specs/043-paystack-lost-charge) ---------------------------------------------------
 
 
-def _start_attempt(adapter, key: str, profile, invoice: str) -> None:
+def _start_attempt(adapter, key: str, profile, invoice: str, card: str | None) -> None:
 	"""The attempt's record, Started from now (review of 043, L1): a re-send is a live call again,
 	whatever the row said, so the repair waits its hour and counts its 3 days from this call. An
-	Answered row is left as it is: its answer is recorded, and the same reference reads it again."""
+	Answered row is left as it is: its answer is recorded, and the same reference reads it again.
+	`card` is the card it is sent with (`card_mark`, specs/047)."""
 	name = f"{adapter.name}:{key}"
 	current = frappe.db.get_value(ATTEMPT, name, "status")
 	if current is None:
@@ -732,6 +837,7 @@ def _start_attempt(adapter, key: str, profile, invoice: str) -> None:
 						"invoice": invoice,
 						"gateway_customer": profile.gateway_customer,
 						"payment": adapter.payment_reference(key),
+						"card": card,
 						"status": STARTED,
 						"started_at": now_datetime(),
 					}
@@ -739,7 +845,9 @@ def _start_attempt(adapter, key: str, profile, invoice: str) -> None:
 		except frappe.DuplicateEntryError:
 			pass  # a concurrent job for the same attempt recorded it
 	elif current != ANSWERED:
-		frappe.db.set_value(ATTEMPT, name, {"status": STARTED, "started_at": now_datetime(), "detail": None})
+		frappe.db.set_value(
+			ATTEMPT, name, {"status": STARTED, "started_at": now_datetime(), "detail": None, "card": card}
+		)
 
 
 def repair_lost_answers() -> None:
@@ -785,23 +893,11 @@ def _overdue(attempt) -> bool:
 
 
 def _reread_attempt(name: str) -> None:
-	attempt = frappe.db.get_value(
-		ATTEMPT,
-		name,
-		[
-			"name",
-			"gateway",
-			"idempotency_key",
-			"invoice",
-			"gateway_customer",
-			"payment",
-			"status",
-			"started_at",
-		],
-		as_dict=True,
-	)
+	attempt = frappe.db.get_value(ATTEMPT, name, ATTEMPT_FIELDS, as_dict=True)
 	if not attempt or attempt.status != STARTED:
 		return
+	if now_datetime() - attempt.started_at < READ_AGAIN_AFTER:
+		return  # sent again since it was listed (a new card, specs/047): its call may be in flight
 	if attempt.payment and frappe.db.exists(
 		EVENT,
 		{
