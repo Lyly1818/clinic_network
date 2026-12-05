@@ -40,6 +40,11 @@ class GatewayError(frappe.ValidationError):
 	clinic admin sees a generic one."""
 
 
+class NotThisCharge(GatewayError):
+	"""The gateway's transaction for an attempt's reference isn't that clinic's charge of that
+	invoice: nothing may be booked from it; a person looks."""
+
+
 def test_gateway_allowed() -> bool:
 	"""The Test gateway runs only on developer sites, in tests, or where a site's config says it's
 	staging (`clinic_billing_allow_test_gateway`)."""
@@ -73,12 +78,22 @@ class Charge:
 	event: GatewayEvent | None = None
 
 
+@dataclass(frozen=True)
+class Verified:
+	"""A charge attempt read again at the gateway (specs/043): `found` False when the gateway has no
+	transaction for it; `event` its outcome as the webhook would report it, None while undecided."""
+
+	found: bool
+	event: GatewayEvent | None = None
+
+
 class Gateway:
 	"""The interface every payment provider implements."""
 
 	name = ""
 	HEADER = ""  # the header its webhooks are signed in
 	needs_payment_method = False  # True: charge only with a stored payment method
+	can_verify = False  # True: a charge attempt can be read again (verify); billing records each one
 
 	def create_customer(self, *, reference: str, name: str, email: str | None, idempotency_key: str) -> str:
 		raise NotImplementedError
@@ -101,6 +116,16 @@ class Gateway:
 		raise NotImplementedError
 
 	def refund(self, *, payment: str, idempotency_key: str) -> None:
+		raise NotImplementedError
+
+	def payment_reference(self, idempotency_key: str) -> str | None:
+		"""The gateway payment a charge with this key gets, if known before the call."""
+		return None
+
+	def verify(self, *, customer: str, invoice: str, idempotency_key: str, payment: str | None) -> Verified:
+		"""Read the charge started with `idempotency_key` (recorded as `payment`) again. Never
+		charges. Raises GatewayError if the gateway can't answer, NotThisCharge if the transaction
+		found isn't this clinic's charge of `invoice`, or if `payment` isn't the key's reference."""
 		raise NotImplementedError
 
 	def parse_webhook(self, body: bytes, headers) -> GatewayEvent:

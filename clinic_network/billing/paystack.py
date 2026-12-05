@@ -58,12 +58,22 @@ class PaystackError(gateway.GatewayError):
 	def duplicate_reference(self) -> bool:
 		return self.http_status == 400 and "duplicate" in self.paystack_message.lower()
 
+	@property
+	def not_found(self) -> bool:
+		"""Verify's answer for a reference Paystack has no transaction for."""
+		return self.http_status in (400, 404) and "not found" in self.paystack_message.lower()
+
+
+class PaystackNotThisCharge(PaystackError, gateway.NotThisCharge):
+	"""A transaction found by reference that isn't this clinic's charge of this invoice."""
+
 
 @gateway.register
 class PaystackGateway(gateway.Gateway):
 	name = "Paystack"
 	HEADER = "Paystack-Signature"
 	needs_payment_method = True
+	can_verify = True
 
 	def __init__(self, tolerance: int = gateway.DEFAULT_TOLERANCE):
 		self.tolerance = tolerance
@@ -157,6 +167,27 @@ class PaystackGateway(gateway.Gateway):
 			_check_ours(data, customer, reference)
 		return Charge(ref, _answer_event(data, customer, reference, ref))
 
+	def payment_reference(self, idempotency_key: str) -> str:
+		return transaction_reference(idempotency_key)
+
+	def verify(
+		self, *, customer: str, invoice: str, idempotency_key: str, payment: str | None
+	) -> gateway.Verified:
+		"""Verify Transaction for the attempt's reference (specs/043): a GET, never a charge. The
+		recorded reference must be the one this site makes for the key: after a restore with another
+		master key, asking for the new one would read "not found" for a card that was charged."""
+		ref = transaction_reference(idempotency_key)
+		if payment != ref:
+			raise PaystackNotThisCharge(None, "the recorded reference isn't this site's for the attempt")
+		try:
+			data = self._request("GET", f"/transaction/verify/{quote(ref, safe='')}")
+		except PaystackError as e:
+			if e.not_found:
+				return gateway.Verified(found=False)
+			raise
+		_check_ours(data, customer, invoice)
+		return gateway.Verified(found=True, event=_answer_event(data, customer, invoice, ref))
+
 	def refund(self, *, payment: str, idempotency_key: str) -> None:
 		reference = "cnr-" + _keyed_hash(idempotency_key)
 		try:
@@ -210,7 +241,7 @@ def _check_ours(data: dict, customer: str, invoice: str) -> None:
 	"""Refuse a transaction found by reference that isn't this clinic's charge of this invoice."""
 	owner = data.get("customer") if isinstance(data.get("customer"), dict) else {}
 	if owner.get("customer_code") != customer or _metadata(data.get("metadata")).get("invoice") != invoice:
-		raise PaystackError(None, "the transaction with this reference is not this invoice's charge")
+		raise PaystackNotThisCharge(None, "the transaction with this reference is not this invoice's charge")
 
 
 def _card(payment_method_secret: str | None) -> dict:
