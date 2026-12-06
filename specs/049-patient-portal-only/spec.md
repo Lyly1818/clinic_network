@@ -20,13 +20,17 @@ Customer and Supplier); Marley doesn't for Patient.
 
 - `clinic_network/patient_portal.py`, `make_patient_role_portal_only()`:
   - sets the Patient role's `desk_access` to 0, as ERPNext does for Customer and Supplier;
-  - re-types each System User holding the Patient role the way Frappe does (`set_system_user`):
-    a login whose roles all lack desk access (only portal roles: Patient, Customer, Supplier, ...)
-    becomes a Website User and is saved, which also signs it out everywhere (Frappe clears a user's
-    sessions when the type changes);
-  - leaves alone a login that also holds a desk role (staff who are also someone's patient) and
-    lists them in one Error Log ("Patient role: staff kept as System Users"), so a person decides;
-    Administrator is never listed (enabling Marley's domain gives it every restricted role);
+  - re-types each System User holding the Patient role the way Frappe decides it (`set_system_user`,
+    in memory only): a login whose roles all lack desk access (only portal roles: Patient, Customer,
+    Supplier, ...) becomes a Website User. Only the type is written, not the whole User (review of
+    #82, L2: a save runs every User hook as Administrator), and the login is signed out everywhere,
+    as Frappe's `User.on_update` does when the type changes;
+  - leaves alone a login that also holds a desk role (staff who are also someone's patient); one
+    Error Log ("Patient role: staff kept as System Users") says how many and how to list them,
+    naming nobody (review L4), so a person decides; Administrator is never counted (enabling
+    Marley's domain gives it every restricted role);
+  - refuses to turn desk access back on for the Patient role, and gives a re-created Patient role
+    none (Role `validate`, review L1);
   - leaves users of a custom (non-standard) User Type alone: their type isn't set from roles.
 - Runs from `after_install` (hooks part `patient_portal`; installing an app marks its patches as
   applied without running them) and from patch `v2_0.patient_role_portal_only` for existing sites.
@@ -39,8 +43,10 @@ Customer and Supplier); Marley doesn't for Patient.
 - [x] A new login with the Patient role (directly, or by Patient "Invite as User") is a Website User.
 - [x] The patch makes existing System-User logins whose roles are all portal roles Website Users,
       enabled or not, keeping their roles.
-- [x] Staff who also hold the Patient role stay System Users with their roles, and are listed in the
-      Error Log; portal-only logins and Administrator are not.
+- [x] Staff who also hold the Patient role stay System Users with their roles, and are counted in one
+      Error Log that names nobody; portal-only logins and Administrator are not counted.
+- [x] Moved logins are signed out; staff are not. Nothing but the type changes on a moved login.
+- [x] Desk access can't be turned back on for the Patient role; a re-created role gets none.
 - [x] Running it again changes nothing.
 - [x] `tests/test_user_enumeration.py` and specs/027 expect "Website User".
 
