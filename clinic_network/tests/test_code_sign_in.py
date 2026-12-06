@@ -19,6 +19,7 @@ from frappe.utils import add_to_date, now_datetime
 
 from clinic_network import messaging
 from clinic_network.auth import code as sign_in
+from clinic_network.messaging import providers
 from clinic_network.messaging.providers import mock
 from clinic_network.tests.fixtures import grant_clinic, make_two_clinics, make_user
 from clinic_network.tests.test_tenancy import EndToEndCase
@@ -52,7 +53,19 @@ def _codes(mocks) -> list[str]:
 	return [CODE.search(m["text"]).group(1) for m in mocks["email"].sent]
 
 
+def _plant(doc: dict) -> None:
+	"""An automation row as an admin could leave it, without its form's own checks."""
+	planted = frappe.get_doc(doc)
+	planted.name = f"Code test {doc['doctype']} {frappe.generate_hash(length=6)}"
+	planted.db_insert()
+
+
 class CodeCase(IntegrationTestCase):
+	"""Each test is undone on its own (Frappe rolls back once per class); outside real requests
+	nothing commits, as in MessagingCase."""
+
+	REQUESTS = False
+
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
@@ -64,25 +77,35 @@ class CodeCase(IntegrationTestCase):
 
 	def setUp(self):
 		super().setUp()
+		if not self.REQUESTS:
+			commit = patch.object(frappe.db, "commit")
+			commit.start()
+			self.addCleanup(commit.stop)
+			frappe.db.savepoint("code_test")
+			self.addCleanup(frappe.db.rollback, save_point="code_test")
 		frappe.db.delete(AUTH_CODE)
 		for company in (self.A, self.B):
 			frappe.db.set_value("Clinic Account", company, "status", "Active")
 			frappe.clear_document_cache("Clinic Account", company)
 
-	def request(self, identifier, clinic=None):
+	def ask(self, identifier, clinic=None):
 		sign_in.send_code(clinic or self.A, identifier)
 
-	def verify(self, identifier, code, clinic=None):
+	def check(self, identifier, code, clinic=None):
 		return sign_in.check_code(clinic or self.A, identifier, code)
 
 	@contextmanager
 	def mocked(self):
+		"""The Mock email provider, in this process and in the requests it makes (a request runs
+		with its own `frappe.local`, which `mock.use` alone doesn't reach)."""
 		with mock.use("email") as mocks:
-			yield mocks
+			real = providers.get
+			with patch.object(providers, "get", lambda channel: mocks.get(channel) or real(channel)):
+				yield mocks
 
 	def code_for(self, identifier=None, clinic=None) -> str:
 		with self.mocked() as m:
-			self.request(identifier or self.f.A.client, clinic)
+			self.ask(identifier or self.f.A.client, clinic)
 		codes = _codes(m)
 		self.assertEqual(len(codes), 1)
 		return codes[0]
@@ -103,7 +126,7 @@ class TestNoCodeReadable(CodeCase):
 			return captured[-1]
 
 		with patch.object(sign_in, "_new_code", spy):
-			self.request(identifier or self.f.A.client)
+			self.ask(identifier or self.f.A.client)
 		self.assertEqual(len(captured), 1)
 		return captured[0]
 
@@ -178,7 +201,7 @@ class TestNoCodeReadable(CodeCase):
 			"always_bcc": lambda: frappe.db.set_value(
 				"Email Account", OUTGOING, "always_bcc", "copy@platform.test"
 			),
-			"webhook": lambda: frappe.get_doc(
+			"webhook": lambda: _plant(
 				{
 					"doctype": "Webhook",
 					"webhook_doctype": "Email Queue",
@@ -186,25 +209,16 @@ class TestNoCodeReadable(CodeCase):
 					"request_url": "https://hooks.example.test/x",
 					"enabled": 1,
 				}
-			).insert(ignore_permissions=True),
-			"notification": lambda: frappe.db.set_value(
-				"Notification",
-				frappe.get_doc(
-					{
-						"doctype": "Notification",
-						"name": f"Queue watch {frappe.generate_hash(length=6)}",
-						"document_type": "Email Queue",
-						"event": "New",
-						"channel": "System Notification",
-						"subject": "queued",
-						"recipients": [{"receiver_by_role": "System Manager"}],
-						"enabled": 0,
-					}
-				)
-				.insert(ignore_permissions=True)
-				.name,
-				"enabled",
-				1,
+			),
+			"notification": lambda: _plant(
+				{
+					"doctype": "Notification",
+					"document_type": "Email Queue",
+					"event": "Value Change",
+					"channel": "System Notification",
+					"subject": "queued",
+					"enabled": 1,
+				}
 			),
 		}
 		for case, apply in cases.items():
@@ -215,13 +229,14 @@ class TestNoCodeReadable(CodeCase):
 				try:
 					apply()
 					with patch.object(sign_in, "_new_code", side_effect=AssertionError("a code was made")):
-						self.request(self.f.A.client)
+						self.ask(self.f.A.client)
 					self.assertEqual(frappe.db.count("Email Queue"), queued)
 					self.assertFalse(frappe.db.exists(AUTH_CODE))
 				finally:
 					frappe.flags.mute_emails = False
 					frappe.db.rollback(save_point=savepoint)
-					frappe.db.set_default("suspend_email_queue", 0)
+					# A rollback leaves the cached defaults as they were before it.
+					frappe.defaults.clear_defaults_cache("__default")
 
 	def test_clinic_staff_cant_read_the_codes(self):
 		self.sent_code()
@@ -234,9 +249,11 @@ class TestNoCodeInRequests(CodeCase, EndToEndCase):
 	"""Real requests: the code travels in a POST body only, and Frappe's request records (the API
 	Request Log, an Error Log's request metadata) never hold it."""
 
+	REQUESTS = True
+
 	def setUp(self):
 		super().setUp()
-		frappe.cache.delete_keys("rate-limit-counter")
+		frappe.cache.delete_keys("rl:")
 		frappe.db.set_single_value("System Settings", "log_api_requests", 1)
 		self.addCleanup(frappe.db.set_single_value, "System Settings", "log_api_requests", 0)
 		frappe.db.commit()
@@ -247,6 +264,7 @@ class TestNoCodeInRequests(CodeCase, EndToEndCase):
 		super().tearDown()
 
 	def test_get_is_refused(self):
+		"""Frappe refuses a method's other HTTP methods with a PermissionError."""
 		for path in (REQUEST, VERIFY):
 			with self.subTest(path=path):
 				response = self.request(
@@ -255,7 +273,7 @@ class TestNoCodeInRequests(CodeCase, EndToEndCase):
 					self.f.A.domain,
 					query_string={"identifier": self.f.A.client, "code": "123456"},
 				)
-				self.assertEqual(response.status_code, 405)
+				self.assertEqual(response.status_code, 403)
 
 	def test_an_error_during_sign_in_logs_no_code(self):
 		code = self.code_for()
@@ -289,12 +307,12 @@ class TestWhoGetsACode(CodeCase):
 			"+1 555 014 3001",
 		):
 			with self.subTest(identifier=identifier), self.mocked() as m:
-				self.request(identifier)
+				self.ask(identifier)
 				self.assertEqual([s["to"] for s in m["email"].sent], [self.f.A.client])
 
 	def test_the_log_names_the_client_and_no_value(self):
 		with self.mocked():
-			self.request(self.f.A.client)
+			self.ask(self.f.A.client)
 		log = frappe.get_all(LOG, filters={"purpose": "account"}, fields=["*"], order_by="creation desc")[0]
 		self.assertEqual((log.company, log.template, log.status), (self.A, sign_in.TEMPLATE, "Sent"))
 
@@ -303,15 +321,11 @@ class TestWhoGetsACode(CodeCase):
 			f"staff-patient-{frappe.generate_hash(length=6)}@clinic-a.test", ["Physician"]
 		)
 		grant_clinic(staff_patient, self.A)
-		frappe.get_doc(
-			{
-				"doctype": "Patient",
-				"first_name": "Staff Patient",
-				"sex": "Female",
-				"company": self.A,
-				"user_id": staff_patient,
-			}
+		linked = frappe.get_doc(
+			{"doctype": "Patient", "first_name": "Staff Patient", "sex": "Female", "company": self.A}
 		).insert()
+		# Tenancy refuses this link today; a site from before that check may still hold one.
+		frappe.db.set_value("Patient", linked.name, "user_id", staff_patient)
 		disabled = make_user(f"disabled-{frappe.generate_hash(length=6)}@example.test", [], "Website User")
 		frappe.get_doc(
 			{
@@ -344,58 +358,58 @@ class TestWhoGetsACode(CodeCase):
 		frappe.db.set_value("Clinic Account", self.A, "status", "Archived")
 		frappe.clear_document_cache("Clinic Account", self.A)
 		with self.mocked() as m:
-			self.request(self.f.A.client)
+			self.ask(self.f.A.client)
 		self.assertEqual(m["email"].sent, [])
 
 	def test_at_most_five_codes_an_hour_per_client(self):
 		with self.mocked() as m:
 			for _ in range(sign_in.CODES_PER_HOUR + 2):
-				self.request(self.f.A.client)
+				self.ask(self.f.A.client)
 		self.assertEqual(len(m["email"].sent), sign_in.CODES_PER_HOUR)
 
 
 class TestTheCode(CodeCase):
 	def test_the_right_code_signs_in_once(self):
 		code = self.code_for()
-		self.assertEqual(self.verify(self.f.A.client, code), self.f.A.client)
-		self.assertIsNone(self.verify(self.f.A.client, code))
+		self.assertEqual(self.check(self.f.A.client, code), self.f.A.client)
+		self.assertIsNone(self.check(self.f.A.client, code))
 
 	def test_by_mobile_too(self):
 		code = self.code_for(CLIENT_MOBILE)
-		self.assertEqual(self.verify("+1 (555) 014-3001", code), self.f.A.client)
+		self.assertEqual(self.check("+1 (555) 014-3001", code), self.f.A.client)
 
 	def test_only_on_the_clients_own_clinic(self):
 		code = self.code_for()
-		self.assertIsNone(self.verify(self.f.A.client, code, clinic=self.B))
+		self.assertIsNone(self.check(self.f.A.client, code, clinic=self.B))
 		self.assertIsNone(sign_in.check_code(None, self.f.A.client, code))
-		self.assertEqual(self.verify(self.f.A.client, code), self.f.A.client)
+		self.assertEqual(self.check(self.f.A.client, code), self.f.A.client)
 
 	def test_it_expires_after_ten_minutes(self):
 		code = self.code_for()
 		later = add_to_date(now_datetime(), minutes=sign_in.CODE_MINUTES, seconds=1)
 		with patch.object(sign_in, "now_datetime", return_value=later):
-			self.assertIsNone(self.verify(self.f.A.client, code))
+			self.assertIsNone(self.check(self.f.A.client, code))
 
 	def test_three_wrong_codes_lock_it_until_a_new_one(self):
 		code = self.code_for()
 		wrong = f"{(int(code) + 1) % 1000000:06d}"
 		for _ in range(sign_in.WRONG_CODES):
-			self.assertIsNone(self.verify(self.f.A.client, wrong))
-		self.assertIsNone(self.verify(self.f.A.client, code))  # locked
+			self.assertIsNone(self.check(self.f.A.client, wrong))
+		self.assertIsNone(self.check(self.f.A.client, code))  # locked
 		new = self.code_for()
-		self.assertEqual(self.verify(self.f.A.client, new), self.f.A.client)
+		self.assertEqual(self.check(self.f.A.client, new), self.f.A.client)
 
 	def test_a_new_code_replaces_the_old_one(self):
 		old = self.code_for()
 		new = self.code_for()
 		if old != new:
-			self.assertIsNone(self.verify(self.f.A.client, old))
-		self.assertEqual(self.verify(self.f.A.client, new), self.f.A.client)
+			self.assertIsNone(self.check(self.f.A.client, old))
+		self.assertEqual(self.check(self.f.A.client, new), self.f.A.client)
 
 	def test_a_client_who_stopped_being_one_cant_use_their_code(self):
 		code = self.code_for()
 		frappe.db.set_value("User", self.f.A.client, "enabled", 0)
-		self.assertIsNone(self.verify(self.f.A.client, code))
+		self.assertIsNone(self.check(self.f.A.client, code))
 
 	def test_codes_are_six_digits_from_a_secure_source(self):
 		with patch("secrets.randbelow", return_value=42) as drawn:
@@ -412,9 +426,11 @@ def _sid(response) -> tuple[str, str]:
 
 
 class TestSignInRequests(CodeCase, EndToEndCase):
+	REQUESTS = True
+
 	def setUp(self):
 		super().setUp()
-		frappe.cache.delete_keys("rate-limit-counter")
+		frappe.cache.delete_keys("rl:")
 		frappe.db.commit()
 
 	def tearDown(self):
@@ -508,8 +524,9 @@ class TestSignInRequests(CodeCase, EndToEndCase):
 		data = frappe.cache.hget("session", key)
 		data["last_updated"] = then
 		frappe.cache.hset("session", key, data)
-		table = frappe.qb.DocType("Sessions")
-		stored = frappe.parse_json(frappe.db.get_value("Sessions", {"sid": key}, "sessiondata"))
+		table = frappe.qb.DocType("Sessions")  # a table with no DocType
+		row = frappe.qb.from_(table).select(table.sessiondata).where(table.sid == key).run()
+		stored = frappe.parse_json(row[0][0])
 		stored["last_updated"] = str(then)
 		frappe.qb.update(table).set(table.sessiondata, json.dumps(stored, default=str)).set(
 			table.lastupdate, then
@@ -546,7 +563,7 @@ class TestCleanUp(CodeCase):
 			patch("clinic_network.messaging.providers.email._close"),  # as if the worker died
 			patch.object(sign_in, "_new_code", return_value="246813"),
 		):
-			self.request(self.f.A.client)
+			self.ask(self.f.A.client)
 		log = frappe.get_all(LOG, filters={"purpose": "account"}, pluck="name", order_by="creation desc")[0]
 		queue = frappe.get_all("Email Queue", filters={"reference_name": log}, pluck="name")
 		self.assertIn("246813", frappe.db.get_value("Email Queue", queue[0], "message"))

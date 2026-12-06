@@ -117,6 +117,20 @@ _MISSED_FOLLOWUP = Template(
 		"Take care."
 	},
 )
+# `account` (specs/050-code-sign-in): email only, never copied to WhatsApp, never through api.send.
+# The one kind of template whose variable is a credential: the person asked for it, and the email is
+# redacted once sent (contract §1).
+_SIGN_IN_CODE = Template(
+	name="sign_in_code",
+	purpose="account",
+	variables=("code",),
+	subject={"en": "Your sign-in code"},
+	text={
+		"en": "Your sign-in code is {{ code }}\n"
+		"It works for 10 minutes, once. Never share it: nobody from your clinic will ask you for it.\n"
+		"If you didn't ask for it, you can ignore this email."
+	},
+)
 
 TEMPLATES: dict[str, Template] = {
 	t.name: t
@@ -127,6 +141,7 @@ TEMPLATES: dict[str, Template] = {
 		_BOOKING_CONFIRMED,
 		_CHECKIN_DUE,
 		_MISSED_FOLLOWUP,
+		_SIGN_IN_CODE,
 	)
 }
 
