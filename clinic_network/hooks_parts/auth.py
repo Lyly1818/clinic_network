@@ -5,4 +5,6 @@ clinic_scope = {"platform": ["Clinic Auth Code"]}  # keyed hashes only; no clini
 # A shared device's session ends 15 minutes after its last request.
 before_request = ["clinic_network.auth.code.end_idle_shared_session"]
 
-scheduler_events = {"hourly": ["clinic_network.auth.code.clean_up"]}
+# Every 10 minutes (review of #050, L6): a code email left unredacted is redacted soon after its code
+# expires.
+scheduler_events = {"cron": {"*/10 * * * *": ["clinic_network.auth.code.clean_up"]}}

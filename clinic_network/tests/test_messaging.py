@@ -594,10 +594,11 @@ class TestTemplates(IntegrationTestCase):
 						self.assertNotIn(word, text.lower())
 
 	def test_no_variable_is_a_credential(self):
-		"""Except an `account` template's (a sign-in code, specs/050): the person asked for it, it goes
-		by email only, never through api.send nor to WhatsApp, and its email is redacted once sent."""
+		"""Except the sign-in code's (specs/050), by name: the person asked for it, it goes by email
+		only, never through api.send nor to WhatsApp, and its email is redacted once sent. Any other
+		account template (a receipt) is still checked."""
 		for t in templates.TEMPLATES.values():
-			if t.purpose == "account":
+			if t.name == "sign_in_code":
 				continue
 			for variable in t.variables:
 				for word in CREDENTIAL_WORDS:

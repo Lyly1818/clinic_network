@@ -10,14 +10,14 @@ Message Log, Error Log, the request log, the cache, the code's own record.
 import hashlib
 import json
 import re
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
-from frappe.utils import add_to_date, now_datetime
+from frappe.utils import add_to_date, get_datetime, now_datetime, time_diff_in_seconds
 
-from clinic_network import messaging
+from clinic_network import messaging, tenancy
 from clinic_network.auth import code as sign_in
 from clinic_network.messaging import providers
 from clinic_network.messaging.providers import mock
@@ -88,8 +88,11 @@ class CodeCase(IntegrationTestCase):
 			frappe.db.set_value("Clinic Account", company, "status", "Active")
 			frappe.clear_document_cache("Clinic Account", company)
 
-	def ask(self, identifier, clinic=None):
-		sign_in.send_code(clinic or self.A, identifier)
+	def ask(self, identifier, clinic=None, address=None):
+		"""Each ask from a fresh address unless one is given (one address may ask 2 codes an hour)."""
+		if address is None:
+			address = f"198.51.100.{frappe.generate_hash(length=6)}"  # synthetic
+		sign_in.send_code(clinic or self.A, identifier, address)
 
 	def check(self, identifier, code, clinic=None):
 		return sign_in.check_code(clinic or self.A, identifier, code)
@@ -220,9 +223,37 @@ class TestNoCodeReadable(CodeCase):
 					"enabled": 1,
 				}
 			),
+			"server_script": lambda: _plant(
+				{
+					"doctype": "Server Script",
+					"script_type": "DocType Event",
+					"reference_doctype": "Email Queue",
+					"doctype_event": "After Insert",
+					"script": "pass",
+					"disabled": 0,
+				}
+			),
+			# review L1: copies the review found the first list missed
+			"sent_folder": lambda: frappe.db.set_value(
+				"Email Account",
+				OUTGOING,
+				{"append_emails_to_sent_folder": 1, "enable_incoming": 1, "use_imap": 1},
+			),
+			"override_email_send": lambda: stack.enter_context(
+				patch(
+					"frappe.get_hooks",
+					side_effect=lambda hook=None, *a, _real=frappe.get_hooks, **k: (
+						["other_app.mail.send"] if hook == "override_email_send" else _real(hook, *a, **k)
+					),
+				)
+			),
 		}
+		if frappe.db.table_exists("Flow Trigger"):
+			cases["flow_trigger"] = lambda: _plant(
+				{"doctype": "Flow Trigger", "target_doctype": "Email Queue", "enabled": 1}
+			)
 		for case, apply in cases.items():
-			with self.subTest(case=case):
+			with self.subTest(case=case), ExitStack() as stack:
 				savepoint = f"sp_{case}"
 				frappe.db.savepoint(savepoint)
 				queued = frappe.db.count("Email Queue")
@@ -274,6 +305,25 @@ class TestNoCodeInRequests(CodeCase, EndToEndCase):
 					query_string={"identifier": self.f.A.client, "code": "123456"},
 				)
 				self.assertEqual(response.status_code, 403)
+
+	def test_the_values_are_gone_before_the_rate_limiter_runs(self):
+		"""Review L3: the rate limiter runs before the method and can fail with an Error Log, which
+		records the request's form data."""
+		seen = []
+
+		def counted(*args, **kwargs):
+			seen.append(dict(frappe.form_dict))
+			return 1
+
+		with patch.object(frappe.cache, "incrby", side_effect=counted):
+			for path in (REQUEST, VERIFY):
+				self.request(
+					"post", path, self.f.A.domain, json={"identifier": self.f.A.client, "code": "123456"}
+				)
+		self.assertEqual(len(seen), 2)
+		for form in seen:
+			self.assertNotIn("identifier", form)
+			self.assertNotIn("code", form)
 
 	def test_an_error_during_sign_in_logs_no_code(self):
 		code = self.code_for()
@@ -367,6 +417,48 @@ class TestWhoGetsACode(CodeCase):
 				self.ask(self.f.A.client)
 		self.assertEqual(len(m["email"].sent), sign_in.CODES_PER_HOUR)
 
+	def test_the_limit_counts_the_client_whatever_they_typed(self):
+		"""Review M1: by email and by mobile, one budget and one live code."""
+		with self.mocked() as m:
+			for _ in range(sign_in.CODES_PER_HOUR):
+				self.ask(self.f.A.client)
+				self.ask(CLIENT_MOBILE)
+		self.assertEqual(len(m["email"].sent), sign_in.CODES_PER_HOUR)
+		self.assertEqual(frappe.db.count(AUTH_CODE, {"status": "Active"}), 1)
+
+	def test_a_code_by_mobile_replaces_the_code_by_email(self):
+		by_email = self.code_for()
+		by_mobile = self.code_for(CLIENT_MOBILE)
+		if by_email != by_mobile:
+			self.assertIsNone(self.check(self.f.A.client, by_email))
+		self.assertEqual(self.check(CLIENT_MOBILE, by_mobile), self.f.A.client)
+
+	def test_at_most_ten_codes_a_day_per_client(self):
+		"""Review M1: guesses don't renew without end. Reaching the day's limit is logged once,
+		naming nobody."""
+		title = "Code sign-in: a client reached the day's code limit"
+		frappe.db.delete("Error Log", {"method": title})
+		with self.mocked() as m:
+			for _ in range(2):
+				for _ in range(sign_in.CODES_PER_HOUR):
+					self.ask(self.f.A.client)
+				earlier = add_to_date(now_datetime(), hours=-2)
+				frappe.db.set_value(AUTH_CODE, {"company": self.A}, "creation", earlier)
+			self.ask(self.f.A.client)
+		self.assertEqual(len(m["email"].sent), sign_in.CODES_PER_DAY)
+		logs = frappe.get_all("Error Log", filters={"method": title}, pluck="error")
+		self.assertEqual(len(logs), 1)
+		self.assertNotIn(self.f.A.client, logs[0])
+
+	def test_one_address_cant_spend_a_clients_hourly_budget(self):
+		"""Review M2: one address asks 2 codes an hour for a client; the client still gets theirs."""
+		with self.mocked() as m:
+			for _ in range(sign_in.CODES_PER_HOUR):
+				self.ask(self.f.A.client, address="203.0.113.7")
+			self.assertEqual(len(m["email"].sent), sign_in.CODES_PER_ADDRESS)
+			self.ask(self.f.A.client, address="192.0.2.10")
+		self.assertEqual(len(m["email"].sent), sign_in.CODES_PER_ADDRESS + 1)
+
 
 class TestTheCode(CodeCase):
 	def test_the_right_code_signs_in_once(self):
@@ -405,6 +497,15 @@ class TestTheCode(CodeCase):
 		if old != new:
 			self.assertIsNone(self.check(self.f.A.client, old))
 		self.assertEqual(self.check(self.f.A.client, new), self.f.A.client)
+
+	def test_a_code_signs_in_only_the_client_it_was_sent_to(self):
+		"""Review L2: the mobile names another client by the time the code is checked."""
+		code = self.code_for(CLIENT_MOBILE)
+		other = make_user(f"other-client-{frappe.generate_hash(length=6)}@example.test", [], "Website User")
+		frappe.db.set_value("Patient", self.f.A.portal_patient, "user_id", other)
+		tenancy.clear_membership_cache()  # a new request would start without it
+		self.assertEqual(sign_in._client(self.A, CLIENT_MOBILE), other)  # a portal client of A now
+		self.assertIsNone(self.check(CLIENT_MOBILE, code))
 
 	def test_a_client_who_stopped_being_one_cant_use_their_code(self):
 		code = self.code_for()
@@ -452,13 +553,19 @@ class TestSignInRequests(CodeCase, EndToEndCase):
 		)
 
 	def whoami(self, sid, host=None):
-		response = self.request(
+		response = self.whoami_response(sid, host)
+		return response.json.get("message") if response.status_code == 200 else None
+
+	def whoami_response(self, sid, host=None):
+		"""Buffered: the response is closed in the request's own thread, so Frappe's after-response
+		work (writing the session's last request back) runs as it does for a real request."""
+		return self.request(
 			"get",
 			"/api/method/frappe.auth.get_logged_user",
 			host or self.f.A.domain,
 			headers={"Cookie": f"sid={sid}"},
+			buffered=True,
 		)
-		return response.json.get("message") if response.status_code == 200 else None
 
 	def test_the_same_answer_for_anyone(self):
 		answers = set()
@@ -473,8 +580,33 @@ class TestSignInRequests(CodeCase, EndToEndCase):
 		self.assertEqual(response.status_code, 200)
 		sid, cookie = _sid(response)
 		self.assertIn("Max-Age", cookie)  # remembered, as Frappe's own sign-in
-		self.assertEqual(self.whoami(sid), self.f.A.client)
+		later = self.whoami_response(sid)
+		self.assertEqual(later.json.get("message"), self.f.A.client)
+		self.assertIn("Max-Age", _sid(later)[1])
 		self.assertIsNone(self.whoami(sid, self.f.B.domain))
+
+	def test_the_work_runs_after_the_response(self):
+		"""Review T6: nothing is looked up or sent before the answer goes."""
+		callbacks = []
+		with (
+			self.mocked() as m,
+			patch.object(sign_in, "commit_after_response", side_effect=callbacks.append),
+		):
+			response = self.post(REQUEST, self.f.A.domain, identifier=self.f.A.client)
+			self.assertEqual(response.status_code, 200)
+			self.assertEqual((m["email"].sent, frappe.db.count(AUTH_CODE)), ([], 0))
+			self.assertEqual(len(callbacks), 1)
+			callbacks[0]()
+		self.assertEqual(len(m["email"].sent), 1)
+
+	def test_checks_are_rate_limited_by_address(self):
+		"""Review T8."""
+		statuses = [
+			self.post(VERIFY, self.f.A.domain, identifier="nobody@example.test", code="000000").status_code
+			for _ in range(sign_in.VERIFIES_PER_IP + 1)
+		]
+		self.assertEqual(statuses[-1], 429)
+		self.assertNotIn(429, statuses[:-1])
 
 	def test_a_wrong_code_is_refused_with_one_answer(self):
 		with self.mocked():
@@ -499,31 +631,49 @@ class TestSignInRequests(CodeCase, EndToEndCase):
 		sid, cookie = _sid(response)
 		self.assertNotIn("Max-Age", cookie)
 		self.assertNotIn("Expires", cookie)
-		self.assertEqual(self.whoami(sid), self.f.A.client)
+		later = self.whoami_response(sid)
+		self.assertEqual(later.json.get("message"), self.f.A.client)
+		# review H1: Frappe sets the cookie again on every request; it stays a session cookie
+		self.assertNotIn("Max-Age", _sid(later)[1])
+		self.assertNotIn("Expires", _sid(later)[1])
 		self._idle(sid, minutes=sign_in.SHARED_IDLE_MINUTES + 1)
 		self.assertIsNone(self.whoami(sid))
 
 	def test_a_shared_device_session_stays_while_used(self):
+		"""Review T3: each request writes the last request back, in the cache and in the table."""
 		sid, _ = _sid(self.signed_in(shared=True))
 		self._idle(sid, minutes=sign_in.SHARED_IDLE_MINUTES - 2)
 		self.assertEqual(self.whoami(sid), self.f.A.client)
-		self._idle(sid, minutes=sign_in.SHARED_IDLE_MINUTES - 2)  # counted from the last request
-		self.assertEqual(self.whoami(sid), self.f.A.client)
+		for stored in self._last_updated(sid):
+			self.assertLess(abs(time_diff_in_seconds(now_datetime(), stored)), 60)
 
 	def test_an_ordinary_session_isnt_ended_after_fifteen_minutes(self):
 		sid, _ = _sid(self.signed_in())
 		self._idle(sid, minutes=sign_in.SHARED_IDLE_MINUTES + 1)
 		self.assertEqual(self.whoami(sid), self.f.A.client)
 
+	def _last_updated(self, sid) -> list:
+		"""The session's last request, as the cache and the table hold it."""
+		from frappe.utils.data import sha256_hash
+
+		key = sha256_hash(sid)
+		table = frappe.qb.DocType("Sessions")
+		frappe.db.rollback()  # see the request's commits
+		row = frappe.qb.from_(table).select(table.sessiondata).where(table.sid == key).run()
+		return [
+			get_datetime(frappe.cache.hget("session", key)["last_updated"]),
+			get_datetime(frappe.parse_json(row[0][0])["last_updated"]),
+		]
+
 	def _idle(self, sid, minutes):
-		"""Move the session's last request `minutes` back, in the cache and in the table."""
+		"""Move the session's last request `minutes` back in the table, and drop it from the cache:
+		read back from the table, only `end_idle_shared_session` ends it (Frappe's own expiry check
+		covers the cache only; review T2)."""
 		from frappe.utils.data import sha256_hash
 
 		then = add_to_date(now_datetime(), minutes=-minutes)
 		key = sha256_hash(sid)
-		data = frappe.cache.hget("session", key)
-		data["last_updated"] = then
-		frappe.cache.hset("session", key, data)
+		frappe.cache.hdel("session", key)
 		table = frappe.qb.DocType("Sessions")  # a table with no DocType
 		row = frappe.qb.from_(table).select(table.sessiondata).where(table.sid == key).run()
 		stored = frappe.parse_json(row[0][0])
@@ -574,3 +724,48 @@ class TestCleanUp(CodeCase):
 		row = frappe.db.get_value("Email Queue", queue[0], ["status", "message"], as_dict=True)
 		self.assertEqual(row.status, "Error")
 		self.assertNotIn("246813", row.message)
+
+	def stuck(self, code: str) -> tuple[str, str]:
+		"""A code email whose row kept its body: the log and the Email Queue row."""
+		from frappe.email.doctype.email_queue.email_queue import EmailQueue
+
+		with (
+			patch.object(EmailQueue, "send", lambda queue, *a, **k: None),
+			patch("clinic_network.messaging.providers.email._close"),
+			patch.object(sign_in, "_new_code", return_value=code),
+		):
+			self.ask(self.f.A.client)
+		log = frappe.get_all(LOG, filters={"purpose": "account"}, pluck="name", order_by="creation desc")[0]
+		return log, frappe.get_all("Email Queue", filters={"reference_name": log}, pluck="name")[0]
+
+	def test_a_sent_email_whose_redaction_failed_is_redacted(self):
+		"""Review L6: Frappe only logs a failed redaction; the row is Sent with the code in it."""
+		log, queue = self.stuck("135792")
+		frappe.db.set_value("Email Queue", queue, "status", "Sent")
+		frappe.db.set_value(
+			LOG, log, "creation", add_to_date(now_datetime(), minutes=-(sign_in.CODE_MINUTES + 1))
+		)
+		sign_in.clean_up()
+		row = frappe.db.get_value("Email Queue", queue, ["status", "message"], as_dict=True)
+		self.assertEqual(row.status, "Sent")
+		self.assertNotIn("135792", row.message)
+
+	def test_a_send_in_progress_and_other_emails_are_left_alone(self):
+		"""Review T5: a code email under 10 minutes old, and an email that isn't a code's."""
+		_, queue = self.stuck("975318")
+		frappe.db.set_value("Email Queue", queue, "status", "Sending")
+		other = frappe.sendmail(
+			recipients=["someone@example.test"], subject="Not a code", message="Hello 864213", now=False
+		)
+		frappe.db.set_value(
+			"Email Queue",
+			other.name,
+			"creation",
+			add_to_date(now_datetime(), hours=-1),
+			update_modified=False,
+		)
+		sign_in.clean_up()
+		row = frappe.db.get_value("Email Queue", queue, ["status", "message"], as_dict=True)
+		self.assertEqual(row.status, "Sending")
+		self.assertIn("975318", row.message)
+		self.assertIn("864213", frappe.db.get_value("Email Queue", other.name, "message"))

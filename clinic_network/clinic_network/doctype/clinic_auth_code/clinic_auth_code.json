@@ -1,7 +1,7 @@
 {
  "actions": [],
  "autoname": "hash",
- "creation": "2026-12-06 03:00:00.000000",
+ "creation": "2026-12-05 03:00:00.000000",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -10,6 +10,8 @@
   "expires_at",
   "wrong_codes",
   "identifier_hash",
+  "user_hash",
+  "address_hash",
   "salt",
   "code_hash"
  ],
@@ -65,6 +67,24 @@
    "no_copy": 1
   },
   {
+   "fieldname": "user_hash",
+   "fieldtype": "Data",
+   "label": "Client Hash",
+   "description": "HMAC-SHA256 of the clinic and the client's login, keyed from the clinic master key: the limits count codes per client, whatever they typed, and a code signs in only the client it was sent to.",
+   "reqd": 1,
+   "search_index": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "address_hash",
+   "fieldtype": "Data",
+   "label": "Address Hash",
+   "description": "HMAC-SHA256 of the clinic and the address that asked for the code, keyed from the clinic master key: one address may ask only a few codes an hour for a client.",
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
    "fieldname": "salt",
    "fieldtype": "Data",
    "label": "Salt",
@@ -84,7 +104,7 @@
  ],
  "in_create": 1,
  "links": [],
- "modified": "2026-12-06 03:00:00.000000",
+ "modified": "2026-12-05 03:00:00.000000",
  "modified_by": "Administrator",
  "module": "Clinic Network",
  "name": "Clinic Auth Code",

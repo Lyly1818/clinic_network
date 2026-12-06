@@ -21,16 +21,22 @@ never stored) of the identifier and of the code; the code and identifier are dro
 form data before anything could log it; nothing is cached or queued as a job. A code isn't made at all
 while an email would wait in the queue or be copied (sending suspended or muted, an Always BCC, an
 automation on Email Queue).
+
+Limits (review of #050, M1, M2): per client, whatever identifier they typed, one live code, at most 5
+codes an hour and 10 a day; per client and asking address, at most 2 codes an hour, so one address
+can't spend a client's whole hourly budget; 3 wrong codes lock a code. Per address, 20 requests and 30
+checks an hour. A code signs in only the client it was sent to (L2).
 """
 
 import hashlib
 import hmac
 import secrets
-from functools import partial
+from functools import partial, wraps
 
 import frappe
 from frappe import _
 from frappe.database.utils import commit_after_response
+from frappe.email.doctype.email_queue.email_queue import REDACTED_MESSAGE
 from frappe.rate_limiter import rate_limit
 from frappe.utils import add_to_date, get_datetime, now_datetime, time_diff_in_seconds
 
@@ -42,9 +48,12 @@ CODE_DIGITS = 6
 CODE_MINUTES = 10
 WRONG_CODES = 3
 CODES_PER_HOUR = 5  # per client and clinic
+CODES_PER_DAY = 10  # per client and clinic
+CODES_PER_ADDRESS = 2  # per hour, per client and asking address
 REQUESTS_PER_IP = 20  # per hour, request_code
 VERIFIES_PER_IP = 30  # per hour, verify_code
 SHARED_IDLE_MINUTES = 15
+KEEP_HOURS = 24  # codes are counted for a day, then deleted
 SHARED_FLAG = "clinic_shared_device"
 ACTIVE, USED, LOCKED, REPLACED, EXPIRED = "Active", "Used", "Locked", "Replaced", "Expired"
 # The kinds of automation that would get an Email Queue row, message included (as for reset links).
@@ -55,24 +64,41 @@ EMAIL_QUEUE_AUTOMATIONS = {
 	"Server Script": {"reference_doctype": "Email Queue", "disabled": 0},
 }
 SECRET_FIELDS = ("identifier", "code")
+SEND_LOCK_SECONDS = 60
 
 
 # --- endpoints -------------------------------------------------------------------------------------
 
 
+def _without_secrets(fn):
+	"""Drops the identifier and the code from the request's form data before anything else runs
+	(review L3: the rate limiter, which can fail with an Error Log, runs before the method). Frappe
+	has already passed them to the method as arguments, and records the form data with any Error Log
+	made during the request."""
+
+	@wraps(fn)
+	def wrapper(*args, **kwargs):
+		for key in SECRET_FIELDS:
+			frappe.form_dict.pop(key, None)
+		return fn(*args, **kwargs)
+
+	return wrapper
+
+
 # Reviewed guest endpoints (specs/050): same answer for anyone, rate-limited by address.
 @frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
+@_without_secrets
 @rate_limit(limit=REQUESTS_PER_IP, seconds=60 * 60)
 def request_code(identifier: str | None = None) -> dict:
-	_drop_from_request()
-	commit_after_response(partial(send_code, tenancy.request_clinic(), identifier))
+	clinic, address = tenancy.request_clinic(), frappe.local.request_ip
+	commit_after_response(partial(send_code, clinic, identifier, address))
 	return {"status": "sent"}
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
+@_without_secrets
 @rate_limit(limit=VERIFIES_PER_IP, seconds=60 * 60)
 def verify_code(identifier: str | None = None, code: str | None = None, shared_device: int = 0) -> dict:
-	_drop_from_request()
 	user = check_code(tenancy.request_clinic(), identifier, code)
 	# The attempt is on record whatever follows: the refusal below rolls the request back.
 	frappe.db.commit()  # nosemgrep: frappe-manual-commit
@@ -84,18 +110,12 @@ def verify_code(identifier: str | None = None, code: str | None = None, shared_d
 	return {"status": "signed_in"}
 
 
-def _drop_from_request() -> None:
-	"""Frappe records the request's form data with any Error Log made during it."""
-	for key in SECRET_FIELDS:
-		frappe.form_dict.pop(key, None)
-
-
 # --- sending ---------------------------------------------------------------------------------------
 
 
-def send_code(clinic: str | None, identifier: str | None) -> None:
+def send_code(clinic: str | None, identifier: str | None, address: str | None = None) -> None:
 	"""A new code for the one portal client of `clinic` that `identifier` names, by email; nothing
-	otherwise. Never raises for who it is."""
+	otherwise. `address` is the asking address. Never raises for who it is."""
 	if not clinic or not lifecycle.can(clinic, "sign_in"):
 		return
 	if reason := email_unsafe():
@@ -108,24 +128,43 @@ def send_code(clinic: str | None, identifier: str | None) -> None:
 	client = _client(clinic, normalised)
 	if not client:
 		return
-	hashed = _hash("identifier", f"{clinic}\n{normalised}")
-	if _recent(clinic, hashed) >= CODES_PER_HOUR:
-		return
-	code = _new_code()
-	salt = secrets.token_hex(16)
-	with api.cross_clinic("code sign-in: new code"):
-		_close_active(clinic, hashed, REPLACED)
-		frappe.get_doc(
-			{
-				"doctype": DOCTYPE,
-				"company": clinic,
-				"identifier_hash": hashed,
-				"salt": salt,
-				"code_hash": _hash("code", f"{salt}\n{code}"),
-				"expires_at": add_to_date(now_datetime(), minutes=CODE_MINUTES),
-				"status": ACTIVE,
-			}
-		).insert(ignore_permissions=True)  # nosemgrep: clinic-ignore-permissions-outside-cross-clinic
+	user_hash = _hash("user", f"{clinic}\n{client}")
+	address_hash = _hash("address", f"{clinic}\n{address or ''}")
+	# One request at a time per client (review L5): the limits are counted and the new code is on
+	# record before the next request counts. The lock's name holds only the keyed hash.
+	with frappe.cache.lock(
+		frappe.cache.make_key(f"code-sign-in:{user_hash}"),
+		timeout=SEND_LOCK_SECONDS,
+		blocking_timeout=SEND_LOCK_SECONDS,
+	):
+		if not _within_limits(clinic, user_hash, address_hash):
+			return
+		code = _new_code()
+		salt = secrets.token_hex(16)
+		with api.cross_clinic("code sign-in: new code"):
+			_close_active(clinic, user_hash, REPLACED)
+			frappe.get_doc(
+				{
+					"doctype": DOCTYPE,
+					"company": clinic,
+					"identifier_hash": _hash("identifier", f"{clinic}\n{normalised}"),
+					"user_hash": user_hash,
+					"address_hash": address_hash,
+					"salt": salt,
+					"code_hash": _hash("code", f"{salt}\n{code}"),
+					"expires_at": add_to_date(now_datetime(), minutes=CODE_MINUTES),
+					"status": ACTIVE,
+				}
+			).insert(ignore_permissions=True)
+		# On record before the lock is let go (after the response: this request's own transaction).
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+	if _sent_today(clinic, user_hash) == CODES_PER_DAY:
+		# Once, when the day's last code goes: a person may see an attack. Names nobody.
+		frappe.log_error(
+			title="Code sign-in: a client reached the day's code limit",
+			message=f"A portal client of {clinic} was sent {CODES_PER_DAY} sign-in codes in 24 hours. "
+			"No more are sent to them until the oldest is a day old.",
+		)
 	messaging.send_account(clinic, ("User", client), TEMPLATE, {"code": code})
 
 
@@ -141,6 +180,13 @@ def email_unsafe() -> str | None:
 		return "Email Queue sending is suspended."
 	if frappe.db.exists("Email Account", {"enable_outgoing": 1, "always_bcc": ["is", "set"]}):
 		return "An outgoing Email Account copies every email to its Always BCC address."
+	if frappe.db.exists(
+		"Email Account",
+		{"enable_outgoing": 1, "append_emails_to_sent_folder": 1, "enable_incoming": 1, "use_imap": 1},
+	):
+		return "An outgoing Email Account copies every email to its mailbox's Sent folder."
+	if frappe.get_hooks("override_email_send"):
+		return "An installed app sends emails itself (override_email_send)."
 	for doctype, filters in EMAIL_QUEUE_AUTOMATIONS.items():
 		if frappe.db.table_exists(doctype) and frappe.db.exists(doctype, filters):
 			return f"An enabled {doctype} runs on Email Queue."
@@ -178,7 +224,11 @@ def check_code(clinic: str | None, identifier: str | None, code: str | None) -> 
 			row.db_set({"wrong_codes": wrong, "status": LOCKED if wrong >= WRONG_CODES else ACTIVE})
 			return None
 		row.db_set("status", USED)
-	return _client(clinic, normalised)
+	client = _client(clinic, normalised)
+	# Only the client it was sent to (review L2): the identifier may name someone else by now.
+	if not client or not hmac.compare_digest(_hash("user", f"{clinic}\n{client}"), row.user_hash or ""):
+		return None
+	return client
 
 
 # --- who -------------------------------------------------------------------------------------------
@@ -234,20 +284,29 @@ def _hash(kind: str, value: str) -> str:
 	return hmac.new(key, value.encode(), hashlib.sha256).hexdigest()
 
 
-def _recent(clinic: str, hashed: str) -> int:
-	return frappe.db.count(
-		DOCTYPE,
-		{
-			"company": clinic,
-			"identifier_hash": hashed,
-			"creation": [">", add_to_date(now_datetime(), hours=-1)],
-		},
+def _codes_since(hours: int, **filters) -> int:
+	return frappe.db.count(DOCTYPE, {**filters, "creation": [">", add_to_date(now_datetime(), hours=-hours)]})
+
+
+def _sent_today(clinic: str, user_hash: str) -> int:
+	return _codes_since(KEEP_HOURS, company=clinic, user_hash=user_hash)
+
+
+def _within_limits(clinic: str, user_hash: str, address_hash: str) -> bool:
+	"""Per client: 5 codes an hour, 10 a day. Per client and asking address: 2 an hour, so one
+	address can't spend the client's hourly budget (review M2)."""
+	return (
+		_codes_since(1, company=clinic, user_hash=user_hash) < CODES_PER_HOUR
+		and _sent_today(clinic, user_hash) < CODES_PER_DAY
+		and _codes_since(1, company=clinic, user_hash=user_hash, address_hash=address_hash)
+		< CODES_PER_ADDRESS
 	)
 
 
-def _close_active(clinic: str, hashed: str, status: str) -> None:
+def _close_active(clinic: str, user_hash: str, status: str) -> None:
+	"""A client has one live code: a new one replaces it, whichever identifier either named."""
 	for name in frappe.get_all(
-		DOCTYPE, filters={"company": clinic, "identifier_hash": hashed, "status": ACTIVE}, pluck="name"
+		DOCTYPE, filters={"company": clinic, "user_hash": user_hash, "status": ACTIVE}, pluck="name"
 	):
 		frappe.db.set_value(DOCTYPE, name, "status", status, update_modified=False)
 
@@ -279,17 +338,19 @@ def end_idle_shared_session() -> None:
 		return
 	# Frappe writes a session's last request back at most every 10 minutes; a shared device's every time.
 	frappe.local.session_obj._update_in_cache = True
+	# Frappe sets the sid cookie again on every request, with System Settings' expiry: a shared
+	# device's stays a session cookie (review H1).
+	frappe.local.cookie_manager.set_cookie("sid", frappe.session.sid, httponly=True)
 
 
 # --- clean-up --------------------------------------------------------------------------------------
 
-KEEP_HOURS = 24
-
 
 def clean_up() -> None:
-	"""Hourly: codes older than a day are deleted (only their hashes ever existed). An account email
-	whose send never finished (a worker that died mid-send leaves its row "Sending", body and all) is
-	closed and redacted once its code has expired."""
+	"""Every 10 minutes: codes older than a day are deleted (only their hashes ever existed). An
+	account email still holding its body once its code has expired is redacted (review L6): a send
+	that never finished (a worker that died mid-send leaves the row "Sending", body and all) is also
+	closed, and a Sent row whose redaction failed is redacted."""
 	with api.cross_clinic("code sign-in: clean-up"):
 		frappe.db.delete(DOCTYPE, {"creation": ["<", add_to_date(now_datetime(), hours=-KEEP_HOURS)]})
 		logs = frappe.get_all(
@@ -308,14 +369,15 @@ def clean_up() -> None:
 		)
 		if not logs:
 			return
-		for name in frappe.get_all(
+		for row in frappe.get_all(
 			"Email Queue",
 			filters={
 				"reference_doctype": messaging.LOG,
 				"reference_name": ["in", logs],
-				"status": ["not in", ["Sent", "Error"]],
+				"message": ["not like", f"%{REDACTED_MESSAGE}%"],
 			},
-			pluck="name",
+			fields=["name", "status"],
 		):
-			frappe.db.set_value("Email Queue", name, "status", "Error", update_modified=False)
-			frappe.get_doc("Email Queue", name).redact_message()
+			if row.status not in ("Sent", "Error"):
+				frappe.db.set_value("Email Queue", row.name, "status", "Error", update_modified=False)
+			frappe.get_doc("Email Queue", row.name).redact_message()
