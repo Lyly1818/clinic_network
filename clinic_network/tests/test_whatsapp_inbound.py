@@ -17,7 +17,7 @@ from frappe.tests.test_api import FrappeAPITestCase, make_request
 from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Request
 
-from clinic_network import scope
+from clinic_network import messaging, scope
 from clinic_network.messaging import inbound, webhook, whatsapp
 from clinic_network.tests.fixtures import grant_clinic, make_user
 from clinic_network.tests.test_messaging import MARKER, MOBILE, consent
@@ -158,7 +158,9 @@ class InboundCase(WhatsAppCase):
 		frappe.db.delete("Notification Log", {"subject": ["like", "New WhatsApp message%"]})
 		frappe.db.delete("ToDo", {"description": "written by a failing hook"})
 		# a test gives the portal patient the same number; the class shares its writes
-		frappe.db.set_value("Patient", self.f.A.portal_patient, "mobile", None)
+		frappe.db.set_value(
+			"Patient", self.f.A.portal_patient, {"mobile": None, messaging.MOBILE_FIELD: None}
+		)
 
 	def sent(self, company=None, wamid="wamid.OUT-A", **send):
 		"""A Sent WhatsApp log of the clinic, through the real provider (only the Graph POST patched)."""
@@ -653,7 +655,9 @@ class TestInbound(InboundCase):
 		self.assertEqual(calls[0][1]["booking_reference"], "LM-0A1B2C")
 
 	def test_a_number_of_several_patients_names_none(self):
-		frappe.db.set_value("Patient", self.f.A.portal_patient, "mobile", MOBILE)
+		doc = frappe.get_doc("Patient", self.f.A.portal_patient)
+		doc.mobile = MOBILE
+		doc.save()
 		account = self.approved()
 		post(payload(change(account, messages=[text_message("wamid.IN-1", "hello")])))
 		self.assertIsNone(self.stored()[0].patient)

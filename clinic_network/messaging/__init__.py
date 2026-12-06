@@ -40,6 +40,9 @@ VALUES_KEPT_HOURS = 72  # after Sent with no later status (contract §1)
 NO_OUTCOME_MINUTES = 60  # an attempt that never reported back
 LOST_JOB_MINUTES = 10  # a Queued log never attempted
 MAX_JOB_ERRORS = 3  # delivery jobs that failed before any attempt: then the log is Failed (review L1)
+MOBILE_FIELD = "mobile_e164"  # Patient: the mobile in E.164, indexed, for inbound matches (spec 048)
+RESYNC_BATCH = 1000
+RESYNC = "clinic_network.messaging.resync_mobile_numbers"
 CONSENT_HOOK = "clinic_messaging_consent"
 RECIPIENT_HOOK = "clinic_message_recipients"
 ADMIN_ROLE = "Clinic Admin"
@@ -227,6 +230,63 @@ def e164(number: str | None, company: str | None) -> str | None:
 			return None
 		digits = code + digits[1:]
 	return digits if re.fullmatch(r"\+[1-9]\d{7,14}", digits) else None
+
+
+def set_mobile_number(doc, method=None):
+	"""Patient validate (spec 048): `mobile_e164` follows `mobile` on every save; nobody types it."""
+	if doc.meta.has_field(MOBILE_FIELD):
+		doc.set(MOBILE_FIELD, e164(doc.get("mobile"), doc.get("company")))
+
+
+def resync_mobile_numbers(company: str | None = None) -> None:
+	"""Daily, and for one clinic when its country changes (spec 048): set `mobile_e164` where it no
+	longer follows `mobile`, after writes that skip the controller (a restore, a direct write) or a
+	new country code. Right rows, and every row's `modified`, are left alone; each batch commits."""
+	if not frappe.get_meta("Patient").has_field(MOBILE_FIELD):
+		return
+	last = ""
+	while True:
+		with api.cross_clinic("messaging: resync patients' mobile numbers"):
+			filters = [["name", ">", last]] + ([["company", "=", company]] if company else [])
+			rows = frappe.get_all(
+				"Patient",
+				filters=filters,
+				fields=["name", "company", "mobile", MOBILE_FIELD],
+				order_by="name asc",
+				limit=RESYNC_BATCH,
+			)
+			for row in rows:
+				value = e164(row.mobile, row.company)
+				if (row.get(MOBILE_FIELD) or None) != value:
+					# Only if the mobile is still the one read: a save since then set it already
+					# (review L1).
+					same = ["mobile", "=", row.mobile] if row.mobile else ["mobile", "is", "not set"]
+					frappe.db.set_value(
+						"Patient",
+						[["name", "=", row.name], same],
+						MOBILE_FIELD,
+						value,
+						update_modified=False,
+					)
+		if not rows:
+			return
+		last = rows[-1].name
+		# One batch's fixes at a time: a long run neither holds its locks nor loses them all (review L2).
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+
+
+def company_changed(doc, method=None):
+	"""Company on_update: a new country gives the clinic's national numbers another code (spec 048,
+	review M1)."""
+	if doc.has_value_changed("country"):
+		frappe.enqueue(
+			RESYNC,
+			company=doc.name,
+			queue="long",
+			job_id=f"clinic-mobile-resync::{doc.name}",
+			deduplicate=True,
+			enqueue_after_commit=True,
+		)
 
 
 def _country_code(company: str | None) -> str | None:
@@ -648,7 +708,8 @@ def tidy() -> None:
 
 
 def ensure_setup() -> None:
-	"""The channel records and Patient.communication_channels (contract §3)."""
+	"""The channel records, Patient.communication_channels (contract §3) and Patient.mobile_e164
+	(spec 048)."""
 	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
 	for channel in CONSENT_CHANNELS:
@@ -666,7 +727,22 @@ def ensure_setup() -> None:
 					"description": "Channels the client agreed to get reminders, booking messages and "
 					"check-ins on.",
 					"module": "Clinic Network",
-				}
+				},
+				{
+					"fieldname": MOBILE_FIELD,
+					"label": "Mobile (E.164)",
+					"fieldtype": "Data",
+					"insert_after": "mobile",
+					"read_only": 1,
+					"hidden": 1,
+					"search_index": 1,
+					"no_copy": 1,
+					"print_hide": 1,
+					"report_hide": 1,
+					"description": "The mobile in international form, to find the client a WhatsApp "
+					"message is from (spec 048).",
+					"module": "Clinic Network",
+				},
 			]
 		},
 		update=True,
