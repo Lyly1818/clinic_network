@@ -72,8 +72,6 @@ class CodeCase(IntegrationTestCase):
 		cls.f = make_two_clinics()
 		cls.A, cls.B = cls.f.A.company, cls.f.B.company
 		messaging.ensure_setup()
-		_outgoing_account()
-		frappe.db.set_value("Patient", cls.f.A.portal_patient, "mobile", CLIENT_MOBILE)
 
 	def setUp(self):
 		super().setUp()
@@ -83,6 +81,10 @@ class CodeCase(IntegrationTestCase):
 			self.addCleanup(commit.stop)
 			frappe.db.savepoint("code_test")
 			self.addCleanup(frappe.db.rollback, save_point="code_test")
+			# Undone with the test: the request classes commit, and an outgoing account or a mobile
+			# left on the site would change other apps' tests.
+			_outgoing_account()
+			frappe.db.set_value("Patient", self.f.A.portal_patient, "mobile", CLIENT_MOBILE)
 		frappe.db.delete(AUTH_CODE)
 		for company in (self.A, self.B):
 			frappe.db.set_value("Clinic Account", company, "status", "Active")
