@@ -26,7 +26,10 @@ clinic_scope = {
 	],
 }
 
-after_install = ["clinic_network.messaging.ensure_setup", f"{_WHATSAPP}.ensure_setup"]
+after_install = [
+	"clinic_network.messaging.ensure_setup",
+	f"{_WHATSAPP}.ensure_setup",
+]  # no resync: Patient.company doesn't exist yet, so the daily run fills an existing site (spec 048)
 after_migrate = [
 	"clinic_network.messaging.ensure_setup",
 	f"{_WHATSAPP}.ensure_setup",
@@ -36,6 +39,7 @@ after_migrate = [
 scheduler_events = {
 	"cron": {"* * * * *": ["clinic_network.messaging.run_due", "clinic_network.messaging.inbound.run_due"]},
 	"hourly": ["clinic_network.messaging.tidy", f"{_WHATSAPP}.sync"],
+	"daily": ["clinic_network.messaging.resync_mobile_numbers"],
 }
 
 # Only send() reaches Meta (contract §6): the provider flags its messages; nothing else sends.
@@ -51,6 +55,8 @@ override_whitelisted_methods = {
 	"frappe_whatsapp.frappe_whatsapp.api.flow_endpoint.handle_flow_request": f"{_WHATSAPP}.closed",
 }
 doc_events = {
+	"Patient": {"validate": "clinic_network.messaging.set_mobile_number"},  # spec 048
+	"Company": {"on_update": "clinic_network.messaging.company_changed"},  # spec 048
 	"WhatsApp Notification": dict(_REFUSE_SENDERS),
 	"Bulk WhatsApp Message": dict(_REFUSE_SENDERS),
 	"WhatsApp Flow": dict(_REFUSE_SENDERS),

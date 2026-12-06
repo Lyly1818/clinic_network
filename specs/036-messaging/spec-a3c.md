@@ -67,7 +67,7 @@ email and Mock; A3b ([spec-a3b.md](spec-a3b.md)) frappe_whatsapp, the copies and
   label maps back to its action id through that log's template and language; with no log, there
   is no action.
 - **`patient`:** the clinic's one Patient whose mobile normalises to `from_number`; None when
-  none or several.
+  none or several. (Spec 048: found by the indexed `Patient.mobile_e164`.)
 - **The hand-off** (contract §4, review M2): after the commit, one job per stored message
   (`clinic_network.messaging.inbound.process`), as Administrator inside
   `cross_clinic("inbound message")`, under the row's lock. It calls the `clinic_messaging_inbound`
@@ -149,5 +149,5 @@ email and Mock; A3b ([spec-a3b.md](spec-a3b.md)) frappe_whatsapp, the copies and
   the contract says), and Frappe also emails a Notification Log's subject to staff who have email
   alerts on. A neutral subject would keep the name out of mailboxes; it changes the contract's
   wording, so it's a person's call (review L4). The email's link is relative.
-- **Patient matching** reads the clinic's patients with a mobile for each message. Fine at launch
-  sizes; an indexed, normalised mobile is on the Later list (review L5).
+- **Patient matching** read the clinic's patients with a mobile for each message (review L5).
+  Since spec 048 it reads the indexed `Patient.mobile_e164` instead.

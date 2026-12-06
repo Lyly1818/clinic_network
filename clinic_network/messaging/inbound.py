@@ -166,13 +166,13 @@ def _action(log: str | None, label: str | None) -> str | None:
 
 
 def _patient(company: str, from_number: str) -> str | None:
-	"""The clinic's one Patient whose mobile is this number; None for none or several."""
-	# Every one of the clinic's patients with a mobile, normalised here (review L5: no cap, which
-	# would miss a match or a second one); an indexed normalised number is on the Later list.
-	rows = frappe.get_all(
-		"Patient", filters={"company": company, "mobile": ["is", "set"]}, fields=["name", "mobile"], limit=0
+	"""The clinic's one Patient whose mobile is this number; None for none or several. By the
+	indexed `mobile_e164` (spec 048), so two rows at most are read."""
+	if not frappe.get_meta("Patient").has_field(messaging.MOBILE_FIELD):
+		return None  # code deployed, site not migrated yet
+	matches = frappe.get_all(
+		"Patient", filters={"company": company, messaging.MOBILE_FIELD: from_number}, pluck="name", limit=2
 	)
-	matches = [r.name for r in rows if messaging.e164(r.mobile, company) == from_number]
 	return matches[0] if len(matches) == 1 else None
 
 

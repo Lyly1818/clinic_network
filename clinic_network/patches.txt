@@ -18,3 +18,4 @@ clinic_network.patches.v2_0.rename_file_url_twins
 clinic_network.patches.v2_0.hide_healthcare_sidebar_items
 clinic_network.patches.v2_0.billing_plans
 clinic_network.patches.v2_0.patient_role_portal_only
+clinic_network.patches.v2_0.patient_mobile_e164
