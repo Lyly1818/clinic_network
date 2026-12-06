@@ -29,7 +29,8 @@ clinics) to three paths it didn't cover. No change to `clinic_network.api`.
     whoever's it is, gets one outcome: nothing is created or linked, nothing is raised or named;
   - otherwise a User with the Patient role is created and linked, as upstream (inside
     `api.cross_clinic`, which audits it). Frappe sets its type from the roles: the pinned stack
-    creates the Patient role with desk access, so upstream and this both make a System User;
+    creates the Patient role with desk access, but clinic_network turns it off (specs/049, patients
+    are portal-only), so the new User is a Website User;
   - the mobile number never decides anything and is not copied to the new User: `User.mobile_no`
     is unique, so a number another account holds would refuse the insert (the same question by
     another route).
@@ -77,7 +78,7 @@ clinics) to three paths it didn't cover. No change to `clinic_network.api`.
   client, the platform admin, or B's staff in upper case: saved, no `user_id`, and no message
   names B's email or mobile. A new email with B's staff's mobile: a portal user is created for
   the new email, B's email is never named, and the new User doesn't get that mobile. A new email:
-  a User with the Patient role, linked, of the type upstream gives (from the Patient role's desk
+  a User with the Patient role, linked, a Website User (specs/049: the Patient role has no desk
   access).
 - M5: staff and portal client of each clinic see their own clinic's staff and never the other
   clinic's or the platform admin; the platform admin keeps upstream's list.
