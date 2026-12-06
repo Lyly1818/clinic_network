@@ -29,8 +29,7 @@ clinic_scope = {
 after_install = [
 	"clinic_network.messaging.ensure_setup",
 	f"{_WHATSAPP}.ensure_setup",
-	"clinic_network.messaging.resync_mobile_numbers",  # a site that already has patients (spec 048)
-]
+]  # no resync: Patient.company doesn't exist yet, so the daily run fills an existing site (spec 048)
 after_migrate = [
 	"clinic_network.messaging.ensure_setup",
 	f"{_WHATSAPP}.ensure_setup",

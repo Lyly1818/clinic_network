@@ -242,8 +242,9 @@ def resync_mobile_numbers(company: str | None = None) -> None:
 	"""Daily, and for one clinic when its country changes (spec 048): set `mobile_e164` where it no
 	longer follows `mobile`, after writes that skip the controller (a restore, a direct write) or a
 	new country code. Right rows, and every row's `modified`, are left alone; each batch commits."""
-	if not frappe.get_meta("Patient").has_field(MOBILE_FIELD):
-		return
+	meta = frappe.get_meta("Patient")
+	if not (meta.has_field(MOBILE_FIELD) and meta.has_field("company")):
+		return  # before migrate, or during install: setup adds Patient.company after this app's part
 	last = ""
 	while True:
 		with api.cross_clinic("messaging: resync patients' mobile numbers"):

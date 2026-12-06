@@ -28,8 +28,9 @@ request. That grows with the clinic, and it holds up the request that Meta times
   they have no value, so they name nobody until the run), and `frappe.db.set_value`.
 - **A clinic's country changes** (Company `on_update`): that clinic's resync is queued at once, as
   its national numbers take the new country code.
-- **Patch** `v2_0.patient_mobile_e164`: creates the field and runs the resync once. `after_install`
-  runs it too, for a site that already has patients.
+- **Patch** `v2_0.patient_mobile_e164`: creates the field and runs the resync once. On a new
+  install the daily run fills patients the site already had: during `after_install`, Patient has
+  no `company` yet (setup adds it after this part's hooks), so the resync waits for both fields.
 - **Before `migrate`** (code deployed, no column yet) the match names nobody instead of failing.
 - **The match**: `inbound._patient` filters `company` and `mobile_e164` in the database and reads
   at most two rows: exactly one is the patient; none or two leave `patient` empty, as before.
@@ -60,7 +61,8 @@ request. That grows with the clinic, and it holds up the request that Meta times
 
 An independent review found no High. Fixed: M1 (a clinic's country change; a restore fails safe),
 M2 (stronger tests), L1 (a save during the resync), L2 (commit per batch), L3 (before migrate),
-L4 (`after_install`), L5 (the test's field name).
+L4 (a site that already has patients; first done in `after_install`, which runs before Patient has
+`company`, so CI's install failed: the daily run does it), L5 (the test's field name).
 
 ## For a person
 

@@ -142,6 +142,22 @@ class TestTheResync(MobileCase):
 			messaging.company_changed(doc)
 		self.enqueued.assert_not_called()
 
+	def test_it_waits_for_the_clinic_field(self):
+		"""On install, messaging's hooks run before setup creates Patient.company: nothing to read yet."""
+		meta = frappe.get_meta("Patient")
+		real = meta.has_field
+		with (
+			patch.object(type(meta), "has_field", lambda m, f: f != "company" and real(f)),
+			patch.object(frappe, "get_all", side_effect=AssertionError("read Patient")),
+		):
+			messaging.resync_mobile_numbers()
+
+	def test_install_leaves_the_backfill_to_the_daily_run(self):
+		from clinic_network import hooks
+
+		self.assertNotIn(messaging.RESYNC, frappe.get_hooks("after_install", app_name="clinic_network"))
+		self.assertIn(messaging.RESYNC, hooks.scheduler_events["daily"])
+
 	def test_the_patch_fills_the_field_and_changes_nothing_when_run_again(self):
 		from clinic_network.patches.v2_0 import patient_mobile_e164
 
