@@ -23,8 +23,8 @@ while an email would wait in the queue or be copied (sending suspended or muted,
 automation on Email Queue).
 
 Limits (review of #050, M1, M2): per client, whatever identifier they typed, one live code, at most 5
-codes an hour and 10 a day; per client and asking address, at most 2 codes an hour, so one address
-can't spend a client's whole hourly budget; 3 wrong codes lock a code. Per address, 20 requests and 30
+codes an hour and 10 a day; per client and asking address, at most 2 codes an hour and 3 a day, so
+one address can't spend a client's budget; 3 wrong codes lock a code. Per address, 20 requests and 30
 checks an hour. A code signs in only the client it was sent to (L2).
 """
 
@@ -50,6 +50,7 @@ WRONG_CODES = 3
 CODES_PER_HOUR = 5  # per client and clinic
 CODES_PER_DAY = 10  # per client and clinic
 CODES_PER_ADDRESS = 2  # per hour, per client and asking address
+CODES_PER_ADDRESS_DAY = 3  # per client and asking address
 REQUESTS_PER_IP = 20  # per hour, request_code
 VERIFIES_PER_IP = 30  # per hour, verify_code
 SHARED_IDLE_MINUTES = 15
@@ -64,7 +65,7 @@ EMAIL_QUEUE_AUTOMATIONS = {
 	"Server Script": {"reference_doctype": "Email Queue", "disabled": 0},
 }
 SECRET_FIELDS = ("identifier", "code")
-SEND_LOCK_SECONDS = 60
+SEND_LOCK_SECONDS = 60  # held through the send; a lock older than this lapses
 
 
 # --- endpoints -------------------------------------------------------------------------------------
@@ -115,7 +116,8 @@ def verify_code(identifier: str | None = None, code: str | None = None, shared_d
 
 def send_code(clinic: str | None, identifier: str | None, address: str | None = None) -> None:
 	"""A new code for the one portal client of `clinic` that `identifier` names, by email; nothing
-	otherwise. `address` is the asking address. Never raises for who it is."""
+	otherwise. `address` is the asking address (`request_code` always gives it; without one, every
+	such call shares one address's limits). Never raises for who it is."""
 	if not clinic or not lifecycle.can(clinic, "sign_in"):
 		return
 	if reason := email_unsafe():
@@ -130,14 +132,17 @@ def send_code(clinic: str | None, identifier: str | None, address: str | None = 
 		return
 	user_hash = _hash("user", f"{clinic}\n{client}")
 	address_hash = _hash("address", f"{clinic}\n{address or ''}")
-	# One request at a time per client (review L5): the limits are counted and the new code is on
-	# record before the next request counts. The lock's name holds only the keyed hash.
+	# One request at a time per client (review L5): the limits are counted, and the new code is
+	# committed (by send_account), before the next request counts. Nothing commits here: Frappe runs
+	# this after the response inside a savepoint it rolls back on failure (review N2). The lock's name
+	# holds only the keyed hash.
 	with frappe.cache.lock(
 		frappe.cache.make_key(f"code-sign-in:{user_hash}"),
 		timeout=SEND_LOCK_SECONDS,
 		blocking_timeout=SEND_LOCK_SECONDS,
 	):
-		if not _within_limits(clinic, user_hash, address_hash):
+		today = _codes_today(clinic, user_hash, address_hash)
+		if today is None:
 			return
 		code = _new_code()
 		salt = secrets.token_hex(16)
@@ -156,16 +161,14 @@ def send_code(clinic: str | None, identifier: str | None, address: str | None = 
 					"status": ACTIVE,
 				}
 			).insert(ignore_permissions=True)
-		# On record before the lock is let go (after the response: this request's own transaction).
-		frappe.db.commit()  # nosemgrep: frappe-manual-commit
-	if _sent_today(clinic, user_hash) == CODES_PER_DAY:
-		# Once, when the day's last code goes: a person may see an attack. Names nobody.
-		frappe.log_error(
-			title="Code sign-in: a client reached the day's code limit",
-			message=f"A portal client of {clinic} was sent {CODES_PER_DAY} sign-in codes in 24 hours. "
-			"No more are sent to them until the oldest is a day old.",
-		)
-	messaging.send_account(clinic, ("User", client), TEMPLATE, {"code": code})
+		if today + 1 == CODES_PER_DAY:
+			# Once, when the day's last code goes: a person may see an attack. Names nobody.
+			frappe.log_error(
+				title="Code sign-in: a client reached the day's code limit",
+				message=f"A portal client of {clinic} was sent {CODES_PER_DAY} sign-in codes in 24 hours. "
+				"No more are sent to them until the oldest is a day old.",
+			)
+		messaging.send_account(clinic, ("User", client), TEMPLATE, {"code": code})
 
 
 def _new_code() -> str:
@@ -284,23 +287,30 @@ def _hash(kind: str, value: str) -> str:
 	return hmac.new(key, value.encode(), hashlib.sha256).hexdigest()
 
 
-def _codes_since(hours: int, **filters) -> int:
-	return frappe.db.count(DOCTYPE, {**filters, "creation": [">", add_to_date(now_datetime(), hours=-hours)]})
-
-
-def _sent_today(clinic: str, user_hash: str) -> int:
-	return _codes_since(KEEP_HOURS, company=clinic, user_hash=user_hash)
-
-
-def _within_limits(clinic: str, user_hash: str, address_hash: str) -> bool:
-	"""Per client: 5 codes an hour, 10 a day. Per client and asking address: 2 an hour, so one
-	address can't spend the client's hourly budget (review M2)."""
-	return (
-		_codes_since(1, company=clinic, user_hash=user_hash) < CODES_PER_HOUR
-		and _sent_today(clinic, user_hash) < CODES_PER_DAY
-		and _codes_since(1, company=clinic, user_hash=user_hash, address_hash=address_hash)
-		< CODES_PER_ADDRESS
+def _codes_today(clinic: str, user_hash: str, address_hash: str) -> int | None:
+	"""The client's codes of the last day, or None when another is over a limit. Per client: 5 an
+	hour, 10 a day. Per client and asking address: 2 an hour, 3 a day, so one address can't spend
+	the client's budget (review M2). A locking read: under the lock it sees the codes other requests
+	committed after this transaction began (REPEATABLE READ; review N1)."""
+	now = now_datetime()
+	hour_ago = add_to_date(now, hours=-1)
+	rows = frappe.db.get_values(
+		DOCTYPE,
+		{"company": clinic, "user_hash": user_hash, "creation": [">", add_to_date(now, hours=-KEEP_HOURS)]},
+		["creation", "address_hash"],
+		as_dict=True,
+		for_update=True,
 	)
+	recent = [r for r in rows if get_datetime(r.creation) > hour_ago]
+	from_address = [r for r in rows if r.address_hash == address_hash]
+	if (
+		len(recent) >= CODES_PER_HOUR
+		or len(rows) >= CODES_PER_DAY
+		or sum(1 for r in from_address if get_datetime(r.creation) > hour_ago) >= CODES_PER_ADDRESS
+		or len(from_address) >= CODES_PER_ADDRESS_DAY
+	):
+		return None
+	return len(rows)
 
 
 def _close_active(clinic: str, user_hash: str, status: str) -> None:

@@ -33,9 +33,11 @@ and answer on the clinic's own address (the request's host decides the clinic).
 - **Limits** (review of #050, M1, M2). Counted per client, whatever identifier they typed (a keyed
   hash of the client's login is on each code): one live code (a new one replaces the earlier one, by
   email or by mobile), at most 5 codes an hour and 10 a day. Per client and asking address, at most
-  2 codes an hour, so one address can't spend a client's hourly budget. Reaching the day's limit
-  writes one Error Log naming the clinic, not the client. Codes for one client are made one at a time
-  (a Redis lock named by the keyed hash; review L5).
+  2 codes an hour and 3 a day, so one address can't spend a client's budget. Reaching the day's limit
+  writes one Error Log naming the clinic, not the client. Codes for one client are made one at a time:
+  a Redis lock named by the keyed hash, held through the send, and a locking read of the client's
+  codes (review L5, N1). Nothing in the sending commits before `send_account` does, so a failure
+  rolls back cleanly (N2).
 - **Only the client it was sent to** (review L2). A code signs in only the login it was sent to: if
   the identifier names another client by the time it is checked, it is refused.
 - **Sending.** `messaging.send_account(clinic, ("User", login), "sign_in_code", {"code": ...})`: by
@@ -72,9 +74,12 @@ and answer on the clinic's own address (the request's host decides the clinic).
   send, readable by System Manager only (clinic members never hold it, ADR-002).
 - **Lockout (review M2, part).** Anyone may type wrong codes for a client, so an address can still
   lock the client's current code (3 wrong codes) within its 30 checks an hour; the client asks for
-  another. One address can no longer use up the client's hourly or daily codes on its own, but five
-  can use up the day's 10. Stronger protection needs a human check (Turnstile or hCaptcha) on
-  `request_code` in the web client (A10).
+  another. One address can no longer use up the client's hourly or daily codes on its own, but four
+  addresses can use up the day's 10, closing code sign-in to the client for up to a day. Stronger
+  protection needs a human check (Turnstile or hCaptcha) on `request_code` in the web client (A10).
+- **Before the method runs (review I4).** The identifier and code are in the form data during
+  Frappe's own request set-up and `before_request` hooks; a server error there would record them in
+  an Error Log (System Manager only).
 - **Timing (review L4).** Checking a code for an identifier with a live code does a little more work
   (a locked read and a write) than for one without; not measured; each sample costs a guess.
 - **Login CSRF (review I2).** As for Frappe's own `/api/method/login`, a third-party page can sign a
@@ -125,7 +130,7 @@ and answer on the clinic's own address (the request's host decides the clinic).
 - [x] Requests and checks are rate-limited per address (429). The form data has no identifier or code
       by the time the rate limiter runs.
 - [x] Per client, whatever they typed: one live code, 5 codes an hour, 10 a day (logged once, naming
-      nobody); 2 an hour per client and address.
+      nobody); 2 an hour and 3 a day per client and address.
 - [x] A code signs in only the client it was sent to.
 - [x] A shared device's cookie stays a session cookie on later requests; an idle shared session read
       back from the table is ended by the hook; each request writes the last request back.

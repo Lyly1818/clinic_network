@@ -459,6 +459,17 @@ class TestWhoGetsACode(CodeCase):
 			self.ask(self.f.A.client, address="192.0.2.10")
 		self.assertEqual(len(m["email"].sent), sign_in.CODES_PER_ADDRESS + 1)
 
+	def test_one_address_cant_spend_a_clients_day(self):
+		"""Review re-check: 2 an hour from one address would reach the day's 10 in five hours."""
+		with self.mocked() as m:
+			for _ in range(3):
+				for _ in range(sign_in.CODES_PER_ADDRESS):
+					self.ask(self.f.A.client, address="203.0.113.8")
+				frappe.db.set_value(
+					AUTH_CODE, {"company": self.A}, "creation", add_to_date(now_datetime(), hours=-2)
+				)
+		self.assertEqual(len(m["email"].sent), sign_in.CODES_PER_ADDRESS_DAY)
+
 
 class TestTheCode(CodeCase):
 	def test_the_right_code_signs_in_once(self):
@@ -640,12 +651,15 @@ class TestSignInRequests(CodeCase, EndToEndCase):
 		self.assertIsNone(self.whoami(sid))
 
 	def test_a_shared_device_session_stays_while_used(self):
-		"""Review T3: each request writes the last request back, in the cache and in the table."""
+		"""Review T3, N3: each request writes the last request back, in the cache and in the table,
+		also for a session found in the cache (Frappe writes that one at most every 10 minutes)."""
 		sid, _ = _sid(self.signed_in(shared=True))
-		self._idle(sid, minutes=sign_in.SHARED_IDLE_MINUTES - 2)
-		self.assertEqual(self.whoami(sid), self.f.A.client)
-		for stored in self._last_updated(sid):
-			self.assertLess(abs(time_diff_in_seconds(now_datetime(), stored)), 60)
+		for from_table in (True, False):
+			with self.subTest(from_table=from_table):
+				self._idle(sid, minutes=sign_in.SHARED_IDLE_MINUTES - 7, from_table=from_table)
+				self.assertEqual(self.whoami(sid), self.f.A.client)
+				for stored in self._last_updated(sid):
+					self.assertLess(abs(time_diff_in_seconds(now_datetime(), stored)), 60)
 
 	def test_an_ordinary_session_isnt_ended_after_fifteen_minutes(self):
 		sid, _ = _sid(self.signed_in())
@@ -659,21 +673,27 @@ class TestSignInRequests(CodeCase, EndToEndCase):
 		key = sha256_hash(sid)
 		table = frappe.qb.DocType("Sessions")
 		frappe.db.rollback()  # see the request's commits
+		frappe.local.cache.pop(frappe.cache.make_key("session"), None)  # and its writes to Redis
 		row = frappe.qb.from_(table).select(table.sessiondata).where(table.sid == key).run()
 		return [
 			get_datetime(frappe.cache.hget("session", key)["last_updated"]),
 			get_datetime(frappe.parse_json(row[0][0])["last_updated"]),
 		]
 
-	def _idle(self, sid, minutes):
+	def _idle(self, sid, minutes, from_table=True):
 		"""Move the session's last request `minutes` back in the table, and drop it from the cache:
 		read back from the table, only `end_idle_shared_session` ends it (Frappe's own expiry check
-		covers the cache only; review T2)."""
+		covers the cache only; review T2). Or, `from_table=False`, move it back in the cache too."""
 		from frappe.utils.data import sha256_hash
 
 		then = add_to_date(now_datetime(), minutes=-minutes)
 		key = sha256_hash(sid)
-		frappe.cache.hdel("session", key)
+		if from_table:
+			frappe.cache.hdel("session", key)
+		else:
+			data = frappe.cache.hget("session", key)
+			data["last_updated"] = then
+			frappe.cache.hset("session", key, data)
 		table = frappe.qb.DocType("Sessions")  # a table with no DocType
 		row = frappe.qb.from_(table).select(table.sessiondata).where(table.sid == key).run()
 		stored = frappe.parse_json(row[0][0])
