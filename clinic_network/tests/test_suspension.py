@@ -1478,7 +1478,8 @@ class TestWritesWithoutHooks(IntegrationTestCase):
 	def test_reviewed_exceptions_are_still_flagged(self):
 		"""A reviewed name the scan no longer finds is stale: drop it."""
 		functions, doc_methods = self.whitelisted_writers()
-		stale = suspension.REVIEWED_NOT_CLINIC_WRITES - functions - doc_methods
+		# a set, not the frozenset the difference returns: the loop below drops names from it
+		stale = set(suspension.REVIEWED_NOT_CLINIC_WRITES - functions - doc_methods)
 		for name, helper in self.WRITES_MOVED_TO_A_HELPER.items():
 			if name in stale and _defined(helper):
 				stale.discard(name)
