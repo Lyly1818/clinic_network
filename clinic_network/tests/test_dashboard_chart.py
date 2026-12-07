@@ -5,10 +5,13 @@ chart as caller-supplied JSON. Its Heatmap branch queried with `frappe.qb.get_qu
 permissions.
 """
 
+from unittest.mock import patch
+
 import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
 
+from clinic_network import dashboards
 from clinic_network.tests.fixtures import make_two_clinics
 from clinic_network.tests.harness import CHART_GET, chart_endpoint
 
@@ -37,7 +40,16 @@ class TestDashboardChartIsolation(IntegrationTestCase):
 		return frappe.db.get_value(doctype, name, "creation").year
 
 	def test_requests_run_the_clinic_safe_chart(self):
-		self.assertEqual(frappe.override_whitelisted_method(CHART_GET), "clinic_network.dashboards.get")
+		# What a request runs is the last override listed. An app installed after clinic_network may
+		# override the endpoint too; it must call through to ours (specs/051-override-chain-tests).
+		overrides = frappe.get_hooks("override_whitelisted_methods")[CHART_GET]
+		self.assertIn("clinic_network.dashboards.get", overrides)
+		mine = self.f.A.patient
+		with patch("clinic_network.dashboards.get", wraps=dashboards.get) as clinic_safe:
+			with set_user(self.f.A.staff):
+				data = heatmap("Patient", [["Patient", "name", "=", mine]], self._year("Patient", mine))
+		clinic_safe.assert_called_once()
+		self.assertEqual(sum(data["dataPoints"].values()), 1)
 
 	def test_heatmap_counts_nothing_of_another_clinic(self):
 		for me, other in (("A", "B"), ("B", "A")):
