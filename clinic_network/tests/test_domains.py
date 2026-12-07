@@ -961,16 +961,20 @@ class TestRecheck(DomainCase):
 		frappe.cache.set_value(f"one_time_login_key:{key}", exposed, expires_in_sec=600)  # sent earlier
 		RECORDS.clear()
 		domains.recheck_verified()
-		with patch("frappe.www.login.send_login_link") as upstream_send:
-			endpoint["send_login_link"](exposed)
-			upstream_send.assert_not_called()
-			endpoint["send_login_link"](self.admin_a)
-			upstream_send.assert_called_once_with(self.admin_a)
-		with (
-			patch("frappe.www.login.login_via_key") as upstream_login,
-			patch("frappe.respond_as_web_page") as refused,
-		):
-			endpoint["login_via_key"](key)
+		# Our check runs, whoever's override comes first: a later app may refuse the same way. An
+		# override that skips ours fails at the link for admin_a or at the 403 below.
+		with patch("clinic_network.passwords.held_domain", wraps=passwords.held_domain) as ours:
+			with patch("frappe.www.login.send_login_link") as upstream_send:
+				endpoint["send_login_link"](exposed)
+				upstream_send.assert_not_called()
+				endpoint["send_login_link"](self.admin_a)
+				upstream_send.assert_called_once_with(self.admin_a)
+			with (
+				patch("frappe.www.login.login_via_key") as upstream_login,
+				patch("frappe.respond_as_web_page") as refused,
+			):
+				endpoint["login_via_key"](key)
+		self.assertEqual([c.args[0] for c in ours.call_args_list], [exposed, self.admin_a, exposed])
 		upstream_login.assert_not_called()
 		self.assertEqual(refused.call_args.kwargs["http_status_code"], 403)
 		self.assertIsNone(frappe.cache.get_value(f"one_time_login_key:{key}"))  # and the key is spent
