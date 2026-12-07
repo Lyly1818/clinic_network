@@ -949,25 +949,28 @@ class TestRecheck(DomainCase):
 		self.undo_afterwards()
 		domain = self.verified("link")
 		exposed = self.on_the_domain(domain)
+		# What a request runs: the last override listed. An app installed after clinic_network may
+		# override these too; it must call through to ours (specs/051-override-chain-tests).
 		overrides = frappe.get_hooks("override_whitelisted_methods")
+		endpoint = {}
 		for upstream in ("send_login_link", "login_via_key"):
-			self.assertEqual(
-				overrides[f"frappe.www.login.{upstream}"], [f"clinic_network.passwords.{upstream}"]
-			)
+			method = f"frappe.www.login.{upstream}"
+			self.assertIn(f"clinic_network.passwords.{upstream}", overrides[method])
+			endpoint[upstream] = frappe.get_attr(frappe.override_whitelisted_method(method))
 		key = frappe.generate_hash()
 		frappe.cache.set_value(f"one_time_login_key:{key}", exposed, expires_in_sec=600)  # sent earlier
 		RECORDS.clear()
 		domains.recheck_verified()
 		with patch("frappe.www.login.send_login_link") as upstream_send:
-			passwords.send_login_link(exposed)
+			endpoint["send_login_link"](exposed)
 			upstream_send.assert_not_called()
-			passwords.send_login_link(self.admin_a)
+			endpoint["send_login_link"](self.admin_a)
 			upstream_send.assert_called_once_with(self.admin_a)
 		with (
 			patch("frappe.www.login.login_via_key") as upstream_login,
 			patch("frappe.respond_as_web_page") as refused,
 		):
-			passwords.login_via_key(key)
+			endpoint["login_via_key"](key)
 		upstream_login.assert_not_called()
 		self.assertEqual(refused.call_args.kwargs["http_status_code"], 403)
 		self.assertIsNone(frappe.cache.get_value(f"one_time_login_key:{key}"))  # and the key is spent
