@@ -73,6 +73,6 @@ module's other chart isolation tests (they already call the endpoint a request r
 - Four other tests still require clinic_network's override to be the last one:
   `test_upstream_contract.py:144`, `test_chart_sources.py:326`, `test_suspension.py:668`,
   `test_whatsapp.py:464`. They pass on the two-app site today because no clinical app overrides
-  those methods; they will fail the same way when one does.
+  those methods; they will fail the same way when one does. Fixed in specs/052-override-chain-rest.
 - mental_health has no test that its sign-in overrides call clinic_network's (review M1): if they
   stopped, both apps' CI would stay green. A follow-up for mental_health.
