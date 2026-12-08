@@ -673,7 +673,7 @@ class TestAgentInterfaces(SuspensionCase):
 		for name in ("search_link", "search_widget"):
 			with self.subTest(name=name):
 				method = f"frappe.desk.search.{name}"
-				self.assertIn(f"clinic_network.search.{name}", overrides[method])
+				self.assertIn(f"clinic_network.search.{name}", overrides.get(method, []))
 				with (
 					patch(f"clinic_network.search.{name}", wraps=getattr(search, name)) as ours,
 					as_user(self.f.platform),

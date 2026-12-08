@@ -28,9 +28,10 @@ Each test checks that clinic_network's override is in the chain, then that the e
 runs (`frappe.get_attr(frappe.override_whitelisted_method(method))`) calls clinic_network's function:
 
 1. **Every upstream chart source**: exactly one clinic_network override per source; with it replaced
-   by a mock, calling the endpoint calls the mock once.
+   by a mock, calling the endpoint calls the mock once. The call has no arguments on purpose (the
+   mock needs none); an app that skips ours runs upstream's source, which then errors.
 2. **Admissions vs discharges**: with `clinic_network.dashboards.admissions_vs_discharges` spied, a
-   clinic's totals through the endpoint (the class's `source`) call it once. It is still whitelisted.
+   clinic's totals through the endpoint (the module's `source` helper) call it once. It is still whitelisted.
 3. **Search wrappers**: for both `search_link` and `search_widget`, the endpoint is resolved inside
    the spy and called with an injection payload as a platform user: clinic_network's wrapper runs
    once and no rows come back. The old test exercised only `search_widget`, and directly.
@@ -64,6 +65,10 @@ The whole modules with the change, no later app: `test_upstream_contract` 11, `t
 
 - clinic_network's CI runs without an app overriding these methods after it, so it checks the new
   tests only with clinic_network last. The later-app cases were checked on the bench (above).
-- Other overrides (`desk_load`, `user_links`, `list_updates`, `passwords.update_password`) have no
-  test that names the last override, so none needed changing; they also have no test that a later
-  app calls through to them.
+- The spies show that clinic_network's function runs, not that the request returns its result: a
+  later app could call ours and return something else. Other tests check results through the
+  endpoint a request runs: admissions vs discharges' isolation tests, `test_chart_sources`'
+  `test_no_source_serves_the_shared_cache` (every source), and the search payload test above.
+- Other overrides (`desk_load`, `user_links`, `list_updates`, `passwords.update_password`, and
+  `scope`'s `get_practitioner_list` and `get_leave_from`) have no test that names the last override,
+  so none needed changing; they also have no test that a later app calls through to them.

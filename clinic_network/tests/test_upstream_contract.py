@@ -148,6 +148,8 @@ class TestWave1UpstreamBehaviour(IntegrationTestCase):
 			with self.subTest(source=path):
 				ours = [o for o in overrides.get(path, []) if o.startswith("clinic_network.")]
 				self.assertEqual(len(ours), 1, f"{path} is whitelisted and not wrapped")
+				# No arguments on purpose: ours is a mock here, and a later app's override passes what
+				# it gets on. One that skips ours runs upstream's source, which fails without them.
 				with patch(ours[0]) as clinic_safe:
 					frappe.get_attr(frappe.override_whitelisted_method(path))()
 				clinic_safe.assert_called_once()

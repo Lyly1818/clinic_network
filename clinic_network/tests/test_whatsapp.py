@@ -465,7 +465,7 @@ class TestClosedRoutes(WhatsAppCase):
 		overrides = frappe.get_hooks("override_whitelisted_methods")
 		for name in GUEST_ENDPOINTS:
 			with self.subTest(name=name):
-				self.assertIn(f"{whatsapp.__name__}.closed", overrides[name])
+				self.assertIn(f"{whatsapp.__name__}.closed", overrides.get(name, []))
 				with (
 					set_user("Guest"),
 					request(f"/api/method/{name}"),
