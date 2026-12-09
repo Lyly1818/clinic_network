@@ -8,6 +8,7 @@ import json
 import pathlib
 import re
 from typing import ClassVar
+from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -661,27 +662,32 @@ class TestAgentInterfaces(SuspensionCase):
 				self.assertEqual(self.check_request_as(self.f.platform, path), "refused")
 
 	def test_search_wrappers_replace_unsafe_queries_on_every_route(self):
-		"""override_whitelisted_methods: MCP's call_method and any later dispatch go through them."""
+		"""override_whitelisted_methods: MCP's call_method and any later dispatch go through them. An
+		app installed after clinic_network may override these too; it must call through to ours
+		(specs/052-override-chain-rest)."""
+		from clinic_network import search
 		from clinic_network.search import LEAVE_FROM
 
+		payload = "x' union select name from `tabUser` -- "
+		overrides = frappe.get_hooks("override_whitelisted_methods")
 		for name in ("search_link", "search_widget"):
 			with self.subTest(name=name):
-				self.assertEqual(
-					frappe.override_whitelisted_method(f"frappe.desk.search.{name}"),
-					f"clinic_network.search.{name}",
-				)
-		from clinic_network import search
-
-		payload = "x' union select name from `tabUser` -- "
-		with as_user(self.f.platform):
-			rows = search.search_widget(
-				doctype="Healthcare Service Unit",
-				txt="",
-				query=LEAVE_FROM,
-				filters={"docname": payload},
-				page_length=20,
-			)
-		self.assertEqual(rows or [], [])
+				method = f"frappe.desk.search.{name}"
+				self.assertIn(f"clinic_network.search.{name}", overrides.get(method, []))
+				with (
+					patch(f"clinic_network.search.{name}", wraps=getattr(search, name)) as ours,
+					as_user(self.f.platform),
+				):
+					# the endpoint a request runs (the last override listed), resolved inside the patch
+					rows = frappe.get_attr(frappe.override_whitelisted_method(method))(
+						doctype="Healthcare Service Unit",
+						txt="",
+						query=LEAVE_FROM,
+						filters={"docname": payload},
+						page_length=20,
+					)
+				ours.assert_called_once()
+				self.assertEqual(rows or [], [])
 
 	def test_every_route_form_is_recognised(self):
 		closed = [

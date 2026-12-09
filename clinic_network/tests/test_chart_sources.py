@@ -8,11 +8,13 @@ member got every clinic's counts, and a `patient_name` filter confirmed another 
 caller-supplied `company`. Every source read a site-wide cache key named after the chart.
 """
 
+from unittest.mock import patch
+
 import frappe
 from frappe.tests import IntegrationTestCase
 from frappe.tests.classes.context_managers import set_user
 
-from clinic_network import tenancy
+from clinic_network import dashboards, tenancy
 from clinic_network.tests.fixtures import STAFF_ROLES, make_two_clinics, whitelisted_for_test
 
 MARLEY = "healthcare.healthcare.dashboard_chart_source.{0}.{0}.get"
@@ -276,7 +278,6 @@ class TestAdmissionsVsDischarges(IntegrationTestCase):
 	def setUpClass(cls):
 		import importlib
 		import sys
-		from unittest.mock import patch
 
 		super().setUpClass()
 		cls.f = make_two_clinics()
@@ -323,10 +324,14 @@ class TestAdmissionsVsDischarges(IntegrationTestCase):
 		return {d["name"]: sum(d["values"]) for d in data["datasets"]}
 
 	def test_the_source_is_wrapped(self):
-		target = frappe.override_whitelisted_method(ADMISSIONS)
-		self.assertNotEqual(target, ADMISSIONS)
-		self.assertTrue(target.startswith("clinic_network."))
-		self.assertIn(frappe.get_attr(target), frappe.whitelisted)
+		# What a request runs is the last override listed. An app installed after clinic_network may
+		# override the source too; it must call through to ours (specs/052-override-chain-rest).
+		ours = "clinic_network.dashboards.admissions_vs_discharges"
+		self.assertIn(ours, frappe.get_hooks("override_whitelisted_methods")[ADMISSIONS])
+		self.assertIn(dashboards.admissions_vs_discharges, frappe.whitelisted)
+		with patch(ours, wraps=dashboards.admissions_vs_discharges) as clinic_safe:
+			self.clinic_totals(self.f.A)  # through the endpoint a request runs (`source`)
+		clinic_safe.assert_called_once()
 
 	def clinic_totals(self, clinic) -> dict:
 		with set_user("Administrator"):

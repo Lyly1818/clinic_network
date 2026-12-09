@@ -459,15 +459,26 @@ class TestClosedRoutes(WhatsAppCase):
 					whatsapp.check_request()  # no error
 
 	def test_guest_endpoints_are_overridden_and_refuse(self):
+		# What a request runs is the last override listed. An app installed after clinic_network may
+		# override these too; it must call through to ours (specs/052-override-chain-rest). The 403
+		# over HTTP is checked below.
+		overrides = frappe.get_hooks("override_whitelisted_methods")
 		for name in GUEST_ENDPOINTS:
 			with self.subTest(name=name):
-				self.assertEqual(frappe.override_whitelisted_method(name), f"{whatsapp.__name__}.closed")
+				self.assertIn(f"{whatsapp.__name__}.closed", overrides.get(name, []))
 				with (
 					set_user("Guest"),
 					request(f"/api/method/{name}"),
 					self.assertRaises(frappe.PermissionError),
 				):
 					whatsapp.check_request()
+				with (
+					patch.object(whatsapp, "closed", wraps=whatsapp.closed) as ours,
+					set_user("Guest"),
+					self.assertRaises(frappe.PermissionError),
+				):
+					frappe.get_attr(frappe.override_whitelisted_method(name))()
+				ours.assert_called_once()
 		with self.assertRaises(frappe.PermissionError):
 			whatsapp.closed()
 

@@ -5,6 +5,8 @@ Facts checked against Marley v16.9.0 and Frappe v16.61.0 (the dock mount). When 
 after an upstream update, read the upstream change before editing the expectation here.
 """
 
+from unittest.mock import patch
+
 import frappe
 from frappe.tests import IntegrationTestCase
 
@@ -139,11 +141,18 @@ class TestWave1UpstreamBehaviour(IntegrationTestCase):
 						if fn in frappe.whitelisted and fn.__module__ == mod.__name__:
 							found.append(f"{mod.__name__}.{name}")
 		self.assertTrue(found, "no upstream chart sources found: has the layout changed?")
+		# What a request runs is the last override listed. An app installed after clinic_network may
+		# override a source too; it must call through to ours (specs/052-override-chain-rest).
+		overrides = frappe.get_hooks("override_whitelisted_methods")
 		for path in found:
 			with self.subTest(source=path):
-				target = frappe.override_whitelisted_method(path)
-				self.assertNotEqual(target, path, f"{path} is whitelisted and not wrapped")
-				self.assertTrue(target.startswith("clinic_network."))
+				ours = [o for o in overrides.get(path, []) if o.startswith("clinic_network.")]
+				self.assertEqual(len(ours), 1, f"{path} is whitelisted and not wrapped")
+				# No arguments on purpose: ours is a mock here, and a later app's override passes what
+				# it gets on. One that skips ours runs upstream's source, which fails without them.
+				with patch(ours[0]) as clinic_safe:
+					frappe.get_attr(frappe.override_whitelisted_method(path))()
+				clinic_safe.assert_called_once()
 
 	def test_marley_ships_the_dock_clinic_network_mounts_on(self):
 		"""A Marley bump that drops its dock leaves clinic_network with no desk entry point: a mount
