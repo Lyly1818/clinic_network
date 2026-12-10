@@ -55,8 +55,9 @@ city=None, pincode=None, plan_code=None, just_me=0, challenge=None)`
 
 - Refused (`frappe.PermissionError`) on a clinic host, and (`frappe.ValidationError`) when
   signup is off or the platform domain isn't configured.
-- Validation errors name the field (clinic name, slug, email format); the slug error is the same
-  ("This address is not available") whether reserved, malformed or taken.
+- Validation errors name the field (clinic name, slug, email format; a first or last name's error
+  also says what a name may hold); the slug error is the same ("This address is not available")
+  whether reserved, malformed or taken.
 - Whatever the email's state (new, existing user, capped), the response is the same text. A new
   email gets a confirmation link; an existing user's email gets a notice instead; past 3 emails
   per address per day, nothing is sent.

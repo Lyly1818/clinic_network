@@ -165,12 +165,29 @@ def _clean(
 	return {"clinic_name": clinic_name, "email": email, **names, "country": country, **address}
 
 
+def check_person_name(value: str, label: str, limit: int) -> None:
+	"""Refuse a name `_PERSON_NAME` doesn't match, saying what a name may hold (signup, staff
+	invites): "Enter your first and last name." alone sent people back to a field they had filled."""
+	if not value:
+		frappe.throw(_("Enter {0}.").format(label))
+	if len(value) > limit or not _PERSON_NAME.fullmatch(value):
+		frappe.throw(
+			_(
+				"Check {0}: use letters only, with spaces, hyphens (-), apostrophes (') or dots (.)"
+				" between them, up to {1} characters."
+			).format(label, limit)
+		)
+
+
 def _clean_names(first_name, last_name) -> dict:
 	names = {}
-	for field, value, required in (("first_name", first_name, True), ("last_name", last_name, False)):
+	for field, label, value, required in (
+		("first_name", _("your first name"), first_name, True),
+		("last_name", _("your last name"), last_name, False),
+	):
 		value = " ".join((value or "").split())
-		if (required or value) and (len(value) > 60 or not _PERSON_NAME.fullmatch(value)):
-			frappe.throw(_("Enter your first and last name."))
+		if required or value:
+			check_person_name(value, label, 60)
 		names[field] = value or None
 	return names
 
