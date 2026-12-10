@@ -882,6 +882,24 @@ class TestEmailInput(StaffCase):
 		self.assertFalse(frappe.db.exists(INVITE, {"email": ["like", "%,%"]}))
 
 
+class TestNameInput(StaffCase):
+	def test_a_refused_name_says_which_field_and_what_a_name_may_hold(self):
+		for kwargs, field in (
+			({"first_name": "Ina2"}, "the first name"),
+			({"last_name": "Vite<b>"}, "the last name"),
+			({"first_name": "A" * 81}, "the first name"),
+		):
+			with self.subTest(kwargs=kwargs), self.assertRaises(frappe.ValidationError) as caught:
+				self.invite(**kwargs)
+			self.assertIn(f"Check {field}: use letters only", str(caught.exception))
+			self.assertIn("up to 80 characters", str(caught.exception))
+		with self.assertRaises(frappe.ValidationError) as caught:
+			self.invite(first_name=" ")
+		self.assertEqual(str(caught.exception), "Enter the first name.")
+		self.assertEqual(self.box.sent, [])
+		frappe.clear_messages()
+
+
 class TestDeactivationLeftovers(StaffCase):
 	"""What deactivation must also end besides sessions (review S2)."""
 

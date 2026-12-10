@@ -184,6 +184,24 @@ class TestSignup(ProvisioningCase):
 			with self.subTest(overrides=overrides), mailbox(), self.assertRaises(frappe.ValidationError):
 				guest_signup(**signup_values(**overrides))
 
+	def test_a_refused_name_says_which_field_and_what_a_name_may_hold(self):
+		"""The old answer, "Enter your first and last name.", sent a tester back to fields they had
+		filled: their names had a digit."""
+		for overrides, field in (
+			({"first_name": "Tes1"}, "your first name"),
+			({"last_name": "Tester1"}, "your last name"),
+			({"first_name": "A" * 61}, "your first name"),
+		):
+			with self.subTest(overrides=overrides), mailbox():
+				with self.assertRaises(frappe.ValidationError) as caught:
+					guest_signup(**signup_values(**overrides))
+				self.assertIn(f"Check {field}: use letters only", str(caught.exception))
+				self.assertIn("up to 60 characters", str(caught.exception))
+		with mailbox(), self.assertRaises(frappe.ValidationError) as caught:
+			guest_signup(**signup_values(first_name="  "))
+		self.assertEqual(str(caught.exception), "Enter your first name.")
+		frappe.clear_messages()
+
 	def test_clinic_names_are_normalised_and_mixed_scripts_refused(self):
 		fullwidth = "".join(chr(0xFEE0 + ord(c)) if c != " " else c for c in "Sunny  Clinic")
 		values = signup_values(clinic_name=fullwidth)  # NFKC folds it to "Sunny Clinic"

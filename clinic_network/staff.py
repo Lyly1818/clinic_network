@@ -303,12 +303,11 @@ def _email(email) -> str:
 	return email
 
 
-def _person_name(value, required: bool = False) -> str | None:
+def _person_name(value, label: str, required: bool = False) -> str | None:
 	value = value.strip() if isinstance(value, str) else ""
 	if not value and not required:
 		return None
-	if not value or len(value) > 80 or not provisioning._PERSON_NAME.fullmatch(value):
-		frappe.throw(_("Enter a valid name."))
+	provisioning.check_person_name(value, label, 80)
 	return value
 
 
@@ -395,7 +394,8 @@ def invite(email: str, first_name: str, roles: list[str] | str, last_name: str |
 	company = _clinic_admin()
 	_require_write(company)
 	email = _email(email)
-	first_name, last_name = _person_name(first_name, required=True), _person_name(last_name)
+	first_name = _person_name(first_name, _("the first name"), required=True)
+	last_name = _person_name(last_name, _("the last name"))
 	roles = _clean_roles(roles)
 	host = _invite_host(company)
 	_limit_invites(company)
